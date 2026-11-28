@@ -27,6 +27,10 @@ objects:
     attrs:
       name: "FRA1"
       slug: "fra1"
+  - uid: { v5: { type: dcim.site, stable: ber1 } }
+    type: dcim.site
+    key:
+      slug: "ber1"
 ```
 
 - `schema` is required; `objects` is optional and defaults to empty.
@@ -35,6 +39,13 @@ objects:
 - a top-level key other than these five is a parse error, not a silent no-op.
 - paths in `include/imports` are resolved relative to the current file.
 - files are loaded once (deduplicated by canonical path).
+
+a `uid` is a uuid string or `{ v5: { type, stable } }`, which loads as
+`uid_v5(type, stable)`: the uid a map spec's `v5:` mints for the same pair (see
+`docs/map.md`). the same expression works where the schema declares a ref (a
+ref key or attr, a `list_ref`, refs nested in `list`/`map` attrs), so an object
+and its references name one uid without writing the uuid out. both values are
+literal strings; a `json` attr holding a `v5` key stays json.
 
 ## schema
 

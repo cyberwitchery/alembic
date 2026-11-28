@@ -878,29 +878,41 @@ fn resolve_spec_object_ref_value(
     ctx: &RenderCtx,
     context: &str,
 ) -> Result<()> {
+    resolve_ref_exprs(field_type, value, context, &mut |value, context| {
+        let spec: EmitUid = serde_json::from_value(value.clone())
+            .with_context(|| format!("rule {}: invalid uid expression in {context}", ctx.rule))?;
+        resolve_uid_spec(&spec, ctx, context)
+    })
+}
+
+/// replace each mapping a `field_type` value holds where a ref goes with the uid
+/// `mint` gives it; literal uuid strings and every other position are left as
+/// they are. shared by map's `objects:` entries and the inventory loader.
+pub(crate) fn resolve_ref_exprs(
+    field_type: &FieldType,
+    value: &mut JsonValue,
+    context: &str,
+    mint: &mut dyn FnMut(&JsonValue, &str) -> Result<Uid>,
+) -> Result<()> {
     match field_type {
         FieldType::Ref { .. } => {
             let JsonValue::Object(_) = value else {
                 // literal uuid strings keep their established path through
-                // output validation.
+                // validation.
                 return Ok(());
             };
-            let spec: EmitUid = serde_json::from_value(value.clone()).with_context(|| {
-                format!("rule {}: invalid uid expression in {context}", ctx.rule)
-            })?;
-            let uid = resolve_uid_spec(&spec, ctx, context)?;
-            *value = JsonValue::String(uid.to_string());
+            *value = JsonValue::String(mint(value, context)?.to_string());
         }
         FieldType::ListRef { .. } => {
             if let JsonValue::Array(items) = value {
                 for (index, item) in items.iter_mut().enumerate() {
-                    resolve_spec_object_ref_value(
+                    resolve_ref_exprs(
                         &FieldType::Ref {
                             target: String::new(),
                         },
                         item,
-                        ctx,
                         &format!("{context}[{index}]"),
+                        mint,
                     )?;
                 }
             }
@@ -908,19 +920,14 @@ fn resolve_spec_object_ref_value(
         FieldType::List { item } => {
             if let JsonValue::Array(items) = value {
                 for (index, entry) in items.iter_mut().enumerate() {
-                    resolve_spec_object_ref_value(
-                        item,
-                        entry,
-                        ctx,
-                        &format!("{context}[{index}]"),
-                    )?;
+                    resolve_ref_exprs(item, entry, &format!("{context}[{index}]"), mint)?;
                 }
             }
         }
         FieldType::Map { value: inner } => {
             if let JsonValue::Object(entries) = value {
                 for (key, entry) in entries {
-                    resolve_spec_object_ref_value(inner, entry, ctx, &format!("{context}.{key}"))?;
+                    resolve_ref_exprs(inner, entry, &format!("{context}.{key}"), mint)?;
                 }
             }
         }

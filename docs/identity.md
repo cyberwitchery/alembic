@@ -25,7 +25,9 @@ the uid survives a type change; the materialization does not (see retype).
 
 exactly one of four ways:
 
-1. **authored**: you write it in an inventory. the file is the ledger.
+1. **authored**: you write it in an inventory, as a uuid or as
+   `{ v5: { type, stable } }`, which loads as `uid_v5(type, stable)`. the file
+   is the ledger.
 2. **minted at first sight**: `import` meets a backend object no state binds
    and mints `uid_v5(type, key)` deterministically from its first-sight
    identity. the minted uid lands in the imported file; from then on it is
