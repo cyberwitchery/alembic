@@ -424,6 +424,39 @@ mod tests {
     }
 
     #[test]
+    fn a_v5_ref_in_a_key_field_resolves() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("inv.yaml");
+        let content = r#"schema:
+  types:
+    dcim.site:
+      key:
+        slug: { type: slug }
+      fields: {}
+    dcim.rack:
+      key:
+        site: { type: ref, target: dcim.site }
+        name: { type: slug }
+      fields: {}
+objects:
+  - uid: { v5: { type: dcim.site, stable: fra1 } }
+    type: dcim.site
+    key: { slug: fra1 }
+  - uid: { v5: { type: dcim.rack, stable: fra1-r1 } }
+    type: dcim.rack
+    key:
+      site: { v5: { type: dcim.site, stable: fra1 } }
+      name: r1
+"#;
+        std::fs::write(&path, content).unwrap();
+        let inventory = load_inventory(&path).unwrap();
+        assert_eq!(
+            inventory.objects[1].key.0["site"],
+            uid_v5("dcim.site", "fra1").to_string()
+        );
+    }
+
+    #[test]
     fn a_v5_uid_matches_the_uid_a_map_objects_entry_mints() {
         let dir = tempdir().unwrap();
         let spec_path = dir.path().join("map.yaml");
