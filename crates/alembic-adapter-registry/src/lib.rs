@@ -431,7 +431,7 @@ struct ProcessAdapter {
     env: BTreeMap<String, String>,
     timeout: Duration,
     setup: serde_json::Value,
-    // whether the capabilities probe reported journaling; only then does a write carry a journal.
+    // whether the probe reported `journal`. a write names a journal only if it did.
     journals: bool,
 }
 
@@ -504,11 +504,10 @@ impl ProcessAdapter {
         }
     }
 
-    /// ask the adapter which role it implements and whether it journals, once at
-    /// construction. any probe failure (an old adapter answering unknown-method, a
-    /// crash, a garbage payload) defaults to the full read+write role without
-    /// journaling, the pre-capabilities behavior, so the probe can never fail
-    /// construction.
+    /// ask the adapter for its role and whether it journals, once at construction.
+    /// any failure, such as an adapter without the method, a crash or an unreadable
+    /// answer, falls back to the full read+write role and no journal. the probe never
+    /// fails construction.
     fn probe_capabilities(&self) -> ExternalCapabilities {
         // build() is sync but may run inside the cli's tokio runtime, where
         // blocking on a future in place is not allowed; a scoped thread with its
@@ -1238,8 +1237,8 @@ esac
         let state = StateStore::new(None, StateData::default())
             .with_journal_dir(dir.path().join("journals"));
 
-        // the state keeps a journal, but an answer without `journal`, one with it
-        // false, a failed probe and an unreadable answer all mean the adapter gets none.
+        // the state keeps a journal. the adapter still gets none when its answer leaves
+        // `journal` out, sets it false, fails, or cannot be read.
         let answers = [
             ("unreported", r#"{"ok":true,"result":{"role":"adapter"}}"#),
             (

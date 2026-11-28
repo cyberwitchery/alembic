@@ -107,52 +107,72 @@ for more control, call `run_external_adapter()` directly and build custom
 ### journaled writes
 
 to resume a partial apply, report `journal` from `capabilities` and override
-`write_journaled`. the sdk calls it instead of `write` for a write that names a
-[`journal`](#write), and its default ignores the journal and calls `write`; an
-adapter that does not report `journal` refuses such a write, writing nothing, since
-only a host that ignores capabilities sends one. run the ops through
-`apply_non_delete_with_requested_journal`, the retry loop the built-in adapters use,
-with a `RetryApplyDriver` that applies one op. it is async, and a postgres journal
-needs a tokio runtime and the sdk's `postgres` feature:
+`write_journaled`. the sdk calls it for a write that names a [`journal`](#write),
+and calls `write` for one that does not. the default `write_journaled` returns
+`None`, and the sdk then refuses the write without applying anything.
+
+run the ops through `apply_non_delete_with_requested_journal`, the retry loop the
+built-in adapters use, with a `RetryApplyDriver` that applies one op. it takes an
+optional journal, so `write` can run the same code with `None`. it is async, and a
+postgres journal needs a tokio runtime and the sdk's `postgres` feature:
 
 ```rust
-fn capabilities(&mut self) -> ExternalCapabilities {
-    ExternalCapabilities { journal: true, ..Default::default() }
+impl ExternalAdapter for MyAdapter {
+    // setup, read, ...
+
+    fn write(
+        &mut self,
+        _schema: &alembic_core::Schema,
+        ops: &[Op],
+        _state: &StateData,
+    ) -> anyhow::Result<ApplyReport> {
+        self.apply(ops, None)
+    }
+
+    fn write_journaled(
+        &mut self,
+        _schema: &alembic_core::Schema,
+        ops: &[Op],
+        _state: &StateData,
+        journal: &JournalSpec,
+    ) -> Option<anyhow::Result<ApplyReport>> {
+        Some(self.apply(ops, Some(journal)))
+    }
+
+    fn capabilities(&mut self) -> ExternalCapabilities {
+        ExternalCapabilities { journal: true, ..Default::default() }
+    }
 }
 
-fn write_journaled(
-    &mut self,
-    _schema: &alembic_core::Schema,
-    ops: &[Op],
-    _state: &StateData,
-    journal: Option<&JournalSpec>,
-) -> anyhow::Result<ApplyReport> {
-    let (creates_updates, deletes): (Vec<Op>, Vec<Op>) = ops
-        .iter()
-        .cloned()
-        .partition(|op| !matches!(op, Op::Delete { .. }));
-    tokio::runtime::Runtime::new()?.block_on(async {
-        let (result, previously_applied_count, journal) =
-            apply_non_delete_with_requested_journal(journal, &creates_updates, &mut self.driver)
-                .await?;
-        let mut applied = result.applied;
-        // deletes are not journaled: apply them after, and before `finish`
-        for op in &deletes {
-            self.delete(op)?; // your backend's delete
-            applied.push(AppliedOp {
-                uid: op.uid(),
-                type_name: op.type_name().clone(),
-                backend_id: None,
-            });
-        }
-        journal.finish().await?;
-        Ok(ApplyReport {
-            applied,
-            resumed: result.resumed,
-            previously_applied_count,
-            ..ApplyReport::default()
+impl MyAdapter {
+    fn apply(&mut self, ops: &[Op], journal: Option<&JournalSpec>) -> anyhow::Result<ApplyReport> {
+        let (creates_updates, deletes): (Vec<Op>, Vec<Op>) = ops
+            .iter()
+            .cloned()
+            .partition(|op| !matches!(op, Op::Delete { .. }));
+        tokio::runtime::Runtime::new()?.block_on(async {
+            let (result, previously_applied_count, journal) =
+                apply_non_delete_with_requested_journal(journal, &creates_updates, &mut self.driver)
+                    .await?;
+            let mut applied = result.applied;
+            // deletes are not journaled: apply them after, and before `finish`
+            for op in &deletes {
+                self.delete(op)?; // your backend's delete
+                applied.push(AppliedOp {
+                    uid: op.uid(),
+                    type_name: op.type_name().clone(),
+                    backend_id: None,
+                });
+            }
+            journal.finish().await?;
+            Ok(ApplyReport {
+                applied,
+                resumed: result.resumed,
+                previously_applied_count,
+                ..ApplyReport::default()
+            })
         })
-    })
+    }
 }
 ```
 
@@ -277,7 +297,7 @@ reference here, since a schema pass cannot know them. the host merges it with th
 the request may also carry a `journal` key, naming where this plan's apply journal
 lives so a write that fails partway can resume on any worker (`docs/state.md`). the
 host sends it only to an adapter whose [`capabilities`](#capabilities) report
-`journal`; it follows the state backend and is absent when the run keeps no journal:
+`journal`. it follows the state backend and is absent when the run keeps no journal:
 
 ```json
 "journal": { "storage": "file", "path": "/work/.alembic/external-1a2b3c4d_journal_5133211470659736648.yaml" }
@@ -300,7 +320,7 @@ connection) and perform the following tasks:
 - remove the journal once the whole write is through (deletes included)
 
 the rust sdk does all three ([journaled writes](#journaled-writes)). an adapter that
-does not report `journal` is sent no journal key, and applies every op on every run.
+does not report `journal` gets no journal key, and applies every op on every run.
 
 ### ensure_schema
 
@@ -419,10 +439,10 @@ the adapter contract the adapter implements. the result carries a `role`:
   `--no-stale-check`.
 
 the result may also carry `"journal": true`, for an adapter that resumes a partial
-apply from the [`journal`](#write) a write names; the host sends one only then. it
-defaults to `false`. a host that predates the key refuses an answer carrying it and
-falls back to `adapter` without a journal, so leave it out rather than send `false`,
-as the rust sdk does.
+apply from the [`journal`](#write) a write names. only such an adapter is sent a
+journal. leave the key out rather than send `false`: alembic up to 0.13.0 refuses an
+answer that has it, and falls back to the `adapter` role. the rust sdk leaves it out
+when it is false.
 
 an adapter that does not answer capabilities (the unknown-method error, or any
 other probe failure) defaults to `adapter` without a journal, so existing adapters
