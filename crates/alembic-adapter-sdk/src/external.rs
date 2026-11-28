@@ -46,7 +46,7 @@ pub enum ExternalRequest {
     EnsureSchema { schema: Schema },
     /// preview what ensuring the backend schema would provision, writing nothing.
     PreviewSchema { schema: Schema },
-    /// report which role the adapter implements.
+    /// report which role the adapter implements and whether it journals.
     Capabilities,
 }
 
@@ -84,7 +84,7 @@ pub enum ExternalRequestRef<'a> {
     EnsureSchema { schema: &'a Schema },
     /// preview what ensuring the backend schema would provision, writing nothing.
     PreviewSchema { schema: &'a Schema },
-    /// report which role the adapter implements.
+    /// report which role the adapter implements and whether it journals.
     Capabilities,
 }
 
@@ -121,6 +121,10 @@ pub struct ExternalCapabilities {
     /// which side of the adapter contract the adapter implements.
     #[serde(default)]
     pub role: ExternalRole,
+    /// whether the adapter resumes a write from the journal it names; the host sends
+    /// one only when this is true. left out of the answer when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub journal: bool,
 }
 
 /// observed object representation for external adapters.
@@ -213,8 +217,9 @@ pub trait ExternalAdapter {
         state: &StateData,
     ) -> Result<ApplyReport, Self::Error>;
 
-    /// like [`ExternalAdapter::write`], but with a possible journal.
-    /// override this to resume a partial apply.
+    /// like [`ExternalAdapter::write`], for a write that names a journal; called only
+    /// when [`ExternalAdapter::capabilities`] reports `journal`. override both to resume
+    /// a partial apply: the default ignores the journal and calls `write`.
     fn write_journaled(
         &mut self,
         schema: &Schema,
@@ -245,6 +250,7 @@ pub trait ExternalAdapter {
     /// adapter overrides this to report [`ExternalRole::Emitter`] so the host
     /// errors on observe instead of reading nothing; a read-only one reports
     /// [`ExternalRole::Observer`] so the host errors on apply instead of writing.
+    /// one that overrides [`ExternalAdapter::write_journaled`] reports `journal`.
     fn capabilities(&mut self) -> ExternalCapabilities {
         ExternalCapabilities::default()
     }
@@ -335,12 +341,17 @@ pub fn run_external_adapter<A: ExternalAdapter>(
             state,
             journal,
         } => {
-            let response = ExternalResponse::from_result(adapter.write_journaled(
-                &schema,
-                &ops,
-                &state,
-                journal.as_ref(),
-            ));
+            let response = match journal {
+                None => ExternalResponse::from_result(adapter.write(&schema, &ops, &state)),
+                Some(journal) if adapter.capabilities().journal => ExternalResponse::from_result(
+                    adapter.write_journaled(&schema, &ops, &state, Some(&journal)),
+                ),
+                // only a host that ignores capabilities sends one: refuse rather than
+                // apply without the journal it expects a re-run to resume from.
+                Some(_) => ExternalResponse::error(
+                    "write names a journal, but this adapter does not report `journal` in its capabilities; a host that reads them sends none",
+                ),
+            };
             write_response(&mut writer, response)
         }
         ExternalRequest::EnsureSchema { schema } => {
@@ -470,8 +481,10 @@ mod tests {
     use alembic_core::{Key, Object, Schema, TypeName, TypeSchema, Uid};
     use serde_json::json;
     use serde_json::Value;
+    use std::cell::RefCell;
     use std::io::BufReader;
     use std::io::{BufRead, Write};
+    use std::rc::Rc;
 
     #[test]
     fn a_misspelled_protocol_key_is_rejected() {
@@ -988,6 +1001,13 @@ mod tests {
                 })
             })
         }
+
+        fn capabilities(&mut self) -> ExternalCapabilities {
+            ExternalCapabilities {
+                journal: true,
+                ..Default::default()
+            }
+        }
     }
 
     fn create(n: u128) -> Op {
@@ -1044,6 +1064,121 @@ mod tests {
             vec![Uid::from_u128(2)]
         );
         assert!(!path.exists(), "a finished write removes its journal");
+    }
+
+    /// records which write method the sdk called, and reports `journal` when told to.
+    struct WriteRecorder {
+        journal: bool,
+        calls: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl ExternalAdapter for WriteRecorder {
+        type Error = String;
+        type Config = Value;
+        const CHECK_SETUP_KEYS: bool = false;
+
+        fn setup(&mut self, _configuration: Value) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn read(
+            &mut self,
+            _schema: &Schema,
+            _types: &[TypeName],
+            _state: &StateData,
+        ) -> Result<Vec<ExternalObject>, String> {
+            Ok(Vec::new())
+        }
+
+        fn write(
+            &mut self,
+            _schema: &Schema,
+            _ops: &[Op],
+            _state: &StateData,
+        ) -> Result<ApplyReport, String> {
+            self.calls.borrow_mut().push("write");
+            Ok(ApplyReport::default())
+        }
+
+        fn write_journaled(
+            &mut self,
+            _schema: &Schema,
+            _ops: &[Op],
+            _state: &StateData,
+            journal: Option<&JournalSpec>,
+        ) -> Result<ApplyReport, String> {
+            self.calls.borrow_mut().push(match journal {
+                Some(_) => "write_journaled",
+                None => "write_journaled without a journal",
+            });
+            Ok(ApplyReport::default())
+        }
+
+        fn capabilities(&mut self) -> ExternalCapabilities {
+            ExternalCapabilities {
+                journal: self.journal,
+                ..Default::default()
+            }
+        }
+    }
+
+    /// sends a write naming `journal`, if any, to an adapter that reports journaling
+    /// or not, and returns its response and the write methods the sdk called.
+    fn dispatch_write(
+        reports_journal: bool,
+        journal: Option<JournalSpec>,
+    ) -> (ExternalResponse<ApplyReport>, Vec<&'static str>) {
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let adapter = WriteRecorder {
+            journal: reports_journal,
+            calls: Rc::clone(&calls),
+        };
+        let envelope = ExternalEnvelope {
+            version: EXTERNAL_PROTOCOL_VERSION,
+            setup: Default::default(),
+            request: ExternalRequest::Write {
+                schema: Schema::default(),
+                ops: vec![create(1)],
+                state: StateData::default(),
+                journal,
+            },
+        };
+        let request = serde_json::to_vec(&envelope).unwrap();
+        let mut response = Vec::new();
+        run_external_adapter(adapter, (request.as_slice(), &mut response)).unwrap();
+        (serde_json::from_slice(&response).unwrap(), calls.take())
+    }
+
+    fn file_journal() -> JournalSpec {
+        JournalSpec::File {
+            path: "/work/.alembic/external-1a2b3c4d_journal_7.yaml".into(),
+        }
+    }
+
+    #[test]
+    fn a_write_without_a_journal_calls_write() {
+        for reports_journal in [false, true] {
+            let (response, calls) = dispatch_write(reports_journal, None);
+            assert!(response.ok, "{:?}", response.error);
+            assert_eq!(calls, ["write"], "reports journal: {reports_journal}");
+        }
+    }
+
+    #[test]
+    fn a_journaled_write_calls_write_journaled_when_the_adapter_reports_journaling() {
+        let (response, calls) = dispatch_write(true, Some(file_journal()));
+        assert!(response.ok, "{:?}", response.error);
+        assert_eq!(calls, ["write_journaled"]);
+    }
+
+    #[test]
+    fn a_journaled_write_to_an_adapter_that_does_not_report_journaling_is_refused() {
+        // a host that predates the capability sends one whatever the adapter reports.
+        let (response, calls) = dispatch_write(false, Some(file_journal()));
+        assert!(!response.ok);
+        let error = response.error.unwrap();
+        assert!(error.contains("does not report `journal`"), "{error}");
+        assert!(calls.is_empty(), "{calls:?}");
     }
 
     /// sends `envelope` to a `TestExternalAdapter` over stdio and returns its response.
@@ -1327,6 +1462,7 @@ mod tests {
         // defaulting to the full read+write role when omitted.
         let value = serde_json::to_value(ExternalCapabilities {
             role: ExternalRole::Emitter,
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(value, json!({"role": "emitter"}));
@@ -1339,6 +1475,34 @@ mod tests {
         assert!(
             serde_json::from_value::<ExternalCapabilities>(json!({"role": "frobnicator"})).is_err()
         );
+    }
+
+    #[test]
+    fn capabilities_journal_wire_shape() {
+        // `journal` is left out when false, so an adapter that does not journal answers
+        // what it answered before the key existed: a host that predates the key
+        // rejects it and falls back to the default role.
+        let round_trip = |answer: Value| {
+            let capabilities: ExternalCapabilities = serde_json::from_value(answer).unwrap();
+            serde_json::to_value(capabilities).unwrap()
+        };
+        assert_eq!(
+            round_trip(json!({"role": "emitter", "journal": true})),
+            json!({"role": "emitter", "journal": true})
+        );
+        assert_eq!(
+            round_trip(json!({"role": "emitter", "journal": false})),
+            json!({"role": "emitter"})
+        );
+        assert_eq!(
+            round_trip(json!({"role": "emitter"})),
+            json!({"role": "emitter"})
+        );
+        assert_eq!(
+            serde_json::to_value(ExternalCapabilities::default()).unwrap(),
+            json!({"role": "adapter"})
+        );
+        assert!(serde_json::from_value::<ExternalCapabilities>(json!({"journal": "yes"})).is_err());
     }
 
     fn capabilities_over_stdio<A: ExternalAdapter + Send + 'static>(
@@ -1393,6 +1557,7 @@ mod tests {
             fn capabilities(&mut self) -> ExternalCapabilities {
                 ExternalCapabilities {
                     role: ExternalRole::Emitter,
+                    ..Default::default()
                 }
             }
         }

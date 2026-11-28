@@ -69,6 +69,7 @@ impl ExternalAdapter for ObserverRoleAdapter {
         record("capabilities");
         ExternalCapabilities {
             role: ExternalRole::Observer,
+            ..Default::default()
         }
     }
 }

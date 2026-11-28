@@ -72,6 +72,7 @@ impl ExternalAdapter for RawRefAdapter {
     fn capabilities(&mut self) -> ExternalCapabilities {
         ExternalCapabilities {
             role: ExternalRole::Observer,
+            ..Default::default()
         }
     }
 }

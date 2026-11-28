@@ -57,6 +57,7 @@ impl ExternalAdapter for ConvergingEmitterAdapter {
     fn capabilities(&mut self) -> ExternalCapabilities {
         ExternalCapabilities {
             role: ExternalRole::Emitter,
+            ..Default::default()
         }
     }
 }

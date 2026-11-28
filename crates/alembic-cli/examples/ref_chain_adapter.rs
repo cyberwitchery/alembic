@@ -111,6 +111,7 @@ impl ExternalAdapter for RefChainAdapter {
     fn capabilities(&mut self) -> ExternalCapabilities {
         ExternalCapabilities {
             role: ExternalRole::Observer,
+            ..Default::default()
         }
     }
 }

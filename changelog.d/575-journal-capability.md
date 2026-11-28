@@ -1,0 +1,1 @@
+- external adapters: a `write` carries a `journal` only to an adapter whose `capabilities` answer `"journal": true`, and an sdk adapter that does not report it refuses a write that names one; `alembic-adapter-sdk`: `ExternalCapabilities` gains `journal` (#575)
