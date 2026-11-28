@@ -591,11 +591,22 @@ pub fn compile_map(input: &Inventory, spec: &MapSpec) -> Result<Inventory> {
     // the output schema is the target schema, plus the source schema for every
     // passed-through type not already declared and, transitively, for every type
     // a carried one refers to, so the spec need only spell out the types it
-    // reshapes.
+    // reshapes. a referenced type is carried only when no input or output
+    // object has it: one whose objects the map left out would be declared empty,
+    // and one a rule emits is the target schema's to declare.
     let mut out_schema = spec.schema.clone();
-    let mut carry: Vec<String> = passthrough_types.into_iter().collect();
+    let held: BTreeSet<&str> = input
+        .objects
+        .iter()
+        .chain(emitted.iter().map(|e| &e.object))
+        .map(|o| o.type_name.as_str())
+        .collect();
+    let mut carry: Vec<String> = passthrough_types.iter().cloned().collect();
     while let Some(type_name) = carry.pop() {
         if out_schema.types.contains_key(&type_name) {
+            continue;
+        }
+        if !passthrough_types.contains(&type_name) && held.contains(type_name.as_str()) {
             continue;
         }
         let Some(type_schema) = input.schema.types.get(&type_name) else {
@@ -2263,6 +2274,79 @@ rules:
         );
         // the declared ip address refers to no vrf, so none is carried.
         assert!(!out.schema.types.contains_key("ipam.vrf"));
+    }
+
+    /// one device with no primary ip and two addresses of `ip_type`, over a
+    /// schema in which the device refers to `ipam.ipaddress`.
+    fn device_and_two_ips(ip_type: &str) -> Inventory {
+        let ip = |n: u128, address: &str| {
+            json!({ "uid": Uuid::from_u128(n).to_string(), "type": ip_type,
+                    "key": {"address": address}, "attrs": {"address": address} })
+        };
+        serde_json::from_value(json!({
+            "schema": { "types": {
+                "dcim.device": { "key": { "name": {"type":"string"} },
+                                 "fields": { "name": {"type":"string"},
+                                             "primary_ip4": {"type":"ref","target":"ipam.ipaddress","nullable":true} } },
+                "ipam.ipaddress": { "key": { "address": {"type":"string"} },
+                                    "fields": { "address": {"type":"string"} } },
+                "src.ip": { "key": { "address": {"type":"string"} },
+                            "fields": { "address": {"type":"string"} } }
+            }},
+            "objects": [
+                { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.device",
+                  "key": {"name":"leaf1"}, "attrs": {"name":"leaf1", "primary_ip4": null} },
+                ip(2, "10.0.0.1/32"),
+                ip(3, "10.0.0.2/32")
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn passthrough_does_not_carry_a_ref_target_whose_objects_the_map_leaves_out() {
+        // carried, the ip address type would be declared without the two the
+        // input holds.
+        let input = device_and_two_ips("ipam.ipaddress");
+        let dcim = spec(
+            r#"
+rules:
+  - name: dcim
+    match: "dcim.*"
+    emit: passthrough
+"#,
+        );
+        let err = compile_map(&input, &dcim).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unknown ref target dcim.device.primary_ip4 -> ipam.ipaddress"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn passthrough_does_not_carry_a_ref_target_a_rule_emits() {
+        // the rule's type is the target schema's to declare, not the input's.
+        let input = device_and_two_ips("src.ip");
+        let reshape = spec(
+            r#"
+rules:
+  - name: ips
+    match: src.ip
+    emit:
+      type: ipam.ipaddress
+      key: { address: "${key.address}" }
+      attrs: { address: "${attrs.address}" }
+  - name: rest
+    match: "*"
+    emit: passthrough
+"#,
+        );
+        let err = compile_map(&input, &reshape).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown type: ipam.ipaddress"),
+            "{err:#}"
+        );
     }
 
     #[test]
