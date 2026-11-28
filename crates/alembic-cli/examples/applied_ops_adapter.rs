@@ -36,6 +36,7 @@ impl ExternalAdapter for AppliedOpsAdapter {
                     uid: op.uid(),
                     type_name: op.type_name().clone(),
                     backend_id: None,
+                    adopted: false,
                 })
                 .collect(),
             ..ApplyReport::default()

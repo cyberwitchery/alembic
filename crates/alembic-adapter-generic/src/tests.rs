@@ -1476,16 +1476,15 @@ async fn test_observe_non_array_response() {
     assert!(err.to_string().contains("expected array in list response"));
 }
 
-#[tokio::test]
-async fn test_apply_create_conflict_reuses_existing() {
-    // a create that conflicts (409, e.g. a prior run already created it) is
-    // recovered by looking the object up by key and reusing its id.
+/// a site create that conflicts (409) with a same-key site, written with key
+/// adoption on or off.
+async fn write_site_create_conflict(adopt_by_key: bool) -> anyhow::Result<ApplyReport> {
     let server = MockServer::start();
-    let create = server.mock(|when, then| {
+    let _create = server.mock(|when, then| {
         when.method(POST).path("/api/sites");
         then.status(409);
     });
-    let lookup = server.mock(|when, then| {
+    let _lookup = server.mock(|when, then| {
         when.method(GET).path("/api/sites");
         then.status(200)
             .header("content-type", "application/json")
@@ -1514,12 +1513,30 @@ async fn test_apply_create_conflict_reuses_existing() {
         },
     }];
 
-    let state = new_state_store();
-    let report = adapter.write(&schema, &ops, &state).await.unwrap();
-    create.assert();
-    lookup.assert();
+    let mut state = new_state_store();
+    state.set_adopt_by_key(adopt_by_key);
+    adapter.write(&schema, &ops, &state).await
+}
+
+#[tokio::test]
+async fn test_apply_create_conflict_reuses_existing() {
+    // a create that conflicts (409, e.g. a prior run already created it) is
+    // recovered by looking the object up by key, and reported as adopted.
+    let report = write_site_create_conflict(true).await.unwrap();
     assert_eq!(report.applied.len(), 1);
     assert_eq!(report.applied[0].backend_id, Some(BackendId::Int(7)));
+    assert!(report.applied[0].adopted);
+}
+
+#[tokio::test]
+async fn test_apply_create_conflict_under_no_adopt_fails() {
+    let err = write_site_create_conflict(false).await.unwrap_err();
+    let chain = format!("{err:#}");
+    assert!(
+        chain.contains("conflicts with an existing object of the same key (backend id 7)"),
+        "{chain}"
+    );
+    assert!(chain.contains("--no-adopt"), "{chain}");
 }
 
 #[tokio::test]

@@ -1,7 +1,7 @@
 use crate::errors::AdapterApplyError;
 use crate::journal::{Journal, JournalError, JournalSpec, JournalStorageLocation};
-use crate::types::{AppliedOp, Op};
-use alembic_core::Uid;
+use crate::types::{AppliedOp, BackendId, Op};
+use alembic_core::{TypeName, Uid};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,6 +38,16 @@ pub enum RetryApplyError {
     DuplicateJournalOps,
     #[error("journal contains done ops that are not present in the provided ops")]
     UnplannedJournalOps,
+    /// a create met an existing object with its key, and the plan does not adopt by key.
+    #[error(
+        "create {type_name} {key} conflicts with an existing object of the same key{}; the plan was made with --no-adopt, so apply does not adopt it",
+        backend_id.as_ref().map(|id| format!(" (backend id {id})")).unwrap_or_default()
+    )]
+    AdoptionRefused {
+        type_name: TypeName,
+        key: String,
+        backend_id: Option<BackendId>,
+    },
 }
 
 #[async_trait]

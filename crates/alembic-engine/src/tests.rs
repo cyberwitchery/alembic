@@ -2084,6 +2084,7 @@ fn apply_plan_updates_state() {
                 uid: uid(1),
                 type_name: t("dcim.site"),
                 backend_id: Some(BackendId::Int(55)),
+                adopted: false,
             }],
             ..Default::default()
         },
@@ -2164,6 +2165,7 @@ fn apply_plan_clears_state_for_deleted_op() {
                 uid: uid(1),
                 type_name: t("dcim.site"),
                 backend_id: None,
+                adopted: false,
             }],
             ..Default::default()
         },
@@ -2198,6 +2200,7 @@ fn apply_plan_recovers_state_mappings_for_resumed_ops() {
                 uid: uid(1),
                 type_name: t("dcim.site"),
                 backend_id: Some(BackendId::Int(55)),
+                adopted: false,
             }],
             ..Default::default()
         },
@@ -2233,6 +2236,7 @@ fn apply_plan_keeps_the_mapping_a_resumed_op_has_no_id_for() {
                 uid: uid(1),
                 type_name: t("dcim.site"),
                 backend_id: None,
+                adopted: false,
             }],
             ..Default::default()
         },
@@ -3555,4 +3559,89 @@ fn guard_stale_plan_re_diffs_a_bound_object_under_a_no_adopt_plan() {
         msg.contains(r#"dcim.site {"slug":"fra1"}: `name` is "C", planned against "A""#),
         "{msg}"
     );
+}
+
+/// writes through the shared apply loop with a driver that meets a same-key object
+/// for every create, as a built-in writer does on a conflict.
+struct TwinEmitter;
+
+struct TwinDriver;
+
+#[async_trait::async_trait]
+impl alembic_adapter_sdk::apply_retry::RetryApplyDriver for TwinDriver {
+    type Error = anyhow::Error;
+
+    async fn apply_non_delete(&mut self, op: &Op) -> anyhow::Result<AppliedOp> {
+        Ok(AppliedOp {
+            uid: op.uid(),
+            type_name: op.type_name().clone(),
+            backend_id: Some(BackendId::Int(7)),
+            adopted: true,
+        })
+    }
+
+    fn is_retryable(&self, _err: &anyhow::Error) -> bool {
+        false
+    }
+}
+
+#[async_trait::async_trait]
+impl Emitter for TwinEmitter {
+    async fn write(
+        &self,
+        _schema: &alembic_core::Schema,
+        ops: &[Op],
+        state: &StateStore,
+    ) -> anyhow::Result<ApplyReport> {
+        let (result, _, journal) =
+            crate::apply_non_delete_journaled(state, "twin", ops, &mut TwinDriver).await?;
+        journal.finish().await?;
+        Ok(ApplyReport {
+            applied: result.applied,
+            ..Default::default()
+        })
+    }
+}
+
+#[test]
+fn apply_adopts_a_conflicting_create_only_when_the_plan_adopts_by_key() {
+    let site = obj(uid(1), "dcim.site", "name=FRA1", json!({ "name": "FRA1" }));
+    let plan = |adopt_by_key| Plan {
+        ops: vec![Op::Create {
+            uid: uid(1),
+            type_name: t("dcim.site"),
+            desired: site.clone(),
+        }],
+        adopt_by_key,
+        ..empty_plan()
+    };
+    let backend = Backend::Emitter(Box::new(TwinEmitter));
+
+    // a plan that predates the field adopted, so apply does too
+    for adopt_by_key in [Some(true), None] {
+        let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
+        let report = futures::executor::block_on(apply_plan(
+            &backend,
+            &plan(adopt_by_key),
+            &mut state,
+            true,
+        ))
+        .unwrap();
+        assert!(report.applied[0].adopted);
+        assert_eq!(
+            state.backend_id(t("dcim.site"), uid(1)),
+            Some(BackendId::Int(7))
+        );
+    }
+
+    let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
+    let err =
+        futures::executor::block_on(apply_plan(&backend, &plan(Some(false)), &mut state, true))
+            .unwrap_err();
+    let chain = format!("{err:#}");
+    assert!(
+        chain.contains("create dcim.site {\"name\":\"FRA1\"} conflicts with an existing object of the same key (backend id 7)"),
+        "{chain}"
+    );
+    assert_eq!(state.backend_id(t("dcim.site"), uid(1)), None);
 }

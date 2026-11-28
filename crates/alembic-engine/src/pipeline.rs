@@ -234,6 +234,8 @@ pub(crate) async fn apply(
     let provision = emitter.ensure_schema(&plan.schema).await?;
 
     let ordered = sort_ops_for_apply(&plan.ops, &plan.schema);
+    // a plan without the field predates it and adopted.
+    state.set_adopt_by_key(plan.adopt_by_key.unwrap_or(true));
     let mut report = emitter.write(&plan.schema, &ordered, state).await?;
     // write provisions too: tags come from the plan's ops, so only the write pass
     // knows them. merging keeps both passes instead of the schema pass winning.
