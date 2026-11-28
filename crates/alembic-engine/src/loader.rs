@@ -266,8 +266,7 @@ fn index_uid_lines(content: &str) -> HashMap<Uid, usize> {
 fn uid_expression_at(lines: &[&str], idx: usize, value: &str) -> Option<Uid> {
     let column = key_column(lines[idx]);
     let mut text = value.to_string();
-    let mut rest = lines[idx + 1..].iter();
-    for line in rest.by_ref() {
+    for line in &lines[idx + 1..] {
         if line.trim().is_empty() || key_column(line) <= column {
             if text.matches('{').count() > text.matches('}').count() {
                 text.push('\n');
