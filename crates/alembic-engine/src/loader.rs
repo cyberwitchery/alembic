@@ -5,9 +5,7 @@ use crate::transform::resolve_ref_exprs;
 use crate::{
     explain_parse_error, report_to_result_with_sources, validate, DocumentKind, InputError,
 };
-use alembic_core::{
-    uid_v5, Inventory, JsonMap, Key, Object, Schema, Scope, SourceLocation, TypeName, Uid,
-};
+use alembic_core::{Inventory, Schema, Scope, SourceLocation, Uid};
 use anyhow::{anyhow, Context, Result};
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::Deserialize;
@@ -39,10 +37,10 @@ struct InventoryFile {
 struct AuthoredObject {
     uid: AuthoredUid,
     #[serde(rename = "type", alias = "kind")]
-    type_name: TypeName,
-    key: Key,
+    type_name: alembic_core::TypeName,
+    key: alembic_core::Key,
     #[serde(default)]
-    attrs: JsonMap,
+    attrs: alembic_core::JsonMap,
 }
 
 /// a uuid string, or `{ v5: { type, stable } }` minted to `uid_v5(type, stable)`,
@@ -62,7 +60,7 @@ impl UidExpr {
         if type_name.trim().is_empty() || stable.trim().is_empty() {
             return Err("uid v5 requires non-empty type and stable values");
         }
-        Ok(uid_v5(type_name, stable))
+        Ok(alembic_core::uid_v5(type_name, stable))
     }
 }
 
@@ -128,7 +126,7 @@ pub fn load_inventory_unvalidated(path: impl AsRef<Path>) -> Result<Inventory> {
 fn load_recursive(
     path: &Path,
     visited: &mut BTreeSet<PathBuf>,
-    objects: &mut Vec<Object>,
+    objects: &mut Vec<alembic_core::Object>,
     schema: &mut Option<Schema>,
     scope: &mut Option<Scope>,
 ) -> Result<()> {
@@ -178,7 +176,7 @@ fn load_recursive(
             Some(&n) => SourceLocation::file_line(&canonical, n),
             None => SourceLocation::file(&canonical),
         };
-        objects.push(Object {
+        objects.push(alembic_core::Object {
             uid,
             type_name: object.type_name,
             key: object.key,
@@ -193,7 +191,7 @@ fn load_recursive(
 /// resolve `v5:` expressions in an object's ref-typed key fields and attrs. it
 /// runs on the merged schema, which any included file may have declared; a json
 /// attr holding a `v5` key stays json.
-fn resolve_ref_expressions(object: &mut Object, schema: &Schema) -> Result<()> {
+fn resolve_ref_expressions(object: &mut alembic_core::Object, schema: &Schema) -> Result<()> {
     let Some(type_schema) = schema.types.get(object.type_name.as_str()) else {
         // validation reports an undeclared type.
         return Ok(());
