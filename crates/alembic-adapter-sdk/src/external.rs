@@ -201,13 +201,17 @@ pub trait ExternalAdapter {
     /// initial configuration of the adapter
     fn setup(&mut self, configuration: Self::Config) -> Result<(), Self::Error>;
 
-    /// read objects from the backend.
+    /// read objects from the backend. the default reads nothing; an emitter leaves it
+    /// out, since a read for [`ExternalRole::Emitter`] is refused without calling it.
     fn read(
         &mut self,
         schema: &Schema,
         types: &[TypeName],
         state: &StateData,
-    ) -> Result<Vec<ExternalObject>, Self::Error>;
+    ) -> Result<Vec<ExternalObject>, Self::Error> {
+        let _ = (schema, types, state);
+        Ok(Vec::new())
+    }
 
     /// apply operations to the backend.
     fn write(
@@ -332,7 +336,11 @@ pub fn run_external_adapter<A: ExternalAdapter>(
             types,
             state,
         } => {
-            let response = ExternalResponse::from_result(adapter.read(&schema, &types, &state));
+            let response = if adapter.capabilities().role == ExternalRole::Emitter {
+                ExternalResponse::error("this adapter is write-only; it cannot observe state")
+            } else {
+                ExternalResponse::from_result(adapter.read(&schema, &types, &state))
+            };
             write_response(&mut writer, response)
         }
         ExternalRequest::Write {
@@ -1784,5 +1792,52 @@ mod tests {
             send_to_adapter(adapter, &envelope);
 
         assert!(external_response.ok);
+    }
+
+    #[test]
+    fn emitter_without_read_refuses_a_read() {
+        // the default `read` would answer ok with nothing, so the error shows the
+        // sdk refused the read without asking the adapter.
+        struct EmitOnly;
+        impl ExternalAdapter for EmitOnly {
+            type Error = anyhow::Error;
+            type Config = Value;
+            const CHECK_SETUP_KEYS: bool = false;
+
+            fn setup(&mut self, _configuration: Value) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn write(
+                &mut self,
+                _schema: &Schema,
+                _ops: &[Op],
+                _state: &StateData,
+            ) -> anyhow::Result<ApplyReport> {
+                Ok(ApplyReport::default())
+            }
+            fn capabilities(&mut self) -> ExternalCapabilities {
+                ExternalCapabilities {
+                    role: ExternalRole::Emitter,
+                    ..Default::default()
+                }
+            }
+        }
+
+        let envelope = ExternalEnvelope {
+            version: EXTERNAL_PROTOCOL_VERSION,
+            setup: Default::default(),
+            request: ExternalRequest::Read {
+                schema: Default::default(),
+                types: vec![],
+                state: Default::default(),
+            },
+        };
+        let response: ExternalResponse<Vec<ExternalObject>> = send_to_adapter(EmitOnly, &envelope);
+        assert!(!response.ok);
+        assert!(response.result.is_none());
+        assert_eq!(
+            response.error.as_deref(),
+            Some("this adapter is write-only; it cannot observe state")
+        );
     }
 }

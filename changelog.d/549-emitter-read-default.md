@@ -1,0 +1,1 @@
+- `alembic-adapter-sdk`: `ExternalAdapter::read` is optional and reads nothing by default, so an emit-only adapter leaves it out; the sdk answers a read for an adapter that reports the `emitter` role with a write-only error without calling `read` (#549)
