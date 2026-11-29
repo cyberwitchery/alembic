@@ -1,7 +1,10 @@
 //! generate files for testing (a huge plan.json or inventory.json)
 
 use alembic_adapter_sdk::Op;
-use alembic_core::{key_string, uid_v5, Inventory, JsonMap, Key, Object, Schema, TypeName, Uid};
+use alembic_core::{
+    key_string, uid_v5, Inventory, JsonMap, Key, Object, Schema, Scope, ScopeEntry, ScopeValues,
+    TypeName, Uid,
+};
 use alembic_engine::Plan;
 use anyhow::{ensure, Context, Result};
 use clap::{Parser, ValueEnum};
@@ -273,11 +276,35 @@ fn build_plan(adapter: Adapter, num_devices: usize, cabling: &Cabling) -> Result
 
 /// build an inventory of the same objects the plan creates.
 fn build_inventory(adapter: Adapter, num_devices: usize, cabling: &Cabling) -> Result<Inventory> {
+    let schema = schema(adapter)?;
     Ok(Inventory {
-        schema: schema(adapter)?,
-        scope: None,
+        scope: scope(adapter, &schema),
+        schema,
         objects: objects(adapter, num_devices, cabling)?,
     })
+}
+
+/// what an inventory is complete over. nautobot ships statuses and roles of
+/// its own, so a nautobot inventory leaves the statuses out and claims only the
+/// generator's role names; netbox ships none of the generated types.
+fn scope(adapter: Adapter, schema: &Schema) -> Option<Scope> {
+    if adapter == Adapter::Netbox {
+        return None;
+    }
+    let roles: Vec<Value> = (0..ROLES).map(|i| json!(slug_of(EXTRAS_ROLE, i))).collect();
+    let entries = schema
+        .types
+        .keys()
+        .filter(|type_name| type_name.as_str() != STATUS)
+        .map(|type_name| {
+            let entry = if type_name == EXTRAS_ROLE {
+                ScopeEntry::from([("name".to_string(), ScopeValues::Many(roles.clone()))])
+            } else {
+                ScopeEntry::new()
+            };
+            (type_name.clone(), entry)
+        });
+    Some(Scope(entries.collect()))
 }
 
 fn create_op(desired: Object) -> Op {
@@ -1069,6 +1096,76 @@ mod tests {
         let inventory = build_inventory(Adapter::Netbox, 0, &paired(0, 0))
             .expect("empty inventory should build");
         assert!(inventory.objects.is_empty());
+    }
+
+    /// whether `scope` has an entry for the object's type that admits its key.
+    fn in_scope(scope: &Scope, object: &Object) -> bool {
+        scope.0.get(object.type_name.as_str()).is_some_and(|entry| {
+            entry
+                .iter()
+                .all(|(field, values)| object.key.get(field).is_some_and(|v| values.admits(v)))
+        })
+    }
+
+    /// the inventory `alembic-file-generator -a nautobot -k inventory` writes.
+    fn nautobot_inventory(args: &[&str]) -> Inventory {
+        let args = parse(&[&["-a", "nautobot", "-k", "inventory"], args].concat());
+        let cabling = args.cabling().expect("should cable");
+        let json = render(args.kind, args.adapter, args.num_devices, &cabling)
+            .expect("inventory should render");
+        serde_json::from_str(&json).expect("rendered inventory should parse")
+    }
+
+    #[test]
+    fn a_nautobot_inventory_scope_leaves_out_the_statuses_nautobot_ships() {
+        // without a scope an inventory is complete over every declared type,
+        // and `--allow-delete` would plan deletes of nautobot's own statuses.
+        for (args, cables) in [
+            (&["-n", "4", "-t", "ring"][..], true),
+            (&["-n", "1"], false),
+        ] {
+            let inventory = nautobot_inventory(args);
+            assert_eq!(
+                inventory
+                    .objects
+                    .iter()
+                    .any(|o| o.type_name.as_str() == CABLE),
+                cables,
+                "{args:?}"
+            );
+            let scope = inventory
+                .scope
+                .as_ref()
+                .expect("nautobot inventory has a scope");
+            let claimed: BTreeSet<&String> = scope.0.keys().collect();
+            let declared: BTreeSet<&String> = inventory
+                .schema
+                .types
+                .keys()
+                .filter(|type_name| type_name.as_str() != STATUS)
+                .collect();
+            assert_eq!(claimed, declared, "{args:?}");
+            for object in &inventory.objects {
+                assert_eq!(
+                    in_scope(scope, object),
+                    object.type_name.as_str() != STATUS,
+                    "{args:?}: {} {:?}",
+                    object.type_name,
+                    object.key
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_nautobot_inventory_claims_only_the_generators_roles() {
+        let inventory = nautobot_inventory(&["-n", "1"]);
+        let scope = inventory.scope.expect("nautobot inventory has a scope");
+        let roles = &scope.0[EXTRAS_ROLE]["name"];
+        for i in 0..ROLES {
+            assert!(roles.admits(&json!(slug_of(EXTRAS_ROLE, i))), "role {i}");
+        }
+        assert!(!roles.admits(&json!("a role nautobot ships")));
     }
 
     #[test]
