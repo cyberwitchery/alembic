@@ -107,9 +107,9 @@ for more control, call `run_external_adapter()` directly and build custom
 ### journaled writes
 
 to resume a partial apply, report `journal` from `capabilities` and override
-`write_journaled`. the sdk calls it for a write that names a [`journal`](#write),
-and calls `write` for one that does not. the default `write_journaled` returns
-`None`, and the sdk then refuses the write without applying anything.
+`write_journaled`. the sdk calls it when the write request has a
+[`journal`](#write), and `write` when it has none. the default `write_journaled`
+returns `None`, and the sdk then refuses the write without applying anything.
 
 run the ops through `apply_non_delete_with_requested_journal`, the retry loop the
 built-in adapters use, with a `RetryApplyDriver` that applies one op. it takes an
@@ -438,11 +438,10 @@ the adapter contract the adapter implements. the result carries a `role`:
   the plan was diffed against (`docs/cli.md`, apply), unless run with
   `--no-stale-check`.
 
-the result may also carry `"journal": true`, for an adapter that resumes a partial
-apply from the [`journal`](#write) a write names. only such an adapter is sent a
-journal. leave the key out rather than send `false`: alembic up to 0.13.0 refuses an
-answer that has it, and falls back to the `adapter` role. the rust sdk leaves it out
-when it is false.
+an adapter that can resume a partial apply also sets `"journal": true`, and the host
+then sends it the [`journal`](#write) with each write. an adapter that cannot resume
+leaves the key out, as the rust sdk does: a host that does not know the key rejects
+the whole answer and treats the adapter as `adapter`.
 
 an adapter that does not answer capabilities (the unknown-method error, or any
 other probe failure) defaults to `adapter` without a journal, so existing adapters
