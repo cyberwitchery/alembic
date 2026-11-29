@@ -106,10 +106,14 @@ instead, naming the object, and nothing is bound. a built-in writer is refused
 at that create, before any operation that references it runs. an external
 adapter runs its whole write before apply sees the report, so the operations
 after the conflict have run by the time apply refuses, and nothing the adapter
-wrote is bound. the built-in writers each detect the conflict their own way
-(netbox and nautobot a 400 or 409 naming a unique or existing object, generic
-a 409, infrahub any failed create) and then look up the one object with the
-declared key; the engine makes the decision.
+wrote is bound. the objects its creates made stay on the backend unbound, so a
+re-run of the same plan sends those creates again, an adapter that adopts on a
+conflict reports them `adopted`, and the re-run is refused too. to go on,
+remove the objects that refusal names, or plan again without `--no-adopt`. the
+built-in writers each detect the conflict their own way (netbox and nautobot a
+400 or 409 naming a unique or existing object, generic a 409, infrahub any
+failed create) and then look up the one object with the declared key; the
+engine makes the decision.
 
 adoption also settles the refs that point at what it binds. a ref to an object
 state did not know reads as the uid its key derives; once adoption binds the
