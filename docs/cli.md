@@ -361,8 +361,8 @@ directory several workers share lets any of them resume an apply another one sta
 
 with the postgres state backend, the built-in adapters keep the journal in the same
 database instead, in `alembic_journal` under the state row key (see [state](state.md)),
-and `ALEMBIC_JOURNAL_DIR` is not used. an external adapter is sent the same location
-in its `write` request, and resumes only if it journals there
+and `ALEMBIC_JOURNAL_DIR` is not used. an external adapter that reports `journal` is
+sent the same location in its `write` request
 ([external adapters](external-adapters.md#write)).
 
 when a run stops with operations already applied, its error says so, with the

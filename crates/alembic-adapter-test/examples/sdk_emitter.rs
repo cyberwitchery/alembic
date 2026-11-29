@@ -40,6 +40,7 @@ impl ExternalAdapter for SdkEmitter {
     fn capabilities(&mut self) -> ExternalCapabilities {
         ExternalCapabilities {
             role: ExternalRole::Emitter,
+            ..Default::default()
         }
     }
 }

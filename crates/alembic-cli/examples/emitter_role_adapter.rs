@@ -37,6 +37,7 @@ impl ExternalAdapter for EmitterRoleAdapter {
     fn capabilities(&mut self) -> ExternalCapabilities {
         ExternalCapabilities {
             role: ExternalRole::Emitter,
+            ..Default::default()
         }
     }
 }

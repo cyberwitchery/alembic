@@ -52,6 +52,7 @@ impl ExternalAdapter for ProvisioningEmitterAdapter {
     fn capabilities(&mut self) -> ExternalCapabilities {
         ExternalCapabilities {
             role: ExternalRole::Emitter,
+            ..Default::default()
         }
     }
 }

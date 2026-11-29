@@ -106,46 +106,73 @@ for more control, call `run_external_adapter()` directly and build custom
 
 ### journaled writes
 
-`write_journaled` receives the [`journal`](#write) the request named; its default
-ignores it and calls `write`. to resume a partial apply, override it and run the ops
-through `apply_non_delete_with_requested_journal`, the retry loop the built-in
-adapters use, with a `RetryApplyDriver` that applies one op. it is async, and a
+to resume a partial apply, report `journal` from `capabilities` and override
+`write_journaled`. the sdk calls it when the write request has a
+[`journal`](#write), and `write` when it has none. the default `write_journaled`
+returns `None`, and the sdk then refuses the write without applying anything.
+
+run the ops through `apply_non_delete_with_requested_journal`, the retry loop the
+built-in adapters use, with a `RetryApplyDriver` that applies one op. it takes an
+optional journal, so `write` can run the same code with `None`. it is async, and a
 postgres journal needs a tokio runtime and the sdk's `postgres` feature:
 
 ```rust
-fn write_journaled(
-    &mut self,
-    _schema: &alembic_core::Schema,
-    ops: &[Op],
-    _state: &StateData,
-    journal: Option<&JournalSpec>,
-) -> anyhow::Result<ApplyReport> {
-    let (creates_updates, deletes): (Vec<Op>, Vec<Op>) = ops
-        .iter()
-        .cloned()
-        .partition(|op| !matches!(op, Op::Delete { .. }));
-    tokio::runtime::Runtime::new()?.block_on(async {
-        let (result, previously_applied_count, journal) =
-            apply_non_delete_with_requested_journal(journal, &creates_updates, &mut self.driver)
-                .await?;
-        let mut applied = result.applied;
-        // deletes are not journaled: apply them after, and before `finish`
-        for op in &deletes {
-            self.delete(op)?; // your backend's delete
-            applied.push(AppliedOp {
-                uid: op.uid(),
-                type_name: op.type_name().clone(),
-                backend_id: None,
-            });
-        }
-        journal.finish().await?;
-        Ok(ApplyReport {
-            applied,
-            resumed: result.resumed,
-            previously_applied_count,
-            ..ApplyReport::default()
+impl ExternalAdapter for MyAdapter {
+    // setup, read, ...
+
+    fn write(
+        &mut self,
+        _schema: &alembic_core::Schema,
+        ops: &[Op],
+        _state: &StateData,
+    ) -> anyhow::Result<ApplyReport> {
+        self.apply(ops, None)
+    }
+
+    fn write_journaled(
+        &mut self,
+        _schema: &alembic_core::Schema,
+        ops: &[Op],
+        _state: &StateData,
+        journal: &JournalSpec,
+    ) -> Option<anyhow::Result<ApplyReport>> {
+        Some(self.apply(ops, Some(journal)))
+    }
+
+    fn capabilities(&mut self) -> ExternalCapabilities {
+        ExternalCapabilities { journal: true, ..Default::default() }
+    }
+}
+
+impl MyAdapter {
+    fn apply(&mut self, ops: &[Op], journal: Option<&JournalSpec>) -> anyhow::Result<ApplyReport> {
+        let (creates_updates, deletes): (Vec<Op>, Vec<Op>) = ops
+            .iter()
+            .cloned()
+            .partition(|op| !matches!(op, Op::Delete { .. }));
+        tokio::runtime::Runtime::new()?.block_on(async {
+            let (result, previously_applied_count, journal) =
+                apply_non_delete_with_requested_journal(journal, &creates_updates, &mut self.driver)
+                    .await?;
+            let mut applied = result.applied;
+            // deletes are not journaled: apply them after, and before `finish`
+            for op in &deletes {
+                self.delete(op)?; // your backend's delete
+                applied.push(AppliedOp {
+                    uid: op.uid(),
+                    type_name: op.type_name().clone(),
+                    backend_id: None,
+                });
+            }
+            journal.finish().await?;
+            Ok(ApplyReport {
+                applied,
+                resumed: result.resumed,
+                previously_applied_count,
+                ..ApplyReport::default()
+            })
         })
-    })
+    }
 }
 ```
 
@@ -268,8 +295,9 @@ reference here, since a schema pass cannot know them. the host merges it with th
 `ensure_schema` report, so fill only the categories your write actually created.
 
 the request may also carry a `journal` key, naming where this plan's apply journal
-lives so a write that fails partway can resume on any worker (`docs/state.md`). it
-follows the state backend and is absent when the run keeps no journal:
+lives so a write that fails partway can resume on any worker (`docs/state.md`). the
+host sends it only to an adapter whose [`capabilities`](#capabilities) report
+`journal`. it follows the state backend and is absent when the run keeps no journal:
 
 ```json
 "journal": { "storage": "file", "path": "/work/.alembic/external-1a2b3c4d_journal_5133211470659736648.yaml" }
@@ -283,8 +311,8 @@ connection url is not sent, so the external adapter must read
 inherits.
 
 for an adapter to properly support resuming via the journal,
-it must own the journal (as a file or db connection) and perform the
-following tasks:
+it must report `journal`, own the journal (as a file or db
+connection) and perform the following tasks:
 
 - record the creates and updates as they land (deletes are not journaled)
 - skip the ops that an earlier run recorded and answer them as
@@ -292,7 +320,7 @@ following tasks:
 - remove the journal once the whole write is through (deletes included)
 
 the rust sdk does all three ([journaled writes](#journaled-writes)). an adapter that
-ignores the journal key applies every op on every run.
+does not report `journal` gets no journal key, and applies every op on every run.
 
 ### ensure_schema
 
@@ -410,14 +438,19 @@ the adapter contract the adapter implements. the result carries a `role`:
   the plan was diffed against (`docs/cli.md`, apply), unless run with
   `--no-stale-check`.
 
+an adapter that can resume a partial apply also sets `"journal": true`, and the host
+then sends it the [`journal`](#write) with each write. an adapter that cannot resume
+leaves the key out, as the rust sdk does: a host that does not know the key rejects
+the whole answer and treats the adapter as `adapter`.
+
 an adapter that does not answer capabilities (the unknown-method error, or any
-other probe failure) defaults to `adapter`, so existing adapters keep working
-unchanged. the rust sdk answers it automatically: the trait's default reports
-`adapter`, and an adapter that implements one side overrides it in one method:
+other probe failure) defaults to `adapter` without a journal, so existing adapters
+keep working unchanged. the rust sdk answers it automatically: the trait's default
+reports `adapter`, and an adapter that implements one side overrides it in one method:
 
 ```rust
 fn capabilities(&mut self) -> ExternalCapabilities {
-    ExternalCapabilities { role: ExternalRole::Emitter }
+    ExternalCapabilities { role: ExternalRole::Emitter, ..Default::default() }
 }
 ```
 
