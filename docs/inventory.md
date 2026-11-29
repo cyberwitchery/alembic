@@ -45,7 +45,8 @@ a `uid` is a uuid string or `{ v5: { type, stable } }`, which loads as
 `docs/map.md`). the same expression works where the schema declares a ref (a
 ref key or attr, a `list_ref`, refs nested in `list`/`map` attrs), so an object
 and its references name one uid without writing the uuid out. both values are
-literal strings; a `json` attr holding a `v5` key stays json.
+literal strings; a `json` attr holding a `v5` key stays json. quote a uuid of
+only digits: unquoted, yaml reads it as a number.
 
 ## schema
 

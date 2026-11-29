@@ -81,6 +81,12 @@ impl<'de> Deserialize<'de> for AuthoredUid {
                 Uid::deserialize(de::value::StrDeserializer::<E>::new(value)).map(AuthoredUid)
             }
 
+            // a uuid of 32 digits overflows an integer, so unquoted it arrives here
+            // with its text already lost.
+            fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<AuthoredUid, E> {
+                Err(E::custom("uid reads as a number; quote it"))
+            }
+
             fn visit_map<A: MapAccess<'de>>(
                 self,
                 map: A,
@@ -638,6 +644,26 @@ objects:
                 "dcim.device.site: expected uuid, got object",
                 "dcim.rack.key.site: expected uuid, got object",
             ]
+        );
+    }
+
+    #[test]
+    fn an_unquoted_all_digit_uid_says_to_quote_it() {
+        let object = "    type: dcim.site\n    key: { slug: fra1 }\n";
+        let (_dir, path) = write_inventory(&format!(
+            "  - uid: 11111111111111111111111111111111\n{object}"
+        ));
+        let err = format!("{:#}", load_inventory(&path).unwrap_err());
+        assert!(err.contains("inv.yaml"), "{err}");
+        assert!(err.contains("uid reads as a number; quote it"), "{err}");
+        assert!(err.contains("line 16"), "{err}");
+
+        let (_dir, path) = write_inventory(&format!(
+            "  - uid: \"11111111111111111111111111111111\"\n{object}"
+        ));
+        assert_eq!(
+            load_inventory(&path).unwrap().objects[0].uid,
+            Uid::parse_str("11111111111111111111111111111111").unwrap()
         );
     }
 

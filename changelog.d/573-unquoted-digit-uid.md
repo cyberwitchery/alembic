@@ -1,0 +1,1 @@
+- **breaking** inventories: an unquoted `uid` of only digits reads as a number and fails to load; quote it (#573)
