@@ -201,10 +201,14 @@ fn resolve_ref_expressions(object: &mut alembic_core::Object, schema: &Schema) -
         None => String::new(),
     };
     let uid = object.uid;
-    let mut mint = |value: &JsonValue, context: &str| -> Result<Uid> {
+    let mut mint = |value: &JsonValue, context: &str| -> Result<Option<Uid>> {
+        if value.get("v5").is_none() {
+            // not an expression: validation reports it as a ref that is not a uuid.
+            return Ok(None);
+        }
         serde_json::from_value::<UidExpr>(value.clone())
             .map_err(|err| err.to_string())
-            .and_then(|expr| expr.mint().map_err(str::to_string))
+            .and_then(|expr| expr.mint().map(Some).map_err(str::to_string))
             .map_err(|err| {
                 InputError::Invalid(format!(
                     "{place}object {uid}: invalid uid expression in {context}: {err}"
@@ -350,8 +354,8 @@ fn merge_schema(current: &mut Option<Schema>, incoming: Option<Schema>) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::{index_uid_lines, load_inventory, merge_schema};
-    use alembic_core::{uid_v5, Schema, TypeSchema, Uid};
+    use super::{index_uid_lines, load_inventory, load_inventory_unvalidated, merge_schema};
+    use alembic_core::{uid_v5, Schema, TypeSchema, Uid, ValidationError};
     use std::collections::BTreeMap;
     use tempfile::tempdir;
 
@@ -556,6 +560,85 @@ objects:
         );
         let err = format!("{:#}", load_inventory(&path).unwrap_err());
         assert!(err.contains("inv.yaml:16: object 22222222-2222-2222-2222-222222222222: invalid uid expression in attrs.site: unknown field `extra`"), "{err}");
+
+        let (_dir, path) = write_inventory(
+            r#"  - uid: "22222222-2222-2222-2222-222222222222"
+    type: dcim.device
+    key: { name: leaf1 }
+    attrs:
+      site: { v5: { type: dcim.site, stable: fra1 }, name: fra1 }
+"#,
+        );
+        let err = format!("{:#}", load_inventory(&path).unwrap_err());
+        assert!(
+            err.contains("invalid uid expression in attrs.site: unknown field `name`"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_mapping_without_v5_in_a_ref_is_left_to_validation() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("inv.yaml");
+        let content = r#"schema:
+  types:
+    dcim.site:
+      key:
+        slug: { type: slug }
+      fields: {}
+    dcim.device:
+      key:
+        name: { type: slug }
+      fields:
+        site: { type: ref, target: dcim.site }
+        peers: { type: list_ref, target: dcim.site }
+        hops: { type: list, item: { type: ref, target: dcim.site } }
+        by_role: { type: map, value: { type: ref, target: dcim.site } }
+    dcim.rack:
+      key:
+        site: { type: ref, target: dcim.site }
+        name: { type: slug }
+      fields: {}
+objects:
+  - uid: "22222222-2222-2222-2222-222222222222"
+    type: dcim.device
+    key: { name: leaf1 }
+    attrs:
+      site: { name: fra1 }
+      peers: [{ name: fra1 }]
+      hops: [{ name: fra1 }]
+      by_role: { spine: { name: fra1 } }
+  - uid: "33333333-3333-3333-3333-333333333333"
+    type: dcim.rack
+    key:
+      site: { name: fra1 }
+      name: r1
+"#;
+        std::fs::write(&path, content).unwrap();
+        let inventory = load_inventory_unvalidated(&path).unwrap();
+        let mut invalid: Vec<_> = crate::validate(&inventory)
+            .errors
+            .into_iter()
+            .map(|error| match error {
+                ValidationError::InvalidValue {
+                    field,
+                    expected,
+                    actual,
+                } => format!("{field}: expected {expected}, got {actual}"),
+                other => panic!("{other}"),
+            })
+            .collect();
+        invalid.sort();
+        assert_eq!(
+            invalid,
+            [
+                "dcim.device.by_role: expected uuid, got object",
+                "dcim.device.hops: expected uuid, got object",
+                "dcim.device.peers: expected uuid, got object",
+                "dcim.device.site: expected uuid, got object",
+                "dcim.rack.key.site: expected uuid, got object",
+            ]
+        );
     }
 
     #[test]

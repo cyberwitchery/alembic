@@ -881,18 +881,19 @@ fn resolve_spec_object_ref_value(
     resolve_ref_exprs(field_type, value, context, &mut |value, context| {
         let spec: EmitUid = serde_json::from_value(value.clone())
             .with_context(|| format!("rule {}: invalid uid expression in {context}", ctx.rule))?;
-        resolve_uid_spec(&spec, ctx, context)
+        resolve_uid_spec(&spec, ctx, context).map(Some)
     })
 }
 
 /// replace each mapping a `field_type` value holds where a ref goes with the uid
-/// `mint` gives it; literal uuid strings and every other position are left as
-/// they are. shared by map's `objects:` entries and the inventory loader.
+/// `mint` gives it, or leave it where `mint` gives none; literal uuid strings and
+/// every other position are left as they are. shared by map's `objects:` entries
+/// and the inventory loader.
 pub(crate) fn resolve_ref_exprs(
     field_type: &FieldType,
     value: &mut JsonValue,
     context: &str,
-    mint: &mut dyn FnMut(&JsonValue, &str) -> Result<Uid>,
+    mint: &mut dyn FnMut(&JsonValue, &str) -> Result<Option<Uid>>,
 ) -> Result<()> {
     match field_type {
         FieldType::Ref { .. } => {
@@ -901,7 +902,9 @@ pub(crate) fn resolve_ref_exprs(
                 // validation.
                 return Ok(());
             };
-            *value = JsonValue::String(mint(value, context)?.to_string());
+            if let Some(uid) = mint(value, context)? {
+                *value = JsonValue::String(uid.to_string());
+            }
         }
         FieldType::ListRef { .. } => {
             if let JsonValue::Array(items) = value {
