@@ -850,6 +850,79 @@ mod tests {
         );
     }
 
+    /// a site create that conflicts (409) with a same-key site, written with key
+    /// adoption on or off.
+    async fn write_site_create_conflict(
+        adopt_by_key: bool,
+    ) -> anyhow::Result<alembic_adapter_sdk::ApplyReport> {
+        let server = MockServer::start();
+        let dir = tempdir().unwrap();
+        let mut state = StateStore::load(dir.path().join("state.json")).unwrap();
+        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
+
+        let _object_types = mock_list(
+            &server,
+            "/api/core/object-types/",
+            json!([
+                {
+                    "app_label": "dcim",
+                    "model": "site",
+                    "rest_api_endpoint": "/api/dcim/sites/",
+                    "features": ["custom-fields", "tags"]
+                }
+            ]),
+        );
+        let _custom_fields = server.mock(|when, then| {
+            when.method(GET).path("/api/extras/custom-fields/");
+            then.status(200).json_body(page(json!([])));
+        });
+        let _site_create = server.mock(|when, then| {
+            when.method(POST).path("/api/dcim/sites/");
+            then.status(409)
+                .json_body(json!({ "detail": "site with this name already exists." }));
+        });
+        let _site_lookup = server.mock(|when, then| {
+            when.method(GET).path("/api/dcim/sites/");
+            then.status(200).json_body(page(json!([
+                { "id": 7, "name": "FRA1", "slug": "fra1" }
+            ])));
+        });
+
+        let ops = vec![Op::Create {
+            uid: uid(1),
+            type_name: TypeName::new("dcim.site"),
+            desired: obj(
+                uid(1),
+                "dcim.site",
+                key("name", json!("FRA1")),
+                json!({ "name": "FRA1", "slug": "fra1" }),
+            ),
+        }];
+        let schema = site_name_schema();
+
+        state.set_adopt_by_key(adopt_by_key);
+        adapter.write(&schema, &ops, &state).await
+    }
+
+    #[tokio::test]
+    async fn create_conflict_adopts_the_existing_object() {
+        let report = write_site_create_conflict(true).await.unwrap();
+        assert_eq!(report.applied.len(), 1);
+        assert_eq!(report.applied[0].backend_id, Some(BackendId::Int(7)));
+        assert!(report.applied[0].adopted);
+    }
+
+    #[tokio::test]
+    async fn create_conflict_under_no_adopt_fails() {
+        let err = write_site_create_conflict(false).await.unwrap_err();
+        let chain = format!("{err:#}");
+        assert!(
+            chain.contains("conflicts with an existing object of the same key (backend id 7)"),
+            "{chain}"
+        );
+        assert!(chain.contains("--no-adopt"), "{chain}");
+    }
+
     #[tokio::test]
     async fn create_conflict_with_two_key_matches_is_refused() {
         // a conflict-recovery lookup finding two backend objects under the key

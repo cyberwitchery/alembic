@@ -52,6 +52,7 @@ impl Emitter for DjangoAdapter {
                         uid: *uid,
                         type_name: type_name.clone(),
                         backend_id: None,
+                        adopted: false,
                     })
                 }
                 Op::Update { .. } => {

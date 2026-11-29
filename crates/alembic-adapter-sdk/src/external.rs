@@ -547,6 +547,23 @@ mod tests {
     }
 
     #[test]
+    fn an_applied_op_says_adopted_only_when_it_adopted() {
+        let created: AppliedOp = serde_json::from_str(
+            r#"{"uid":"11111111-1111-1111-1111-111111111111","type_name":"device","backend_id":7}"#,
+        )
+        .unwrap();
+        assert!(!created.adopted);
+        assert!(!serde_json::to_string(&created).unwrap().contains("adopted"));
+        let adopted = AppliedOp {
+            adopted: true,
+            ..created
+        };
+        let json = serde_json::to_string(&adopted).unwrap();
+        assert!(json.contains(r#""adopted":true"#), "{json}");
+        assert!(serde_json::from_str::<AppliedOp>(&json).unwrap().adopted);
+    }
+
+    #[test]
     fn a_response_may_still_omit_result() {
         let response: ExternalResponse<ProvisionReport> =
             serde_json::from_str(r#"{"ok":true}"#).unwrap();
@@ -948,6 +965,7 @@ mod tests {
                 uid: op.uid(),
                 type_name: op.type_name().clone(),
                 backend_id: Some(BackendId::Int(op.uid().as_u128() as u64)),
+                adopted: false,
             })
         }
 

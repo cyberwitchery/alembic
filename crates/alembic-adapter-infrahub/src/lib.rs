@@ -244,25 +244,23 @@ impl InfrahubAdapter {
             Ok(response) => response,
             Err(err) => {
                 // a prior (possibly interrupted) run may already have created this
-                // object; adopt a matching existing object, surface a genuine create
+                // object; report a matching existing object as adopted (the engine
+                // decides whether the plan allows that), surface a genuine create
                 // failure, and don't mask a failure of the lookup itself.
                 let key = key_from_inventory(type_schema, desired, type_name)?;
                 match self
                     .find_backend_id(type_name, type_schema, &key, resolved)
                     .await
                 {
-                    // already there: adopt the existing object.
+                    // already there: report the existing object.
                     Ok(Some(existing)) => {
-                        tracing::warn!(
-                            type_name = %type_name,
-                            "create already exists; using existing object"
-                        );
                         let backend_id = BackendId::String(existing);
                         resolved.insert(uid, backend_id.clone());
                         return Ok(AppliedOp {
                             uid,
                             type_name: type_name.clone(),
                             backend_id: Some(backend_id),
+                            adopted: true,
                         });
                     }
                     // genuinely absent: surface the original create error.
@@ -298,6 +296,7 @@ impl InfrahubAdapter {
             uid,
             type_name: type_name.clone(),
             backend_id: Some(backend_id),
+            adopted: false,
         })
     }
 
@@ -352,6 +351,7 @@ impl InfrahubAdapter {
             uid,
             type_name: type_name.clone(),
             backend_id: Some(BackendId::String(id)),
+            adopted: false,
         })
     }
 
@@ -393,6 +393,7 @@ impl InfrahubAdapter {
                 uid,
                 type_name: type_name.clone(),
                 backend_id: None,
+                adopted: false,
             });
         };
 
@@ -432,6 +433,7 @@ impl InfrahubAdapter {
             uid,
             type_name: type_name.clone(),
             backend_id: None,
+            adopted: false,
         })
     }
 
@@ -3574,10 +3576,9 @@ schema { query: Query }
         );
     }
 
-    #[tokio::test]
-    async fn write_create_conflict_reuses_existing() {
-        // a create that errors because the object already exists (e.g. a prior,
-        // interrupted run created it) is recovered by looking it up by key.
+    /// a site create that errors because a same-key site exists, written with key
+    /// adoption on or off.
+    async fn write_site_create_conflict(adopt_by_key: bool) -> Result<ApplyReport> {
         let server = MockServer::start();
         server.mock(|when, then| {
             when.method(GET).path("/schema.graphql");
@@ -3625,13 +3626,36 @@ schema { query: Query }
             },
         }];
 
-        let state = StateStore::new(None, StateData::default());
-        let report = adapter.write(&schema, &ops, &state).await.unwrap();
+        let mut state = StateStore::new(None, StateData::default());
+        state.set_adopt_by_key(adopt_by_key);
+        adapter.write(&schema, &ops, &state).await
+    }
+
+    #[tokio::test]
+    async fn write_create_conflict_reuses_existing() {
+        // a create that errors because the object already exists (e.g. a prior,
+        // interrupted run created it) is recovered by looking it up by key, and
+        // reported as adopted.
+        let report = write_site_create_conflict(true).await.unwrap();
         assert_eq!(report.applied.len(), 1);
         assert_eq!(
             report.applied[0].backend_id,
             Some(BackendId::String("site-existing".to_string()))
         );
+        assert!(report.applied[0].adopted);
+    }
+
+    #[tokio::test]
+    async fn write_create_conflict_under_no_adopt_fails() {
+        let err = write_site_create_conflict(false).await.unwrap_err();
+        let chain = format!("{err:#}");
+        assert!(
+            chain.contains(
+                "conflicts with an existing object of the same key (backend id site-existing)"
+            ),
+            "{chain}"
+        );
+        assert!(chain.contains("--no-adopt"), "{chain}");
     }
 
     #[tokio::test]

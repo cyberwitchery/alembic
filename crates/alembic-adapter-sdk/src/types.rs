@@ -125,6 +125,11 @@ pub struct AppliedOp {
     #[serde(skip_serializing_if = "Option::is_none")]
     /// backend id returned by the adapter, if any.
     pub backend_id: Option<BackendId>,
+    /// the create met an existing object with the same key, and `backend_id` is that
+    /// object's. apply refuses it when the plan does not adopt by key: a built-in
+    /// writer before its next op, an external adapter after its whole write.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adopted: bool,
 }
 
 /// aggregated apply report.

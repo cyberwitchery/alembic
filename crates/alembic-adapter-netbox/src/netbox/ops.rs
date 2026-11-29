@@ -317,10 +317,11 @@ impl Emitter for NetBoxAdapter {
                             self.custom_fields_by_type,
                         )
                         .await
-                        .map(|backend_id| AppliedOp {
+                        .map(|(backend_id, adopted)| AppliedOp {
                             uid: op.uid(),
                             type_name: op.type_name().clone(),
                             backend_id: Some(BackendId::Int(backend_id)),
+                            adopted,
                         }),
                     Op::Update { .. } => self
                         .adapter
@@ -336,6 +337,7 @@ impl Emitter for NetBoxAdapter {
                             uid: op.uid(),
                             type_name: op.type_name().clone(),
                             backend_id: Some(BackendId::Int(backend_id)),
+                            adopted: false,
                         }),
                     Op::Delete { .. } => unreachable!("delete ops filtered before retry"),
                 }
@@ -382,6 +384,7 @@ impl Emitter for NetBoxAdapter {
                         uid: op.uid(),
                         type_name: op.type_name().clone(),
                         backend_id: Some(BackendId::Int(id)),
+                        adopted: false,
                     })
                     .collect())
             }
@@ -808,7 +811,7 @@ impl NetBoxAdapter {
         registry: &ObjectTypeRegistry,
         schema: &Schema,
         custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
-    ) -> Result<u64> {
+    ) -> Result<(u64, bool)> {
         let (uid, type_name, desired) = match op {
             Op::Create {
                 uid,
@@ -827,13 +830,8 @@ impl NetBoxAdapter {
                     .lookup_backend_id(type_name, &info, &type_schema, &desired.key, resolved)
                     .await?
                 {
-                    tracing::warn!(
-                        type_name = %type_name,
-                        key = %key_string(&desired.key),
-                        "create already exists; using existing object"
-                    );
                     resolved.insert(uid, existing);
-                    return Ok(existing);
+                    return Ok((existing, true));
                 }
                 return Err(err.into());
             }
@@ -844,7 +842,7 @@ impl NetBoxAdapter {
             .and_then(Value::as_u64)
             .ok_or_else(|| anyhow!("create {} returned no id", type_name))?;
         resolved.insert(uid, backend_id);
-        Ok(backend_id)
+        Ok((backend_id, false))
     }
 
     async fn apply_update(
@@ -1802,6 +1800,7 @@ fn deleted(op: &Op) -> AppliedOp {
         uid: op.uid(),
         type_name: op.type_name().clone(),
         backend_id: None,
+        adopted: false,
     }
 }
 
