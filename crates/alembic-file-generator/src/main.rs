@@ -1,7 +1,10 @@
 //! generate files for testing (a huge plan.json or inventory.json)
 
 use alembic_adapter_sdk::Op;
-use alembic_core::{key_string, uid_v5, Inventory, JsonMap, Key, Object, Schema, TypeName, Uid};
+use alembic_core::{
+    key_string, uid_v5, Inventory, JsonMap, Key, Object, Schema, Scope, ScopeEntry, ScopeValues,
+    TypeName, Uid,
+};
 use alembic_engine::Plan;
 use anyhow::{ensure, Context, Result};
 use clap::{Parser, ValueEnum};
@@ -17,6 +20,15 @@ const MODEL: &str = "dcim.devicetype";
 const MANUFACTURER: &str = "dcim.manufacturer";
 const INTERFACE: &str = "dcim.interface";
 const CABLE: &str = "dcim.cable";
+// nautobot places devices in locations of a location type, keeps roles in
+// extras, and points at a status object where netbox takes a string.
+const LOCATION: &str = "dcim.location";
+const LOCATION_TYPE: &str = "dcim.locationtype";
+const EXTRAS_ROLE: &str = "extras.role";
+const STATUS: &str = "extras.status";
+// statuses nautobot ships, so a create of one is adopted by its name.
+const ACTIVE: &str = "Active";
+const CONNECTED: &str = "Connected";
 
 // the devices are spread over fixed support pools, so the artifact stays linear
 // in the device count while every declared ref resolves. keep `MANUFACTURERS`
@@ -39,6 +51,30 @@ impl Kind {
         match self {
             Kind::Plan => "plan.json",
             Kind::Inventory => "inventory.json",
+        }
+    }
+}
+
+/// the backend whose types and fields the generated objects take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum Adapter {
+    Netbox,
+    Nautobot,
+}
+
+impl Adapter {
+    /// the type the devices are placed in, and the device field naming it.
+    fn site(self) -> (&'static str, &'static str) {
+        match self {
+            Adapter::Netbox => (SITE, "site"),
+            Adapter::Nautobot => (LOCATION, "location"),
+        }
+    }
+
+    fn role(self) -> &'static str {
+        match self {
+            Adapter::Netbox => ROLE,
+            Adapter::Nautobot => EXTRAS_ROLE,
         }
     }
 }
@@ -132,6 +168,9 @@ struct Args {
     /// the kind of file to generate.
     #[clap(short, long, value_enum, default_value_t = Kind::Plan)]
     kind: Kind,
+    /// the backend whose types and fields the objects take, so the file applies to it as is.
+    #[clap(short, long, value_enum, default_value_t = Adapter::Netbox)]
+    adapter: Adapter,
     /// output file; defaults to plan.json or inventory.json, per --kind.
     #[clap(short, long)]
     output: Option<PathBuf>,
@@ -202,26 +241,31 @@ fn main() -> Result<()> {
     let output = args
         .output
         .unwrap_or_else(|| PathBuf::from(args.kind.default_output()));
-    write_json(&render(args.kind, args.num_devices, &cabling)?, &output)
+    write_json(
+        &render(args.kind, args.adapter, args.num_devices, &cabling)?,
+        &output,
+    )
 }
 
 /// build the requested artifact and render it as pretty json.
-fn render(kind: Kind, num_devices: usize, cabling: &Cabling) -> Result<String> {
+fn render(kind: Kind, adapter: Adapter, num_devices: usize, cabling: &Cabling) -> Result<String> {
     match kind {
-        Kind::Plan => serde_json::to_string_pretty(&build_plan(num_devices, cabling)?),
-        Kind::Inventory => serde_json::to_string_pretty(&build_inventory(num_devices, cabling)?),
+        Kind::Plan => serde_json::to_string_pretty(&build_plan(adapter, num_devices, cabling)?),
+        Kind::Inventory => {
+            serde_json::to_string_pretty(&build_inventory(adapter, num_devices, cabling)?)
+        }
     }
     .context("serializing artifact")
 }
 
 /// build a plan of create operations, one per generated object.
-fn build_plan(num_devices: usize, cabling: &Cabling) -> Result<Plan> {
-    let ops = objects(num_devices, cabling)?
+fn build_plan(adapter: Adapter, num_devices: usize, cabling: &Cabling) -> Result<Plan> {
+    let ops = objects(adapter, num_devices, cabling)?
         .into_iter()
         .map(create_op)
         .collect();
     Ok(Plan {
-        schema: schema()?,
+        schema: schema(adapter)?,
         ops,
         summary: None,
         schema_preview: None,
@@ -231,12 +275,36 @@ fn build_plan(num_devices: usize, cabling: &Cabling) -> Result<Plan> {
 }
 
 /// build an inventory of the same objects the plan creates.
-fn build_inventory(num_devices: usize, cabling: &Cabling) -> Result<Inventory> {
+fn build_inventory(adapter: Adapter, num_devices: usize, cabling: &Cabling) -> Result<Inventory> {
+    let schema = schema(adapter)?;
     Ok(Inventory {
-        schema: schema()?,
-        scope: None,
-        objects: objects(num_devices, cabling)?,
+        scope: scope(adapter, &schema),
+        schema,
+        objects: objects(adapter, num_devices, cabling)?,
     })
+}
+
+/// what an inventory is complete over. nautobot ships statuses and roles of
+/// its own, so a nautobot inventory leaves the statuses out and claims only the
+/// generator's role names; netbox ships none of the generated types.
+fn scope(adapter: Adapter, schema: &Schema) -> Option<Scope> {
+    if adapter == Adapter::Netbox {
+        return None;
+    }
+    let roles: Vec<Value> = (0..ROLES).map(|i| json!(slug_of(EXTRAS_ROLE, i))).collect();
+    let entries = schema
+        .types
+        .keys()
+        .filter(|type_name| type_name.as_str() != STATUS)
+        .map(|type_name| {
+            let entry = if type_name == EXTRAS_ROLE {
+                ScopeEntry::from([("name".to_string(), ScopeValues::Many(roles.clone()))])
+            } else {
+                ScopeEntry::new()
+            };
+            (type_name.clone(), entry)
+        });
+    Some(Scope(entries.collect()))
 }
 
 fn create_op(desired: Object) -> Op {
@@ -256,92 +324,141 @@ fn write_json(json: &str, path: &Path) -> Result<()> {
 ///
 /// each pool is capped at the device count as well as its own size, so every
 /// emitted support object is referenced by at least one device.
-fn objects(num_devices: usize, cabling: &Cabling) -> Result<Vec<Object>> {
+fn objects(adapter: Adapter, num_devices: usize, cabling: &Cabling) -> Result<Vec<Object>> {
     let mut objects = Vec::new();
+    if adapter == Adapter::Nautobot {
+        if num_devices > 0 {
+            objects.push(status(ACTIVE)?);
+            objects.push(support_object(
+                adapter,
+                LOCATION_TYPE,
+                0,
+                [content_types()],
+            )?);
+        }
+        if !cabling.cables.is_empty() {
+            objects.push(status(CONNECTED)?);
+        }
+    }
     for i in 0..num_devices.min(MANUFACTURERS) {
-        objects.push(manufacturer(i)?);
+        objects.push(manufacturer(adapter, i)?);
     }
     for i in 0..num_devices.min(MODELS) {
-        objects.push(model(i)?);
+        objects.push(model(adapter, i)?);
     }
     for i in 0..num_devices.min(ROLES) {
-        objects.push(role(i)?);
+        objects.push(role(adapter, i)?);
     }
     for i in 0..num_devices.min(SITES) {
-        objects.push(site(i)?);
+        objects.push(site(adapter, i)?);
     }
 
     for i in 0..num_devices {
-        objects.push(device(i)?);
+        objects.push(device(adapter, i)?);
     }
 
     for &(i, device) in &cabling.interfaces {
-        objects.push(interface(i, device)?);
+        objects.push(interface(adapter, i, device)?);
     }
     for &(a, b) in &cabling.cables {
-        objects.push(cable(a, b)?);
+        objects.push(cable(adapter, a, b)?);
     }
     Ok(objects)
 }
 
-fn manufacturer(i: usize) -> Result<Object> {
-    let slug = slug_of(MANUFACTURER, i);
-    slug_object(
-        MANUFACTURER,
-        &slug,
-        [("name".to_string(), json!(format!("Manufacturer {i}")))],
-    )
+fn manufacturer(adapter: Adapter, i: usize) -> Result<Object> {
+    let attrs = match adapter {
+        Adapter::Netbox => vec![("name".to_string(), json!(format!("Manufacturer {i}")))],
+        Adapter::Nautobot => Vec::new(),
+    };
+    support_object(adapter, MANUFACTURER, i, attrs)
 }
 
-fn model(i: usize) -> Result<Object> {
-    let slug = slug_of(MODEL, i);
-    slug_object(
-        MODEL,
-        &slug,
-        [
-            (
-                "manufacturer".to_string(),
-                object_ref(MANUFACTURER, i % MANUFACTURERS),
-            ),
-            ("model".to_string(), json!(format!("Model {i}"))),
-        ],
-    )
+fn model(adapter: Adapter, i: usize) -> Result<Object> {
+    let mut attrs = vec![(
+        "manufacturer".to_string(),
+        object_ref(adapter, MANUFACTURER, i % MANUFACTURERS),
+    )];
+    if adapter == Adapter::Netbox {
+        attrs.push(("model".to_string(), json!(format!("Model {i}"))));
+    }
+    support_object(adapter, MODEL, i, attrs)
 }
 
-fn role(i: usize) -> Result<Object> {
-    let slug = slug_of(ROLE, i);
-    slug_object(
-        ROLE,
-        &slug,
-        [("name".to_string(), json!(format!("Role {i}")))],
-    )
+fn role(adapter: Adapter, i: usize) -> Result<Object> {
+    let attrs = match adapter {
+        Adapter::Netbox => ("name".to_string(), json!(format!("Role {i}"))),
+        Adapter::Nautobot => content_types(),
+    };
+    support_object(adapter, adapter.role(), i, [attrs])
 }
 
-fn site(i: usize) -> Result<Object> {
-    let slug = slug_of(SITE, i);
-    slug_object(
-        SITE,
-        &slug,
-        [
+fn site(adapter: Adapter, i: usize) -> Result<Object> {
+    let attrs = match adapter {
+        Adapter::Netbox => [
             ("name".to_string(), json!(format!("Site {i}"))),
             ("status".to_string(), json!("active")),
         ],
+        Adapter::Nautobot => [
+            ("status".to_string(), status_ref(ACTIVE)),
+            (
+                "location_type".to_string(),
+                object_ref(adapter, LOCATION_TYPE, 0),
+            ),
+        ],
+    };
+    support_object(adapter, adapter.site().0, i, attrs)
+}
+
+/// the models a nautobot role or location type admits.
+fn content_types() -> (String, Value) {
+    ("content_types".to_string(), json!([DEVICE]))
+}
+
+/// a nautobot status, keyed on the name it ships with.
+fn status(name: &str) -> Result<Object> {
+    object(
+        STATUS,
+        status_key(name),
+        [("name".to_string(), json!(name))],
     )
 }
 
+fn status_key(name: &str) -> Key {
+    Key::from(BTreeMap::from([("name".to_string(), json!(name))]))
+}
+
+fn status_ref(name: &str) -> Value {
+    json!(uid_of(STATUS, &status_key(name)).to_string())
+}
+
 /// build a single `dcim.device`, pointing at one member of each support pool.
-fn device(i: usize) -> Result<Object> {
+fn device(adapter: Adapter, i: usize) -> Result<Object> {
     let name = device_name(i);
+    let (site_type, site_field) = adapter.site();
+    let status = match adapter {
+        Adapter::Netbox => json!("active"),
+        Adapter::Nautobot => status_ref(ACTIVE),
+    };
     // `name` is declared in both `key` and `fields`, so it is carried in both.
     object(
         DEVICE,
         device_key(i),
         [
             ("name".to_string(), json!(name)),
-            ("site".to_string(), object_ref(SITE, i % SITES)),
-            ("role".to_string(), object_ref(ROLE, i % ROLES)),
-            ("device_type".to_string(), object_ref(MODEL, i % MODELS)),
-            ("status".to_string(), json!("active")),
+            (
+                site_field.to_string(),
+                object_ref(adapter, site_type, i % SITES),
+            ),
+            (
+                "role".to_string(),
+                object_ref(adapter, adapter.role(), i % ROLES),
+            ),
+            (
+                "device_type".to_string(),
+                object_ref(adapter, MODEL, i % MODELS),
+            ),
+            ("status".to_string(), status),
         ],
     )
 }
@@ -358,7 +475,7 @@ fn device_key(i: usize) -> Key {
 }
 
 /// build a single `dcim.interface` on device `device`.
-fn interface(i: usize, device: usize) -> Result<Object> {
+fn interface(adapter: Adapter, i: usize, device: usize) -> Result<Object> {
     let key = interface_key(i, device);
     // `device` and `name` are declared in both `key` and `fields`, so they are carried in both.
     let mut attrs = BTreeMap::clone(&key);
@@ -366,6 +483,9 @@ fn interface(i: usize, device: usize) -> Result<Object> {
         ("type".to_string(), json!("25gbase-x-sfp28")),
         ("enabled".to_string(), Value::Bool(true)),
     ]);
+    if adapter == Adapter::Nautobot {
+        attrs.insert("status".to_string(), status_ref(ACTIVE));
+    }
     object(INTERFACE, key, attrs)
 }
 
@@ -386,30 +506,43 @@ fn interface_key(i: usize, device: usize) -> Key {
 /// build a single `dcim.cable` joining interfaces `a` and `b`, each given as
 /// `(interface, device)`. the label names both ends, so a cable is the same
 /// identity across runs only while it joins the same two interfaces.
-fn cable(a: (usize, usize), b: (usize, usize)) -> Result<Object> {
+fn cable(adapter: Adapter, a: (usize, usize), b: (usize, usize)) -> Result<Object> {
     let end = |(i, device)| format!("{}:{}", device_name(device), interface_name(i));
     let label = json!(format!("{}-{}", end(a), end(b)));
-    let termination = |(i, device)| json!([uid_of(INTERFACE, &interface_key(i, device))]);
+    let uid = |(i, device)| uid_of(INTERFACE, &interface_key(i, device));
+    let mut attrs = BTreeMap::from([("label".to_string(), label.clone())]);
+    match adapter {
+        Adapter::Netbox => attrs.extend([
+            ("a_terminations".to_string(), json!([uid(a)])),
+            ("b_terminations".to_string(), json!([uid(b)])),
+        ]),
+        // nautobot takes one interface per end, as a type and an id.
+        Adapter::Nautobot => attrs.extend([
+            ("status".to_string(), status_ref(CONNECTED)),
+            ("termination_a_type".to_string(), json!(INTERFACE)),
+            ("termination_a_id".to_string(), json!(uid(a))),
+            ("termination_b_type".to_string(), json!(INTERFACE)),
+            ("termination_b_id".to_string(), json!(uid(b))),
+        ]),
+    }
     object(
         CABLE,
-        Key::from(BTreeMap::from([("label".to_string(), label.clone())])),
-        [
-            ("label".to_string(), label),
-            ("a_terminations".to_string(), termination(a)),
-            ("b_terminations".to_string(), termination(b)),
-        ],
+        Key::from(BTreeMap::from([("label".to_string(), label)])),
+        attrs,
     )
 }
 
-/// the support types are keyed on a slug and all carry it as an attribute too.
-fn slug_object(
+/// support object `i` of `type_name`, carrying its key as an attribute too.
+fn support_object(
+    adapter: Adapter,
     type_name: &str,
-    slug: &str,
+    i: usize,
     attrs: impl IntoIterator<Item = (String, Value)>,
 ) -> Result<Object> {
-    let mut all = BTreeMap::from([("slug".to_string(), json!(slug))]);
+    let key = support_key(adapter, type_name, i);
+    let mut all = BTreeMap::clone(&key);
     all.extend(attrs);
-    object(type_name, slug_key(slug), all)
+    object(type_name, key, all)
 }
 
 /// build an object whose uid is derived from its key, as the engine's own
@@ -440,22 +573,35 @@ fn slug_of(type_name: &str, i: usize) -> String {
     format!("{}_{i}", type_name.replace('.', "_"))
 }
 
-fn slug_key(slug: &str) -> Key {
-    Key::from(BTreeMap::from([("slug".to_string(), json!(slug))]))
+/// netbox keys a support object on its slug; nautobot has none, so the same
+/// value keys its name, or a device type's model.
+fn support_key(adapter: Adapter, type_name: &str, i: usize) -> Key {
+    let field = match adapter {
+        Adapter::Netbox => "slug",
+        Adapter::Nautobot if type_name == MODEL => "model",
+        Adapter::Nautobot => "name",
+    };
+    Key::from(BTreeMap::from([(
+        field.to_string(),
+        json!(slug_of(type_name, i)),
+    )]))
 }
 
 /// the uid of support object `i`, as a ref attribute value.
-fn object_ref(type_name: &str, i: usize) -> Value {
-    json!(support_uid(type_name, i).to_string())
+fn object_ref(adapter: Adapter, type_name: &str, i: usize) -> Value {
+    json!(uid_of(type_name, &support_key(adapter, type_name, i)).to_string())
 }
 
-fn support_uid(type_name: &str, i: usize) -> Uid {
-    uid_of(type_name, &slug_key(&slug_of(type_name, i)))
+/// the schema every artifact for `adapter` carries.
+fn schema(adapter: Adapter) -> Result<Schema> {
+    let schema_yaml = match adapter {
+        Adapter::Netbox => NETBOX_SCHEMA,
+        Adapter::Nautobot => NAUTOBOT_SCHEMA,
+    };
+    alembic_engine::yaml::from_str(schema_yaml).context("parsing embedded schema")
 }
 
-/// the schema shared by every generated artifact.
-fn schema() -> Result<Schema> {
-    let schema_yaml = r"
+const NETBOX_SCHEMA: &str = r"
 types:
     dcim.manufacturer:
       key:
@@ -540,8 +686,64 @@ types:
         a_terminations: { type: list_ref, target: dcim.interface }
         b_terminations: { type: list_ref, target: dcim.interface }";
 
-    alembic_engine::yaml::from_str(schema_yaml).context("parsing embedded schema")
-}
+const NAUTOBOT_SCHEMA: &str = r"
+types:
+    extras.status:
+      key: { name: { type: string } }
+      fields:
+        name: { type: string }
+    extras.role:
+      key: { name: { type: string } }
+      fields:
+        name: { type: string }
+        content_types: { type: json }
+    dcim.locationtype:
+      key: { name: { type: string } }
+      fields:
+        name: { type: string }
+        content_types: { type: json }
+    dcim.location:
+      key: { name: { type: string } }
+      fields:
+        name: { type: string }
+        status: { type: ref, target: extras.status }
+        location_type: { type: ref, target: dcim.locationtype }
+    dcim.manufacturer:
+      key: { name: { type: string } }
+      fields:
+        name: { type: string }
+    dcim.devicetype:
+      key: { model: { type: string } }
+      fields:
+        manufacturer: { type: ref, target: dcim.manufacturer }
+        model: { type: string }
+    dcim.device:
+      key: { name: { type: string } }
+      fields:
+        name: { type: string }
+        location: { type: ref, target: dcim.location }
+        role: { type: ref, target: extras.role }
+        device_type: { type: ref, target: dcim.devicetype }
+        status: { type: ref, target: extras.status }
+    dcim.interface:
+      key:
+        device: { type: ref, target: dcim.device }
+        name: { type: string }
+      fields:
+        name: { type: string }
+        device: { type: ref, target: dcim.device }
+        type: { type: string }
+        status: { type: ref, target: extras.status }
+        enabled: { type: bool }
+    dcim.cable:
+      key: { label: { type: string } }
+      fields:
+        label: { type: string }
+        status: { type: ref, target: extras.status }
+        termination_a_type: { type: string }
+        termination_a_id: { type: ref, target: dcim.interface }
+        termination_b_type: { type: string }
+        termination_b_id: { type: ref, target: dcim.interface }";
 
 #[cfg(test)]
 mod tests {
@@ -550,6 +752,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     const INTERFACES: usize = 8;
+    const ADAPTERS: [Adapter; 2] = [Adapter::Netbox, Adapter::Nautobot];
 
     fn parse(args: &[&str]) -> Args {
         Args::try_parse_from(["alembic-file-generator"].iter().chain(args))
@@ -623,18 +826,20 @@ mod tests {
     fn every_declared_type_is_generated() {
         // the schema is only worth carrying for the types the generator emits,
         // so the claim is checked against the schema rather than a second list.
-        let inventory =
-            build_inventory(20, &paired(20, INTERFACES)).expect("inventory should build");
-        let emitted: BTreeSet<_> = inventory
-            .objects
-            .iter()
-            .map(|object| object.type_name.to_string())
-            .collect();
-        for type_name in inventory.schema.types.keys() {
-            assert!(
-                emitted.contains(type_name),
-                "schema declares {type_name} but nothing generates it"
-            );
+        for adapter in ADAPTERS {
+            let inventory = build_inventory(adapter, 20, &paired(20, INTERFACES))
+                .expect("inventory should build");
+            let emitted: BTreeSet<_> = inventory
+                .objects
+                .iter()
+                .map(|object| object.type_name.to_string())
+                .collect();
+            for type_name in inventory.schema.types.keys() {
+                assert!(
+                    emitted.contains(type_name),
+                    "{adapter:?} schema declares {type_name} but nothing generates it"
+                );
+            }
         }
     }
 
@@ -642,16 +847,23 @@ mod tests {
     fn generated_inventory_validates_against_the_embedded_schema() {
         // the regression the generator shipped: empty keys made every device
         // one identity, and `validate` rejected the lot.
-        for n in [0, 1, 2, 3, 17, 40] {
-            let inventory = build_inventory(n, &paired(n, n)).expect("inventory should build");
-            assert_eq!(errors(&inventory), Vec::<String>::new(), "at n = {n}");
+        for adapter in ADAPTERS {
+            for n in [0, 1, 2, 3, 17, 40] {
+                let inventory =
+                    build_inventory(adapter, n, &paired(n, n)).expect("inventory should build");
+                assert_eq!(
+                    errors(&inventory),
+                    Vec::<String>::new(),
+                    "{adapter:?} at n = {n}"
+                );
+            }
         }
     }
 
     #[test]
     fn generated_plan_objects_validate_as_an_inventory() {
         for n in [0, 1, 3, 17] {
-            let plan = build_plan(n, &paired(n, n)).expect("plan should build");
+            let plan = build_plan(Adapter::Netbox, n, &paired(n, n)).expect("plan should build");
             let inventory = plan_as_inventory(&plan);
             assert_eq!(errors(&inventory), Vec::<String>::new(), "at n = {n}");
         }
@@ -659,16 +871,18 @@ mod tests {
 
     #[test]
     fn every_object_derives_its_uid_from_its_key() {
-        let inventory =
-            build_inventory(30, &paired(30, INTERFACES)).expect("inventory should build");
-        for object in &inventory.objects {
-            assert_eq!(
-                object.uid,
-                uid_v5(object.type_name.as_str(), &key_string(&object.key)),
-                "{} {:?}",
-                object.type_name,
-                object.key
-            );
+        for adapter in ADAPTERS {
+            let inventory = build_inventory(adapter, 30, &paired(30, INTERFACES))
+                .expect("inventory should build");
+            for object in &inventory.objects {
+                assert_eq!(
+                    object.uid,
+                    uid_v5(object.type_name.as_str(), &key_string(&object.key)),
+                    "{} {:?}",
+                    object.type_name,
+                    object.key
+                );
+            }
         }
     }
 
@@ -702,18 +916,21 @@ mod tests {
     fn every_support_object_is_referenced() {
         // an unreferenced pool member is dead weight in every generated file;
         // which interfaces stay uncabled is pinned by its own tests below.
-        for (n, i) in [(1, 8), (3, 8), (9, 7), (40, 8), (40, 40)] {
-            let inventory = build_inventory(n, &paired(n, i)).expect("inventory should build");
-            let referenced = referenced(&inventory.objects);
-            for object in &inventory.objects {
-                if [DEVICE, INTERFACE, CABLE].contains(&object.type_name.as_str()) {
-                    continue;
+        for adapter in ADAPTERS {
+            for (n, i) in [(1, 8), (3, 8), (9, 7), (40, 8), (40, 40)] {
+                let inventory =
+                    build_inventory(adapter, n, &paired(n, i)).expect("inventory should build");
+                let referenced = referenced(&inventory.objects);
+                for object in &inventory.objects {
+                    if [DEVICE, INTERFACE, CABLE].contains(&object.type_name.as_str()) {
+                        continue;
+                    }
+                    assert!(
+                        referenced.contains(&object.uid),
+                        "{adapter:?}: nothing references {} at n = {n}, i = {i}",
+                        key_string(&object.key)
+                    );
                 }
-                assert!(
-                    referenced.contains(&object.uid),
-                    "nothing references {} at n = {n}, i = {i}",
-                    key_string(&object.key)
-                );
             }
         }
     }
@@ -721,7 +938,7 @@ mod tests {
     #[test]
     fn every_interface_is_cabled_at_an_even_count() {
         for (n, i) in [(2, 8), (3, 8), (9, 2), (40, 40)] {
-            let objects = objects(n, &paired(n, i)).expect("objects should build");
+            let objects = objects(Adapter::Netbox, n, &paired(n, i)).expect("objects should build");
             assert_eq!(
                 uncabled(&objects),
                 Vec::<String>::new(),
@@ -733,7 +950,7 @@ mod tests {
     #[test]
     fn an_odd_interface_out_is_left_uncabled() {
         for (n, i) in [(2, 1), (5, 7), (9, 9)] {
-            let objects = objects(n, &paired(n, i)).expect("objects should build");
+            let objects = objects(Adapter::Netbox, n, &paired(n, i)).expect("objects should build");
             assert_eq!(
                 uncabled(&objects),
                 vec![interface_name(i - 1)],
@@ -747,7 +964,8 @@ mod tests {
         // interfaces and cables scale with their own count, so only the pools
         // are counted here.
         let support = |n| {
-            let inventory = build_inventory(n, &paired(n, n)).expect("inventory should build");
+            let inventory =
+                build_inventory(Adapter::Netbox, n, &paired(n, n)).expect("inventory should build");
             inventory
                 .objects
                 .iter()
@@ -765,7 +983,7 @@ mod tests {
     fn the_default_interface_count_grows_with_the_devices() {
         let pools = MANUFACTURERS + MODELS + ROLES + SITES;
         for n in [1000, 2001] {
-            let objects = objects(n, &paired(n, n)).expect("objects should build");
+            let objects = objects(Adapter::Netbox, n, &paired(n, n)).expect("objects should build");
             // a device, an interface and half a cable each.
             assert_eq!(objects.len(), pools + n + n + n / 2, "at n = {n}");
         }
@@ -790,7 +1008,7 @@ mod tests {
     #[test]
     fn interface_count_is_independent_of_the_device_count() {
         for (n, i) in [(3, 8), (20, 8), (5, 0), (5, 7)] {
-            let objects = objects(n, &paired(n, i)).expect("objects should build");
+            let objects = objects(Adapter::Netbox, n, &paired(n, i)).expect("objects should build");
             assert_eq!(interface_devices(&objects).len(), i, "at n = {n}, i = {i}");
             assert_eq!(cables(&objects).len(), i / 2, "at n = {n}, i = {i}");
         }
@@ -798,13 +1016,13 @@ mod tests {
 
     #[test]
     fn interfaces_are_spread_over_the_devices_in_turn() {
-        let objects = objects(3, &paired(3, 8)).expect("objects should build");
+        let objects = objects(Adapter::Netbox, 3, &paired(3, 8)).expect("objects should build");
         for (i, object) in objects
             .iter()
             .filter(|object| object.type_name.as_str() == INTERFACE)
             .enumerate()
         {
-            let device = device(i % 3).expect("device should build");
+            let device = device(Adapter::Netbox, i % 3).expect("device should build");
             assert_eq!(object.attrs["device"], json!(device.uid.to_string()));
         }
     }
@@ -816,13 +1034,13 @@ mod tests {
             "8 interfaces need at least one device to sit on"
         );
         assert!(parse(&["-n", "0", "-i", "8"]).cabling().is_err());
-        let objects = objects(0, &paired(0, 0)).expect("objects should build");
+        let objects = objects(Adapter::Netbox, 0, &paired(0, 0)).expect("objects should build");
         assert!(objects.is_empty());
     }
 
     #[test]
     fn one_device_means_no_cables() {
-        let objects = objects(1, &paired(1, 8)).expect("objects should build");
+        let objects = objects(Adapter::Netbox, 1, &paired(1, 8)).expect("objects should build");
         assert_eq!(interface_devices(&objects).len(), 8);
         assert!(cables(&objects).is_empty());
         assert_eq!(uncabled(&objects).len(), 8);
@@ -830,21 +1048,21 @@ mod tests {
 
     #[test]
     fn a_cable_is_labelled_by_both_of_its_ends() {
-        let joined = cable((0, 0), (1, 1)).expect("cable should build");
+        let joined = cable(Adapter::Netbox, (0, 0), (1, 1)).expect("cable should build");
         assert_eq!(
             joined.key.get("label"),
             Some(&json!("device_0:interface_0-device_1:interface_1"))
         );
 
         // the same pair of interface names on other devices is another cable.
-        let elsewhere = cable((0, 0), (1, 2)).expect("cable should build");
+        let elsewhere = cable(Adapter::Netbox, (0, 0), (1, 2)).expect("cable should build");
         assert_ne!(joined.uid, elsewhere.uid);
     }
 
     #[test]
     fn cables_join_two_devices_once_there_are_two() {
         for (n, i) in [(2, 8), (3, 8), (4, 8), (8, 8), (2, 20), (20, 8)] {
-            let objects = objects(n, &paired(n, i)).expect("objects should build");
+            let objects = objects(Adapter::Netbox, n, &paired(n, i)).expect("objects should build");
             let on = interface_devices(&objects);
             for cable in cables(&objects) {
                 let end = |side: &str| {
@@ -862,8 +1080,10 @@ mod tests {
 
     #[test]
     fn build_plan_has_an_op_per_generated_object() {
-        let plan = build_plan(7, &paired(7, INTERFACES)).expect("plan should build");
-        let objects = objects(7, &paired(7, INTERFACES)).expect("objects should build");
+        let plan =
+            build_plan(Adapter::Netbox, 7, &paired(7, INTERFACES)).expect("plan should build");
+        let objects =
+            objects(Adapter::Netbox, 7, &paired(7, INTERFACES)).expect("objects should build");
         assert_eq!(plan.ops.len(), objects.len());
         assert_eq!(create_ops(&plan).len(), objects.len());
         assert_eq!(devices(&objects).len(), 7);
@@ -871,27 +1091,101 @@ mod tests {
 
     #[test]
     fn build_plan_with_zero_ops_is_empty() {
-        let plan = build_plan(0, &paired(0, 0)).expect("empty plan should build");
+        let plan = build_plan(Adapter::Netbox, 0, &paired(0, 0)).expect("empty plan should build");
         assert!(plan.ops.is_empty());
-        let inventory = build_inventory(0, &paired(0, 0)).expect("empty inventory should build");
+        let inventory = build_inventory(Adapter::Netbox, 0, &paired(0, 0))
+            .expect("empty inventory should build");
         assert!(inventory.objects.is_empty());
+    }
+
+    /// whether `scope` has an entry for the object's type that admits its key.
+    fn in_scope(scope: &Scope, object: &Object) -> bool {
+        scope.0.get(object.type_name.as_str()).is_some_and(|entry| {
+            entry
+                .iter()
+                .all(|(field, values)| object.key.get(field).is_some_and(|v| values.admits(v)))
+        })
+    }
+
+    /// the inventory `alembic-file-generator -a nautobot -k inventory` writes.
+    fn nautobot_inventory(args: &[&str]) -> Inventory {
+        let args = parse(&[&["-a", "nautobot", "-k", "inventory"], args].concat());
+        let cabling = args.cabling().expect("should cable");
+        let json = render(args.kind, args.adapter, args.num_devices, &cabling)
+            .expect("inventory should render");
+        serde_json::from_str(&json).expect("rendered inventory should parse")
+    }
+
+    #[test]
+    fn a_nautobot_inventory_scope_leaves_out_the_statuses_nautobot_ships() {
+        // without a scope an inventory is complete over every declared type,
+        // and `--allow-delete` would plan deletes of nautobot's own statuses.
+        for (args, cables) in [
+            (&["-n", "4", "-t", "ring"][..], true),
+            (&["-n", "1"], false),
+        ] {
+            let inventory = nautobot_inventory(args);
+            assert_eq!(
+                inventory
+                    .objects
+                    .iter()
+                    .any(|o| o.type_name.as_str() == CABLE),
+                cables,
+                "{args:?}"
+            );
+            let scope = inventory
+                .scope
+                .as_ref()
+                .expect("nautobot inventory has a scope");
+            let claimed: BTreeSet<&String> = scope.0.keys().collect();
+            let declared: BTreeSet<&String> = inventory
+                .schema
+                .types
+                .keys()
+                .filter(|type_name| type_name.as_str() != STATUS)
+                .collect();
+            assert_eq!(claimed, declared, "{args:?}");
+            for object in &inventory.objects {
+                assert_eq!(
+                    in_scope(scope, object),
+                    object.type_name.as_str() != STATUS,
+                    "{args:?}: {} {:?}",
+                    object.type_name,
+                    object.key
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_nautobot_inventory_claims_only_the_generators_roles() {
+        let inventory = nautobot_inventory(&["-n", "1"]);
+        let scope = inventory.scope.expect("nautobot inventory has a scope");
+        let roles = &scope.0[EXTRAS_ROLE]["name"];
+        for i in 0..ROLES {
+            assert!(roles.admits(&json!(slug_of(EXTRAS_ROLE, i))), "role {i}");
+        }
+        assert!(!roles.admits(&json!("a role nautobot ships")));
     }
 
     #[test]
     fn build_inventory_carries_the_same_schema_as_the_plan() {
-        let plan = build_plan(3, &paired(3, INTERFACES)).expect("plan should build");
-        let inventory = build_inventory(3, &paired(3, INTERFACES)).expect("inventory should build");
+        let plan =
+            build_plan(Adapter::Netbox, 3, &paired(3, INTERFACES)).expect("plan should build");
+        let inventory = build_inventory(Adapter::Netbox, 3, &paired(3, INTERFACES))
+            .expect("inventory should build");
         assert_eq!(inventory.schema, plan.schema);
         assert_eq!(
             inventory.objects,
-            objects(3, &paired(3, INTERFACES)).expect("objects should build"),
+            objects(Adapter::Netbox, 3, &paired(3, INTERFACES)).expect("objects should build"),
             "the two kinds describe the same objects"
         );
     }
 
     #[test]
     fn every_op_agrees_with_the_object_it_carries() {
-        let plan = build_plan(9, &paired(9, INTERFACES)).expect("plan should build");
+        let plan =
+            build_plan(Adapter::Netbox, 9, &paired(9, INTERFACES)).expect("plan should build");
         for op in &plan.ops {
             let Op::Create {
                 uid,
@@ -908,21 +1202,30 @@ mod tests {
 
     #[test]
     fn device_carries_its_name_in_the_key_and_resolves_its_refs() {
-        let device = device(42).expect("device should build");
+        let device = device(Adapter::Netbox, 42).expect("device should build");
         assert_eq!(device.type_name, TypeName::new(DEVICE));
         assert_eq!(device.key.get("name"), Some(&json!("device_42")));
         assert_eq!(device.attrs.get("name"), Some(&json!("device_42")));
         assert_eq!(device.uid, uid_v5(DEVICE, &key_string(&device.key)));
 
         // 42 % 8, 42 % 4 and 42 % 4 pick the pool members.
-        assert_eq!(device.attrs.get("site"), Some(&object_ref(SITE, 2)));
-        assert_eq!(device.attrs.get("role"), Some(&object_ref(ROLE, 2)));
-        assert_eq!(device.attrs.get("device_type"), Some(&object_ref(MODEL, 2)));
+        assert_eq!(
+            device.attrs.get("site"),
+            Some(&object_ref(Adapter::Netbox, SITE, 2))
+        );
+        assert_eq!(
+            device.attrs.get("role"),
+            Some(&object_ref(Adapter::Netbox, ROLE, 2))
+        );
+        assert_eq!(
+            device.attrs.get("device_type"),
+            Some(&object_ref(Adapter::Netbox, MODEL, 2))
+        );
     }
 
     #[test]
     fn interface_names_are_unique_per_device_not_globally() {
-        let on = |device| interface(0, device).expect("interface should build");
+        let on = |device| interface(Adapter::Netbox, 0, device).expect("interface should build");
         let (a, b) = (on(1), on(2));
         assert_eq!(a.key.get("name"), b.key.get("name"));
         assert_eq!(a.key.get("device"), a.attrs.get("device"));
@@ -935,17 +1238,23 @@ mod tests {
         // `Key`'s field order is what `key_string` hashes and what the uid is
         // derived from, so the rendered bytes are pinned rather than assumed.
         assert_eq!(
-            key_string(&device(1).expect("device should build").key),
+            key_string(&device(Adapter::Netbox, 1).expect("device should build").key),
             r#"{"name":"device_1"}"#
         );
         assert_eq!(
-            key_string(&manufacturer(1).expect("manufacturer should build").key),
+            key_string(
+                &manufacturer(Adapter::Netbox, 1)
+                    .expect("manufacturer should build")
+                    .key
+            ),
             r#"{"slug":"dcim_manufacturer_1"}"#
         );
 
         for kind in [Kind::Plan, Kind::Inventory] {
-            let first = render(kind, 5, &paired(5, INTERFACES)).expect("artifact should render");
-            let second = render(kind, 5, &paired(5, INTERFACES)).expect("artifact should render");
+            let first = render(kind, Adapter::Netbox, 5, &paired(5, INTERFACES))
+                .expect("artifact should render");
+            let second = render(kind, Adapter::Netbox, 5, &paired(5, INTERFACES))
+                .expect("artifact should render");
             assert_eq!(first, second, "{kind:?} is not byte-stable");
         }
     }
@@ -954,8 +1263,13 @@ mod tests {
     fn round_trip(kind: Kind, num_devices: usize) -> String {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("out.json");
-        let json = render(kind, num_devices, &paired(num_devices, INTERFACES))
-            .expect("artifact should render");
+        let json = render(
+            kind,
+            Adapter::Netbox,
+            num_devices,
+            &paired(num_devices, INTERFACES),
+        )
+        .expect("artifact should render");
         write_json(&json, &path).expect("artifact should write");
         fs::read_to_string(&path).expect("output should exist")
     }
@@ -978,7 +1292,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         // a path whose parent directory does not exist cannot be written.
         let path = dir.path().join("does/not/exist/plan.json");
-        let json = render(Kind::Plan, 1, &paired(1, INTERFACES)).expect("plan should render");
+        let json = render(Kind::Plan, Adapter::Netbox, 1, &paired(1, INTERFACES))
+            .expect("plan should render");
         let err = write_json(&json, &path).unwrap_err();
         assert_eq!(err.to_string(), format!("writing to {}", path.display()));
     }
@@ -995,12 +1310,18 @@ mod tests {
 
     /// the devices each cable joins, as device indices, in emitted order.
     fn cabled_devices(n: usize, links: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
-        let objects = objects(n, &Cabling::links(n, &links).expect("links should cable"))
-            .expect("objects should build");
+        let objects = objects(
+            Adapter::Netbox,
+            n,
+            &Cabling::links(n, &links).expect("links should cable"),
+        )
+        .expect("objects should build");
         let on = interface_devices(&objects);
         let index = |uid: &Value| {
             (0..n)
-                .find(|&d| *uid == json!(device(d).expect("device").uid.to_string()))
+                .find(|&d| {
+                    *uid == json!(device(Adapter::Netbox, d).expect("device").uid.to_string())
+                })
                 .expect("a generated device")
         };
         cables(&objects)
@@ -1053,14 +1374,18 @@ mod tests {
             ("mesh", 5, mesh(5)),
             ("leaf-spine", 6, leaf_spine(6, 2).expect("leaf-spine")),
         ] {
-            let objects = objects(n, &Cabling::links(n, &links).expect("links should cable"))
-                .expect("objects should build");
+            let objects = objects(
+                Adapter::Netbox,
+                n,
+                &Cabling::links(n, &links).expect("links should cable"),
+            )
+            .expect("objects should build");
             assert_eq!(cables(&objects).len(), links.len(), "{name}");
             assert_eq!(interface_devices(&objects).len(), 2 * links.len(), "{name}");
             assert_eq!(uncabled(&objects), Vec::<String>::new(), "{name}");
             assert_eq!(cabled_devices(n, links.clone()), links, "{name}");
             let inventory = Inventory {
-                schema: schema().expect("schema"),
+                schema: schema(Adapter::Netbox).expect("schema"),
                 scope: None,
                 objects,
             };
@@ -1071,10 +1396,14 @@ mod tests {
     #[test]
     fn a_device_numbers_its_interfaces_from_zero() {
         // the hub of a star carries one interface per spoke, the spokes one each
-        let objects = objects(4, &Cabling::links(4, &star(4)).expect("links should cable"))
-            .expect("objects should build");
+        let objects = objects(
+            Adapter::Netbox,
+            4,
+            &Cabling::links(4, &star(4)).expect("links should cable"),
+        )
+        .expect("objects should build");
         let names_on = |d: usize| -> Vec<String> {
-            let uid = json!(device(d).expect("device").uid.to_string());
+            let uid = json!(device(Adapter::Netbox, d).expect("device").uid.to_string());
             objects
                 .iter()
                 .filter(|o| o.type_name.as_str() == INTERFACE && o.attrs["device"] == uid)
@@ -1111,6 +1440,99 @@ mod tests {
         assert_eq!(
             cabling(&["--spines", "2"]).unwrap_err().to_string(),
             "--spines only applies to --topology leaf-spine"
+        );
+    }
+
+    /// render what `args` asks for, as the binary would write it.
+    fn rendered(args: &[&str]) -> String {
+        let args = parse(args);
+        let cabling = args.cabling().expect("args should cable");
+        render(args.kind, args.adapter, args.num_devices, &cabling).expect("artifact should render")
+    }
+
+    #[test]
+    fn netbox_stays_the_default_down_to_the_bytes() {
+        // the fixtures are what the generator wrote before it took `--adapter`.
+        assert_eq!(parse(&[]).adapter, Adapter::Netbox);
+        assert_eq!(
+            rendered(&["-n", "3", "-t", "ring"]),
+            include_str!("../fixtures/netbox-ring-3.plan.json")
+        );
+        assert_eq!(
+            rendered(&["-n", "3", "-i", "5", "-k", "inventory", "-a", "netbox"]),
+            include_str!("../fixtures/netbox-pairs-3.inventory.json")
+        );
+    }
+
+    #[test]
+    fn an_unknown_adapter_is_refused() {
+        assert_eq!(parse(&["--adapter", "nautobot"]).adapter, Adapter::Nautobot);
+        for value in ["infrahub", "django", ""] {
+            let args = ["alembic-file-generator", "--adapter", value];
+            assert!(Args::try_parse_from(args).is_err(), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_nautobot_plan_takes_nautobot_types_and_resolves_every_ref() {
+        let nautobot = [
+            STATUS,
+            EXTRAS_ROLE,
+            LOCATION_TYPE,
+            LOCATION,
+            MANUFACTURER,
+            MODEL,
+            DEVICE,
+            INTERFACE,
+            CABLE,
+        ];
+        let topologies: [&[&str]; 5] = [
+            &["-t", "ring", "-n", "4"],
+            &["-t", "leaf-spine", "-n", "6"],
+            &["-n", "9", "-i", "7"],
+            &["-n", "1"],
+            &["-n", "0"],
+        ];
+        for args in topologies {
+            let parsed = parse(args);
+            let cabling = parsed.cabling().expect("args should cable");
+            let plan = build_plan(Adapter::Nautobot, parsed.num_devices, &cabling)
+                .expect("plan should build");
+            let inventory = plan_as_inventory(&plan);
+            for type_name in plan.schema.types.keys() {
+                assert!(nautobot.contains(&type_name.as_str()), "{type_name}");
+            }
+            for object in &inventory.objects {
+                assert!(
+                    nautobot.contains(&object.type_name.as_str()),
+                    "{} in {args:?}",
+                    object.type_name
+                );
+            }
+            let uids: BTreeSet<Uid> = inventory.objects.iter().map(|object| object.uid).collect();
+            let refs = referenced(&inventory.objects);
+            assert_eq!(refs.is_empty(), parsed.num_devices == 0, "{args:?}");
+            assert!(
+                refs.is_subset(&uids),
+                "{args:?}: {:?}",
+                refs.difference(&uids)
+            );
+            assert_eq!(errors(&inventory), Vec::<String>::new(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_nautobot_cable_names_one_interface_per_end_and_a_status() {
+        let joined = cable(Adapter::Nautobot, (0, 0), (1, 1)).expect("cable should build");
+        let interface_uid = |i, d| json!(uid_of(INTERFACE, &interface_key(i, d)).to_string());
+        assert_eq!(joined.attrs["termination_a_id"], interface_uid(0, 0));
+        assert_eq!(joined.attrs["termination_b_id"], interface_uid(1, 1));
+        assert_eq!(joined.attrs["termination_a_type"], json!(INTERFACE));
+        assert_eq!(joined.attrs["status"], status_ref(CONNECTED));
+        // the identity is the label either way.
+        assert_eq!(
+            joined.uid,
+            cable(Adapter::Netbox, (0, 0), (1, 1)).expect("cable").uid
         );
     }
 }
