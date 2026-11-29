@@ -201,8 +201,9 @@ pub trait ExternalAdapter {
     /// initial configuration of the adapter
     fn setup(&mut self, configuration: Self::Config) -> Result<(), Self::Error>;
 
-    /// read objects from the backend. the default reads nothing; an emitter leaves it
-    /// out, since a read for [`ExternalRole::Emitter`] is refused without calling it.
+    /// read objects from the backend. the default panics: only an adapter that leaves
+    /// `read` out without reporting [`ExternalRole::Emitter`] reaches it, since the sdk
+    /// refuses an emitter's read before calling it.
     fn read(
         &mut self,
         schema: &Schema,
@@ -210,7 +211,9 @@ pub trait ExternalAdapter {
         state: &StateData,
     ) -> Result<Vec<ExternalObject>, Self::Error> {
         let _ = (schema, types, state);
-        Ok(Vec::new())
+        unimplemented!(
+            "this adapter does not implement read; a write-only adapter reports the emitter role"
+        )
     }
 
     /// apply operations to the backend.
@@ -1796,8 +1799,8 @@ mod tests {
 
     #[test]
     fn emitter_without_read_refuses_a_read() {
-        // the default `read` would answer ok with nothing, so the error shows the
-        // sdk refused the read without asking the adapter.
+        // the default `read` panics, so an answer at all shows the sdk refused the
+        // read without calling it.
         struct EmitOnly;
         impl ExternalAdapter for EmitOnly {
             type Error = anyhow::Error;
@@ -1839,5 +1842,43 @@ mod tests {
             response.error.as_deref(),
             Some("this adapter is write-only; it cannot observe state")
         );
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "this adapter does not implement read; a write-only adapter reports the emitter role"
+    )]
+    fn adapter_without_read_panics_on_a_read() {
+        // it keeps the default `adapter` role, so the sdk calls the default `read`.
+        struct NoRead;
+        impl ExternalAdapter for NoRead {
+            type Error = anyhow::Error;
+            type Config = Value;
+            const CHECK_SETUP_KEYS: bool = false;
+
+            fn setup(&mut self, _configuration: Value) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn write(
+                &mut self,
+                _schema: &Schema,
+                _ops: &[Op],
+                _state: &StateData,
+            ) -> anyhow::Result<ApplyReport> {
+                Ok(ApplyReport::default())
+            }
+        }
+
+        let envelope = ExternalEnvelope {
+            version: EXTERNAL_PROTOCOL_VERSION,
+            setup: Default::default(),
+            request: ExternalRequest::Read {
+                schema: Default::default(),
+                types: vec![],
+                state: Default::default(),
+            },
+        };
+        let input = serde_json::to_vec(&envelope).unwrap();
+        run_external_adapter(NoRead, (input.as_slice(), std::io::sink())).unwrap();
     }
 }

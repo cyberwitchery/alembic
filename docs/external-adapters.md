@@ -434,7 +434,8 @@ the adapter contract the adapter implements. the result carries a `role`:
   observing nothing. the role governs read vs write only: provisioning is a
   write, so `ensure_schema` and `preview_schema` are still called. the rust sdk
   answers a `read` for an emitter with a write-only error without calling the
-  trait's `read`, so an emitter leaves it out; its default reads nothing.
+  trait's `read`, so an emitter leaves it out. the default panics, so an adapter
+  in any other role that leaves `read` out fails on its first read.
 - `adapter`: read+write; the host may call every method. `apply` calls `read`
   before `write` too, for the plan's types, to check the backend still holds what
   the plan was diffed against (`docs/cli.md`, apply), unless run with
