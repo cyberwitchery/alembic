@@ -5,9 +5,9 @@
 
 use alembic_adapter_sdk::alembic_external_main;
 use alembic_adapter_sdk::{
-    ApplyReport, ExternalAdapter, ExternalCapabilities, ExternalObject, ExternalRole, Op, StateData,
+    ApplyReport, ExternalAdapter, ExternalCapabilities, ExternalRole, Op, StateData,
 };
-use alembic_core::{Schema, TypeName};
+use alembic_core::Schema;
 use anyhow::Result;
 
 alembic_external_main!(SdkEmitter::default());
@@ -22,15 +22,6 @@ impl ExternalAdapter for SdkEmitter {
 
     fn setup(&mut self, _configuration: serde_json::Value) -> Result<()> {
         Ok(())
-    }
-
-    fn read(
-        &mut self,
-        _schema: &Schema,
-        _types: &[TypeName],
-        _state: &StateData,
-    ) -> Result<Vec<ExternalObject>> {
-        anyhow::bail!("this adapter is write-only; it cannot observe state")
     }
 
     fn write(&mut self, _schema: &Schema, _ops: &[Op], _state: &StateData) -> Result<ApplyReport> {
