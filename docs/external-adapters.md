@@ -162,6 +162,7 @@ impl MyAdapter {
                     uid: op.uid(),
                     type_name: op.type_name().clone(),
                     backend_id: None,
+                    adopted: false,
                 });
             }
             journal.finish().await?;

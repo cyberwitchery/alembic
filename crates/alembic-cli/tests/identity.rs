@@ -6,9 +6,9 @@
 mod support;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use support::bin_path;
+use support::{bin_path, example_binary, fixture_path};
 use tempfile::tempdir;
 
 const SITE_UID: &str = "11111111-1111-1111-1111-111111111111";
@@ -455,4 +455,125 @@ fn dry_run_stdout_stays_json_when_the_run_adopts() {
                 .is_some_and(|ext| ext == "json")),
         "dry run must not persist identity"
     );
+}
+
+/// the five-create fixture plan with `adopt_by_key` set, or left out for `None`
+/// as in a plan made before the field.
+fn write_fixture_plan(dir: &Path, adopt_by_key: Option<bool>) -> PathBuf {
+    let raw = fs::read_to_string(fixture_path("minimal_plan.json")).unwrap();
+    let mut plan: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    if let Some(adopt_by_key) = adopt_by_key {
+        plan["adopt_by_key"] = serde_json::json!(adopt_by_key);
+    }
+    let path = dir.join("plan.json");
+    fs::write(&path, plan.to_string()).unwrap();
+    path
+}
+
+/// apply `plan` through an external adapter that answers the site create as
+/// having met an existing object of the same key (backend id 101).
+fn apply_against_twin(dir: &Path, plan: &Path) -> std::process::Output {
+    Command::new(bin_path())
+        .current_dir(dir)
+        .env("EXTERNAL_COMMAND", example_binary("twin_adapter"))
+        .args([
+            "apply",
+            "--backend",
+            "external",
+            "--no-stale-check",
+            "--plan",
+        ])
+        .arg(plan)
+        .arg("-o")
+        .arg(dir.join("report.json"))
+        .output()
+        .unwrap()
+}
+
+/// each binding the run's scoped state holds, as `type uid -> backend id`; none
+/// when no state was saved.
+fn bindings(dir: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(dir.join(".alembic").join("state")) else {
+        return Vec::new();
+    };
+    let files: Vec<PathBuf> = entries
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    assert!(files.len() <= 1, "one backend, one state file: {files:?}");
+    let Some(file) = files.first() else {
+        return Vec::new();
+    };
+    let state: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap();
+    let mut bindings = Vec::new();
+    for (type_name, uids) in state["mappings"].as_object().unwrap() {
+        for (uid, backend_id) in uids.as_object().unwrap() {
+            bindings.push(format!("{type_name} {uid} -> {backend_id}"));
+        }
+    }
+    bindings
+}
+
+/// an external adapter runs its own write, so apply cannot stop it at the
+/// conflict as it stops a built-in writer, and refuses after it instead. the
+/// `--no-adopt` plan still binds nothing: not the twin, and not the creates the
+/// adapter made around it.
+#[test]
+fn a_no_adopt_plan_refuses_a_create_an_external_adapter_adopted() {
+    let dir = tempdir().unwrap();
+    let plan = write_fixture_plan(dir.path(), Some(false));
+    let output = apply_against_twin(dir.path(), &plan);
+    let (out, err) = (stdout(&output), stderr(&output));
+    assert!(!output.status.success(), "stdout:\n{out}\nstderr:\n{err}");
+    assert!(err.contains("--no-adopt"), "{err}");
+    assert!(
+        err.contains(r#"dcim.site {"site":"fra1"} -> backend id 101"#),
+        "the error names the refused create: {err}"
+    );
+    assert!(!err.contains("by key at apply"), "{err}");
+    assert!(!out.contains("applied"), "{out}");
+    assert_eq!(bindings(dir.path()), Vec::<String>::new());
+    assert!(!dir.path().join("report.json").exists());
+}
+
+/// with adoption on, the same write binds the twin and says so, as for a
+/// built-in writer. a plan without `adopt_by_key` predates it and adopted.
+#[test]
+fn an_adopting_plan_binds_a_create_an_external_adapter_adopted() {
+    for adopt_by_key in [Some(true), None] {
+        let dir = tempdir().unwrap();
+        let plan = write_fixture_plan(dir.path(), adopt_by_key);
+        let output = apply_against_twin(dir.path(), &plan);
+        let (out, err) = (stdout(&output), stderr(&output));
+        assert!(
+            output.status.success(),
+            "{adopt_by_key:?}\nstdout:\n{out}\nstderr:\n{err}"
+        );
+        assert!(
+            err.contains("adopted 1 existing object(s) by key at apply:"),
+            "{err}"
+        );
+        assert!(
+            err.contains(r#"  dcim.site {"site":"fra1"} -> backend id 101"#),
+            "{err}"
+        );
+        assert!(out.contains("applied 5 operations"), "{out}");
+        let raw = fs::read_to_string(dir.path().join("report.json")).unwrap();
+        let report: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let adopted: Vec<&serde_json::Value> = report["applied"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|op| op["adopted"] == true)
+            .map(|op| &op["uid"])
+            .collect();
+        assert_eq!(adopted, vec![SITE_UID], "{report}");
+        let bindings = bindings(dir.path());
+        assert_eq!(bindings.len(), 5, "{bindings:?}");
+        assert!(
+            bindings.contains(&format!("dcim.site {SITE_UID} -> 101")),
+            "{bindings:?}"
+        );
+    }
 }

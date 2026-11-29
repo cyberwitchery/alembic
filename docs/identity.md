@@ -102,8 +102,11 @@ appeared after the plan was made or an earlier run created it, binds that
 object only if the plan adopted by key: apply then reports it like `plan` does,
 `adopted N existing object(s) by key at apply` on stderr and `"adopted": true`
 on its entry in the apply report. under a `--no-adopt` plan the create fails
-instead, naming the object, before any operation that references it runs, and
-nothing is bound. the built-in writers each detect the conflict their own way
+instead, naming the object, and nothing is bound. a built-in writer is refused
+at that create, before any operation that references it runs. an external
+adapter runs its whole write before apply sees the report, so the operations
+after the conflict have run by the time apply refuses, and nothing the adapter
+wrote is bound. the built-in writers each detect the conflict their own way
 (netbox and nautobot a 400 or 409 naming a unique or existing object, generic
 a 409, infrahub any failed create) and then look up the one object with the
 declared key; the engine makes the decision.

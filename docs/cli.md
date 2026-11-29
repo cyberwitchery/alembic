@@ -300,7 +300,7 @@ alembic plan -f examples/inventory.yaml --dry-run \
 - infrahub provisioning can generate and load a schema file when
   configured in the backend config
 - `-o`/`--output` writes the apply report as json, or yaml for a `.yaml`/`.yml` path (optional; without it apply writes no artifact, as before)
-- a create that conflicts with a backend object of the same key binds it only when the plan adopted by key, and says so: `adopted N existing object(s) by key at apply` on stderr, one line per object, and `"adopted": true` on its report entry. under a `--no-adopt` plan the create fails and nothing is bound (`docs/identity.md`)
+- a create that conflicts with a backend object of the same key binds it only when the plan adopted by key, and says so: `adopted N existing object(s) by key at apply` on stderr, one line per object, and `"adopted": true` on its report entry. under a `--no-adopt` plan the create fails and nothing is bound: a built-in writer stops at that create, and an external adapter's whole write has run by the time apply refuses (`docs/identity.md`)
 
 note that apply has no transaction semantics. writes land on the backend one at a time and there is no rollback, so a crash partway through leaves backend objects behind with no corresponding cleanup. state is saved once, after the whole apply returns, not per write; the journal is what carries a crashed run's progress until then (see below).
 

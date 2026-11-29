@@ -3645,3 +3645,75 @@ fn apply_adopts_a_conflicting_create_only_when_the_plan_adopts_by_key() {
     );
     assert_eq!(state.backend_id(t("dcim.site"), uid(1)), None);
 }
+
+/// answers every write with a fixed report, as an external adapter does after
+/// running its own loop: the engine sees the report, not the ops as they land.
+struct ReportingEmitter(ApplyReport);
+
+#[async_trait::async_trait]
+impl Emitter for ReportingEmitter {
+    async fn write(
+        &self,
+        _schema: &alembic_core::Schema,
+        _ops: &[Op],
+        _state: &StateStore,
+    ) -> anyhow::Result<ApplyReport> {
+        Ok(self.0.clone())
+    }
+}
+
+#[test]
+fn a_no_adopt_apply_binds_nothing_from_a_report_with_an_adopted_op() {
+    let site = obj(uid(1), "dcim.site", "name=FRA1", json!({ "name": "FRA1" }));
+    let prefix = obj(uid(2), "ipam.prefix", "prefix=10.0.0.0/24", json!({}));
+    let plan = Plan {
+        ops: [site, prefix]
+            .into_iter()
+            .map(|desired| Op::Create {
+                uid: desired.uid,
+                type_name: desired.type_name.clone(),
+                desired,
+            })
+            .collect(),
+        adopt_by_key: Some(false),
+        ..empty_plan()
+    };
+    let site_adopted = AppliedOp {
+        uid: uid(1),
+        type_name: t("dcim.site"),
+        backend_id: Some(BackendId::Int(101)),
+        adopted: true,
+    };
+    let prefix_created = AppliedOp {
+        uid: uid(2),
+        type_name: t("ipam.prefix"),
+        backend_id: Some(BackendId::Int(102)),
+        adopted: false,
+    };
+    // an adopted op is refused whether this run applied it or resumed it
+    let reports = [
+        ApplyReport {
+            applied: vec![site_adopted.clone(), prefix_created.clone()],
+            ..Default::default()
+        },
+        ApplyReport {
+            resumed: vec![site_adopted],
+            applied: vec![prefix_created],
+            ..Default::default()
+        },
+    ];
+    for report in reports {
+        let backend = Backend::Emitter(Box::new(ReportingEmitter(report)));
+        let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
+        let err =
+            futures::executor::block_on(apply_plan(&backend, &plan, &mut state, true)).unwrap_err();
+        let chain = format!("{err:#}");
+        assert!(
+            chain.contains("- dcim.site {\"name\":\"FRA1\"} -> backend id 101"),
+            "{chain}"
+        );
+        assert!(!chain.contains("ipam.prefix"), "{chain}");
+        assert_eq!(state.backend_id(t("dcim.site"), uid(1)), None);
+        assert_eq!(state.backend_id(t("ipam.prefix"), uid(2)), None);
+    }
+}

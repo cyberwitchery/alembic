@@ -197,6 +197,46 @@ pub fn guard_drift_report(backend: &Backend) -> Result<()> {
     }
 }
 
+/// refuse a write that bound a create to an existing object of the same key when
+/// the plan does not adopt by key. the built-in writers are refused at that create
+/// (`AdoptionGate`); an external adapter runs its whole write first, so its report
+/// is checked here, before anything in it is bound.
+fn guard_key_adoption(report: &ApplyReport, ops: &[Op], adopt_by_key: bool) -> Result<()> {
+    if adopt_by_key {
+        return Ok(());
+    }
+    let refused: Vec<String> = report
+        .resumed
+        .iter()
+        .chain(&report.applied)
+        .filter(|applied| applied.adopted)
+        .map(|applied| {
+            let key = ops
+                .iter()
+                .find_map(|op| match op {
+                    Op::Create { uid, desired, .. } if *uid == applied.uid => {
+                        Some(alembic_core::key_string(&desired.key))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| applied.uid.to_string());
+            let backend_id = applied
+                .backend_id
+                .as_ref()
+                .map_or_else(|| "unknown".to_string(), ToString::to_string);
+            format!("{} {key} -> backend id {backend_id}", applied.type_name)
+        })
+        .collect();
+    if refused.is_empty() {
+        return Ok(());
+    }
+    Err(anyhow!(
+        "the write met an existing object of the same key for these creates, and the plan \
+         was made with --no-adopt, so apply binds nothing from this write:\n{}",
+        bullet_list(&refused)
+    ))
+}
+
 pub(crate) async fn apply(
     backend: &Backend,
     plan: &Plan,
@@ -235,8 +275,10 @@ pub(crate) async fn apply(
 
     let ordered = sort_ops_for_apply(&plan.ops, &plan.schema);
     // a plan without the field predates it and adopted.
-    state.set_adopt_by_key(plan.adopt_by_key.unwrap_or(true));
+    let adopt_by_key = plan.adopt_by_key.unwrap_or(true);
+    state.set_adopt_by_key(adopt_by_key);
     let mut report = emitter.write(&plan.schema, &ordered, state).await?;
+    guard_key_adoption(&report, &ordered, adopt_by_key)?;
     // write provisions too: tags come from the plan's ops, so only the write pass
     // knows them. merging keeps both passes instead of the schema pass winning.
     report.provision.merge(provision);
