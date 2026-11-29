@@ -1,0 +1,640 @@
+{
+  "schema": {
+    "types": {
+      "dcim.cable": {
+        "key": {
+          "label": {
+            "type": "string",
+            "required": false,
+            "nullable": false
+          }
+        },
+        "fields": {
+          "a_terminations": {
+            "type": {
+              "type": "list_ref",
+              "target": "dcim.interface"
+            },
+            "required": false,
+            "nullable": false
+          },
+          "b_terminations": {
+            "type": {
+              "type": "list_ref",
+              "target": "dcim.interface"
+            },
+            "required": false,
+            "nullable": false
+          },
+          "label": {
+            "type": "string",
+            "required": false,
+            "nullable": false
+          }
+        }
+      },
+      "dcim.device": {
+        "key": {
+          "name": {
+            "type": "slug",
+            "required": false,
+            "nullable": false
+          }
+        },
+        "fields": {
+          "device_type": {
+            "type": {
+              "type": "ref",
+              "target": "dcim.devicetype"
+            },
+            "required": false,
+            "nullable": false
+          },
+          "name": {
+            "type": "slug",
+            "required": false,
+            "nullable": false
+          },
+          "role": {
+            "type": {
+              "type": "ref",
+              "target": "dcim.devicerole"
+            },
+            "required": false,
+            "nullable": false
+          },
+          "site": {
+            "type": {
+              "type": "ref",
+              "target": "dcim.site"
+            },
+            "required": false,
+            "nullable": false
+          },
+          "status": {
+            "type": "string",
+            "required": false,
+            "nullable": false
+          }
+        }
+      },
+      "dcim.devicerole": {
+        "key": {
+          "slug": {
+            "type": "slug",
+            "required": false,
+            "nullable": false
+          }
+        },
+        "fields": {
+          "name": {
+            "type": "string",
+            "required": false,
+            "nullable": false
+          },
+          "slug": {
+            "type": "slug",
+            "required": false,
+            "nullable": false
+          }
+        }
+      },
+      "dcim.devicetype": {
+        "key": {
+          "slug": {
+            "type": "slug",
+            "required": false,
+            "nullable": false
+          }
+        },
+        "fields": {
+          "manufacturer": {
+            "type": {
+              "type": "ref",
+              "target": "dcim.manufacturer"
+            },
+            "required": false,
+            "nullable": false
+          },
+          "model": {
+            "type": "string",
+            "required": false,
+            "nullable": false
+          },
+          "slug": {
+            "type": "slug",
+            "required": false,
+            "nullable": false
+          }
+        }
+      },
+      "dcim.interface": {
+        "key": {
+          "device": {
+            "type": {
+              "type": "ref",
+              "target": "dcim.device"
+            },
+            "required": false,
+            "nullable": false
+          },
+          "name": {
+            "type": "slug",
+            "required": false,
+            "nullable": false
+          }
+        },
+        "fields": {
+          "device": {
+            "type": {
+              "type": "ref",
+              "target": "dcim.device"
+            },
+            "required": false,
+            "nullable": false
+          },
+          "enabled": {
+            "type": "bool",
+            "required": false,
+            "nullable": false
+          },
+          "name": {
+            "type": "slug",
+            "required": false,
+            "nullable": false
+          },
+          "type": {
+            "type": "string",
+            "required": false,
+            "nullable": false
+          }
+        }
+      },
+      "dcim.manufacturer": {
+        "key": {
+          "slug": {
+            "type": "slug",
+            "required": false,
+            "nullable": false
+          }
+        },
+        "fields": {
+          "name": {
+            "type": "string",
+            "required": false,
+            "nullable": false
+          },
+          "slug": {
+            "type": "slug",
+            "required": false,
+            "nullable": false
+          }
+        }
+      },
+      "dcim.site": {
+        "key": {
+          "slug": {
+            "type": "slug",
+            "required": false,
+            "nullable": false
+          }
+        },
+        "fields": {
+          "name": {
+            "type": "string",
+            "required": false,
+            "nullable": false
+          },
+          "slug": {
+            "type": "slug",
+            "required": false,
+            "nullable": false
+          },
+          "status": {
+            "type": "string",
+            "required": false,
+            "nullable": false
+          }
+        }
+      }
+    }
+  },
+  "ops": [
+    {
+      "op": "create",
+      "uid": "15ab748d-de78-5167-923c-68484397f4aa",
+      "type_name": "dcim.manufacturer",
+      "desired": {
+        "uid": "15ab748d-de78-5167-923c-68484397f4aa",
+        "type": "dcim.manufacturer",
+        "key": {
+          "slug": "dcim_manufacturer_0"
+        },
+        "attrs": {
+          "name": "Manufacturer 0",
+          "slug": "dcim_manufacturer_0"
+        }
+      }
+    },
+    {
+      "op": "create",
+      "uid": "e2da85de-0321-5cc6-a798-3c8f23942a48",
+      "type_name": "dcim.manufacturer",
+      "desired": {
+        "uid": "e2da85de-0321-5cc6-a798-3c8f23942a48",
+        "type": "dcim.manufacturer",
+        "key": {
+          "slug": "dcim_manufacturer_1"
+        },
+        "attrs": {
+          "name": "Manufacturer 1",
+          "slug": "dcim_manufacturer_1"
+        }
+      }
+    },
+    {
+      "op": "create",
+      "uid": "2a6cda0b-f7d7-5fa0-969d-6a1977ac3125",
+      "type_name": "dcim.devicetype",
+      "desired": {
+        "uid": "2a6cda0b-f7d7-5fa0-969d-6a1977ac3125",
+        "type": "dcim.devicetype",
+        "key": {
+          "slug": "dcim_devicetype_0"
+        },
+        "attrs": {
+          "manufacturer": "15ab748d-de78-5167-923c-68484397f4aa",
+          "model": "Model 0",
+          "slug": "dcim_devicetype_0"
+        }
+      }
+    },
+    {
+      "op": "create",
+      "uid": "d99601e7-b40a-5bbb-87cd-1daab56d6ebc",
+      "type_name": "dcim.devicetype",
+      "desired": {
+        "uid": "d99601e7-b40a-5bbb-87cd-1daab56d6ebc",
+        "type": "dcim.devicetype",
+        "key": {
+          "slug": "dcim_devicetype_1"
+        },
+        "attrs": {
+          "manufacturer": "e2da85de-0321-5cc6-a798-3c8f23942a48",
+          "model": "Model 1",
+          "slug": "dcim_devicetype_1"
+        }
+      }
+    },
+    {
+      "op": "create",
+      "uid": "efed68ab-cb5e-5aaa-9f3c-98fb06c93530",
+      "type_name": "dcim.devicetype",
+      "desired": {
+        "uid": "efed68ab-cb5e-5aaa-9f3c-98fb06c93530",
+        "type": "dcim.devicetype",
+        "key": {
+          "slug": "dcim_devicetype_2"
+        },
+        "attrs": {
+          "manufacturer": "15ab748d-de78-5167-923c-68484397f4aa",
+          "model": "Model 2",
+          "slug": "dcim_devicetype_2"
+        }
+      }
+    },
+    {
+      "op": "create",
+      "uid": "16a50338-1fae-5a5c-ada7-5ff77ec2b93b",
+      "type_name": "dcim.devicerole",
+      "desired": {
+        "uid": "16a50338-1fae-5a5c-ada7-5ff77ec2b93b",
+        "type": "dcim.devicerole",
+        "key": {
+          "slug": "dcim_devicerole_0"
+        },
+        "attrs": {
+          "name": "Role 0",
+          "slug": "dcim_devicerole_0"
+        }
+      }
+    },
+    {
+      "op": "create",
+      "uid": "ec9eaea6-a576-5d1c-815c-7e36ec8b6637",
+      "type_name": "dcim.devicerole",
+      "desired": {
+        "uid": "ec9eaea6-a576-5d1c-815c-7e36ec8b6637",
+        "type": "dcim.devicerole",
+        "key": {
+          "slug": "dcim_devicerole_1"
+        },
+        "attrs": {
+          "name": "Role 1",
+          "slug": "dcim_devicerole_1"
+        }
+      }
+    },
+    {
+      "op": "create",
+      "uid": "41fc5c88-a1e3-5680-b78b-43e124a97761",
+      "type_name": "dcim.devicerole",
+      "desired": {
+        "uid": "41fc5c88-a1e3-5680-b78b-43e124a97761",
+        "type": "dcim.devicerole",
+        "key": {
+          "slug": "dcim_devicerole_2"
+        },
+        "attrs": {
+          "name": "Role 2",
+          "slug": "dcim_devicerole_2"
+        }
+      }
+    },
+    {
+      "op": "create",
+      "uid": "57ade7a1-53bb-5301-9ebb-60bc2e3f98e9",
+      "type_name": "dcim.site",
+      "desired": {
+        "uid": "57ade7a1-53bb-5301-9ebb-60bc2e3f98e9",
+        "type": "dcim.site",
+        "key": {
+          "slug": "dcim_site_0"
+        },
+        "attrs": {
+          "name": "Site 0",
+          "slug": "dcim_site_0",
+          "status": "active"
+        }
+      }
+    },
+    {
+      "op": "create",
+      "uid": "67aade8d-fc4f-582e-9365-d0deefc5d98d",
+      "type_name": "dcim.site",
+      "desired": {
+        "uid": "67aade8d-fc4f-582e-9365-d0deefc5d98d",
+        "type": "dcim.site",
+        "key": {
+          "slug": "dcim_site_1"
+        },
+        "attrs": {
+          "name": "Site 1",
+          "slug": "dcim_site_1",
+          "status": "active"
+        }
+      }
+    },
+    {
+      "op": "create",
+      "uid": "f5511b21-72eb-5542-a974-028fbae71699",
+      "type_name": "dcim.site",
+      "desired": {
+        "uid": "f5511b21-72eb-5542-a974-028fbae71699",
+        "type": "dcim.site",
+        "key": {
+          "slug": "dcim_site_2"
+        },
+        "attrs": {
+          "name": "Site 2",
+          "slug": "dcim_site_2",
+          "status": "active"
+        }
+      }
+    },
+    {
+      "op": "create",
+      "uid": "040b35f8-1d2f-5577-a182-f15b334865c9",
+      "type_name": "dcim.device",
+      "desired": {
+        "uid": "040b35f8-1d2f-5577-a182-f15b334865c9",
+        "type": "dcim.device",
+        "key": {
+          "name": "device_0"
+        },
+        "attrs": {
+          "device_type": "2a6cda0b-f7d7-5fa0-969d-6a1977ac3125",
+          "name": "device_0",
+          "role": "16a50338-1fae-5a5c-ada7-5ff77ec2b93b",
+          "site": "57ade7a1-53bb-5301-9ebb-60bc2e3f98e9",
+          "status": "active"
+        }
+      }
+    },
+    {
+      "op": "create",
+      "uid": "49381eac-7db1-5cb4-8352-415574064b66",
+      "type_name": "dcim.device",
+      "desired": {
+        "uid": "49381eac-7db1-5cb4-8352-415574064b66",
+        "type": "dcim.device",
+        "key": {
+          "name": "device_1"
+        },
+        "attrs": {
+          "device_type": "d99601e7-b40a-5bbb-87cd-1daab56d6ebc",
+          "name": "device_1",
+          "role": "ec9eaea6-a576-5d1c-815c-7e36ec8b6637",
+          "site": "67aade8d-fc4f-582e-9365-d0deefc5d98d",
+          "status": "active"
+        }
+      }
+    },
+    {
+      "op": "create",
+      "uid": "324c66c6-563c-5c48-b9e8-33aea1289972",
+      "type_name": "dcim.device",
+      "desired": {
+        "uid": "324c66c6-563c-5c48-b9e8-33aea1289972",
+        "type": "dcim.device",
+        "key": {
+          "name": "device_2"
+        },
+        "attrs": {
+          "device_type": "efed68ab-cb5e-5aaa-9f3c-98fb06c93530",
+          "name": "device_2",
+          "role": "41fc5c88-a1e3-5680-b78b-43e124a97761",
+          "site": "f5511b21-72eb-5542-a974-028fbae71699",
+          "status": "active"
+        }
+      }
+    },
+    {
+      "op": "create",
+      "uid": "009e7db9-08a7-506f-929c-323263197965",
+      "type_name": "dcim.interface",
+      "desired": {
+        "uid": "009e7db9-08a7-506f-929c-323263197965",
+        "type": "dcim.interface",
+        "key": {
+          "device": "040b35f8-1d2f-5577-a182-f15b334865c9",
+          "name": "interface_0"
+        },
+        "attrs": {
+          "device": "040b35f8-1d2f-5577-a182-f15b334865c9",
+          "enabled": true,
+          "name": "interface_0",
+          "type": "25gbase-x-sfp28"
+        }
+      }
+    },
+    {
+      "op": "create",
+      "uid": "d5b9baad-9f22-5223-a3f4-5fabcc9f6df6",
+      "type_name": "dcim.interface",
+      "desired": {
+        "uid": "d5b9baad-9f22-5223-a3f4-5fabcc9f6df6",
+        "type": "dcim.interface",
+        "key": {
+          "device": "49381eac-7db1-5cb4-8352-415574064b66",
+          "name": "interface_0"
+        },
+        "attrs": {
+          "device": "49381eac-7db1-5cb4-8352-415574064b66",
+          "enabled": true,
+          "name": "interface_0",
+          "type": "25gbase-x-sfp28"
+        }
+      }
+    },
+    {
+      "op": "create",
+      "uid": "94aa1962-9375-5105-ada7-2d44c52d5e17",
+      "type_name": "dcim.interface",
+      "desired": {
+        "uid": "94aa1962-9375-5105-ada7-2d44c52d5e17",
+        "type": "dcim.interface",
+        "key": {
+          "device": "49381eac-7db1-5cb4-8352-415574064b66",
+          "name": "interface_1"
+        },
+        "attrs": {
+          "device": "49381eac-7db1-5cb4-8352-415574064b66",
+          "enabled": true,
+          "name": "interface_1",
+          "type": "25gbase-x-sfp28"
+        }
+      }
+    },
+    {
+      "op": "create",
+      "uid": "f5277c6a-d464-50e5-8820-0315080d9cf1",
+      "type_name": "dcim.interface",
+      "desired": {
+        "uid": "f5277c6a-d464-50e5-8820-0315080d9cf1",
+        "type": "dcim.interface",
+        "key": {
+          "device": "324c66c6-563c-5c48-b9e8-33aea1289972",
+          "name": "interface_0"
+        },
+        "attrs": {
+          "device": "324c66c6-563c-5c48-b9e8-33aea1289972",
+          "enabled": true,
+          "name": "interface_0",
+          "type": "25gbase-x-sfp28"
+        }
+      }
+    },
+    {
+      "op": "create",
+      "uid": "67706a7d-0e12-50ce-a8ba-93cf7f80911f",
+      "type_name": "dcim.interface",
+      "desired": {
+        "uid": "67706a7d-0e12-50ce-a8ba-93cf7f80911f",
+        "type": "dcim.interface",
+        "key": {
+          "device": "324c66c6-563c-5c48-b9e8-33aea1289972",
+          "name": "interface_1"
+        },
+        "attrs": {
+          "device": "324c66c6-563c-5c48-b9e8-33aea1289972",
+          "enabled": true,
+          "name": "interface_1",
+          "type": "25gbase-x-sfp28"
+        }
+      }
+    },
+    {
+      "op": "create",
+      "uid": "9fe43967-0ada-5f3e-8baa-49c049f76a4d",
+      "type_name": "dcim.interface",
+      "desired": {
+        "uid": "9fe43967-0ada-5f3e-8baa-49c049f76a4d",
+        "type": "dcim.interface",
+        "key": {
+          "device": "040b35f8-1d2f-5577-a182-f15b334865c9",
+          "name": "interface_1"
+        },
+        "attrs": {
+          "device": "040b35f8-1d2f-5577-a182-f15b334865c9",
+          "enabled": true,
+          "name": "interface_1",
+          "type": "25gbase-x-sfp28"
+        }
+      }
+    },
+    {
+      "op": "create",
+      "uid": "7ebefefb-9b66-5207-8db4-15c15d50c9f4",
+      "type_name": "dcim.cable",
+      "desired": {
+        "uid": "7ebefefb-9b66-5207-8db4-15c15d50c9f4",
+        "type": "dcim.cable",
+        "key": {
+          "label": "device_0:interface_0-device_1:interface_0"
+        },
+        "attrs": {
+          "a_terminations": [
+            "009e7db9-08a7-506f-929c-323263197965"
+          ],
+          "b_terminations": [
+            "d5b9baad-9f22-5223-a3f4-5fabcc9f6df6"
+          ],
+          "label": "device_0:interface_0-device_1:interface_0"
+        }
+      }
+    },
+    {
+      "op": "create",
+      "uid": "aca1cd10-fbec-567a-88c7-b4f700840156",
+      "type_name": "dcim.cable",
+      "desired": {
+        "uid": "aca1cd10-fbec-567a-88c7-b4f700840156",
+        "type": "dcim.cable",
+        "key": {
+          "label": "device_1:interface_1-device_2:interface_0"
+        },
+        "attrs": {
+          "a_terminations": [
+            "94aa1962-9375-5105-ada7-2d44c52d5e17"
+          ],
+          "b_terminations": [
+            "f5277c6a-d464-50e5-8820-0315080d9cf1"
+          ],
+          "label": "device_1:interface_1-device_2:interface_0"
+        }
+      }
+    },
+    {
+      "op": "create",
+      "uid": "7ae041d1-1f75-5fcf-9449-92cbba2f70c1",
+      "type_name": "dcim.cable",
+      "desired": {
+        "uid": "7ae041d1-1f75-5fcf-9449-92cbba2f70c1",
+        "type": "dcim.cable",
+        "key": {
+          "label": "device_2:interface_1-device_0:interface_1"
+        },
+        "attrs": {
+          "a_terminations": [
+            "67706a7d-0e12-50ce-a8ba-93cf7f80911f"
+          ],
+          "b_terminations": [
+            "9fe43967-0ada-5f3e-8baa-49c049f76a4d"
+          ],
+          "label": "device_2:interface_1-device_0:interface_1"
+        }
+      }
+    }
+  ]
+}
