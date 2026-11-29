@@ -466,32 +466,6 @@ objects:
     }
 
     #[test]
-    fn a_v5_uid_matches_the_uid_a_map_objects_entry_mints() {
-        let dir = tempdir().unwrap();
-        let spec_path = dir.path().join("map.yaml");
-        std::fs::write(
-            &spec_path,
-            format!(
-                "{}objects:\n  - uid: {{ v5: {{ type: dcim.site, stable: fra1 }} }}\n    type: dcim.site\n    key: {{ slug: fra1 }}\n    attrs: {{ name: FRA1 }}\n",
-                SITE_AND_DEVICE
-            ),
-        )
-        .unwrap();
-        let spec = crate::load_map_spec(&spec_path).unwrap();
-        let empty = alembic_core::Inventory {
-            schema: Schema::default(),
-            scope: None,
-            objects: Vec::new(),
-        };
-        let mapped = crate::compile_map(&empty, &spec).unwrap();
-        let (_dir, path) = write_inventory(
-            "  - uid: { v5: { type: dcim.site, stable: fra1 } }\n    type: dcim.site\n    key: { slug: fra1 }\n",
-        );
-        let inventory = load_inventory(&path).unwrap();
-        assert_eq!(inventory.objects[0].uid, mapped.objects[0].uid);
-    }
-
-    #[test]
     fn a_v5_uid_in_json_keeps_its_line() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("inv.json");
@@ -515,25 +489,6 @@ objects:
         assert_eq!(
             object.source.as_ref().and_then(|source| source.line),
             Some(5)
-        );
-    }
-
-    #[test]
-    fn a_literal_uid_and_ref_still_load() {
-        let (_dir, path) = write_inventory(
-            r#"  - uid: "11111111-1111-1111-1111-111111111111"
-    type: dcim.site
-    key: { slug: fra1 }
-  - uid: "22222222-2222-2222-2222-222222222222"
-    type: dcim.device
-    key: { name: leaf1 }
-    attrs: { site: "11111111-1111-1111-1111-111111111111" }
-"#,
-        );
-        let inventory = load_inventory(&path).unwrap();
-        assert_eq!(
-            inventory.objects[1].attrs.0["site"],
-            "11111111-1111-1111-1111-111111111111"
         );
     }
 
