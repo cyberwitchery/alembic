@@ -59,7 +59,7 @@ pub use state::{BackendIdentity, PostgresTlsMode, StateFile, StateLock, StateSto
 pub use transform::{compile_map, eval_map_transform, load_map_spec, MapSpec, TransformsSpec};
 pub use types::{
     Adapter, Adoption, Backend, BootstrapReport, Effects, Emitter, MatchSummary, ObservedObject,
-    ObservedState, Observer, Plan, PlanSummary, StateContext, SupersededBinding,
+    ObservedState, Observer, ParsedPlan, Plan, PlanSummary, StateContext, SupersededBinding,
 };
 
 /// validate an inventory and return the report.

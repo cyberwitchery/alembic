@@ -2,6 +2,7 @@
 
 use crate::state::BackendIdentity;
 use alembic_adapter_sdk::{ApplyReport, BackendId, Op, ProvisionReport};
+use alembic_core::ir::{ParsedSchema, ParsedSchemaExpansionError};
 use alembic_core::{key_string, JsonMap, Key, Schema, TypeName, Uid};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
@@ -31,6 +32,35 @@ pub struct Plan {
     /// `--no-adopt`), so apply's stale check re-diffs the same way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adopt_by_key: Option<bool>,
+}
+
+/// enables schema key shorthand by reading `ParsedSchema` instead of `Schema`.
+/// this representation is immediately transformed into a regular `Plan` after parsing.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParsedPlan {
+    pub schema: ParsedSchema,
+    pub ops: Vec<Op>,
+    pub summary: Option<PlanSummary>,
+    #[serde(default)]
+    pub schema_preview: Option<ProvisionReport>,
+    #[serde(default)]
+    pub effects: Option<Effects>,
+    #[serde(default)]
+    pub adopt_by_key: Option<bool>,
+}
+
+impl ParsedPlan {
+    pub fn expanded(self) -> Result<Plan, ParsedSchemaExpansionError> {
+        Ok(Plan {
+            schema: ParsedSchema::expanded(self.schema)?,
+            ops: self.ops,
+            summary: self.summary,
+            schema_preview: self.schema_preview,
+            effects: self.effects,
+            adopt_by_key: self.adopt_by_key,
+        })
+    }
 }
 
 /// the kind of effects applying a plan has on its backend.

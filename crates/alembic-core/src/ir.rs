@@ -607,7 +607,7 @@ pub struct Schema {
 
 /// how schemas are parsed (allows for key shorthand syntax, which is expanded immediately so that
 /// the rest of the codebase can expect full type dictionaries as keys).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ParsedSchema {
     #[serde(default)]
