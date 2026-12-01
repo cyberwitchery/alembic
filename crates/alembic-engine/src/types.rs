@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
 
 /// full plan document.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,9 +52,9 @@ pub struct ParsedPlan {
 }
 
 impl ParsedPlan {
-    pub fn expanded(self) -> Result<Plan, ParsedSchemaExpansionError> {
+    pub fn expanded(self, path_buf: &PathBuf) -> Result<Plan, ParsedSchemaExpansionError> {
         Ok(Plan {
-            schema: ParsedSchema::expanded(self.schema)?,
+            schema: ParsedSchema::expanded(self.schema, path_buf)?,
             ops: self.ops,
             summary: self.summary,
             schema_preview: self.schema_preview,
@@ -420,6 +421,7 @@ impl BootstrapReport {
 mod tests {
     use crate::{MatchSummary, ParsedPlan, Plan, PlanSummary};
     use serde_json::json;
+    use std::path::PathBuf;
 
     #[test]
     fn a_misspelled_schema_preview_key_is_rejected() {
@@ -487,7 +489,7 @@ mod tests {
             "summary":{"create":0,"update":0,"delete":0}}"#,
         )
         .unwrap();
-        let plan = ParsedPlan::expanded(parsed_plan).unwrap();
+        let plan = ParsedPlan::expanded(parsed_plan, &PathBuf::new()).unwrap();
         assert_eq!(plan.schema.types.len(), 1);
         assert_eq!(
             plan.schema.types["dcim.cable"].key,

@@ -616,13 +616,26 @@ pub struct ParsedSchema {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedSchemaExpansionError {
-    FieldNotFound(String),
+    FieldNotFound {
+        field_name: String,
+        type_name: String,
+        file_path: PathBuf,
+    },
 }
 
 impl fmt::Display for ParsedSchemaExpansionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            FieldNotFound(field_name) => f.write_str(&format!("field `{}` not found", field_name)),
+            FieldNotFound {
+                field_name,
+                type_name,
+                file_path,
+            } => f.write_str(&format!(
+                "field `{}` not found for type {} in `{}`",
+                field_name,
+                type_name,
+                file_path.display()
+            )),
         }
     }
 }
@@ -631,7 +644,7 @@ impl std::error::Error for ParsedSchemaExpansionError {}
 
 impl ParsedSchema {
     /// substitute schema shorthand keys for their dictionary-based version from the fields of the type definition.
-    pub fn expanded(self) -> Result<Schema, ParsedSchemaExpansionError> {
+    pub fn expanded(self, file_path: &PathBuf) -> Result<Schema, ParsedSchemaExpansionError> {
         let mut schema = Schema::default();
         for (type_name, parsed_type_schema) in &self.types {
             let key = match &parsed_type_schema.key {
@@ -642,7 +655,11 @@ impl ParsedSchema {
                         if let Some(found_schema) = parsed_type_schema.fields.get(k) {
                             expanded.insert(k.clone(), found_schema.clone());
                         } else {
-                            return Err(FieldNotFound(k.clone()));
+                            return Err(FieldNotFound {
+                                field_name: k.clone(),
+                                type_name: type_name.clone(),
+                                file_path: file_path.clone(),
+                            });
                         }
                     }
                     expanded
@@ -1461,7 +1478,7 @@ mod tests {
             }
         });
         let parsed_schema: ParsedSchema = serde_json::from_value(schema_json).unwrap();
-        let schema = ParsedSchema::expanded(parsed_schema).unwrap();
+        let schema = ParsedSchema::expanded(parsed_schema, &PathBuf::new()).unwrap();
         assert_eq!(schema.types.len(), 1);
         assert_eq!(
             schema.types["dcim.site"].key,
@@ -1483,7 +1500,7 @@ mod tests {
             }
         });
         let parsed_schema: ParsedSchema = serde_json::from_value(schema_json).unwrap();
-        let err = ParsedSchema::expanded(parsed_schema);
+        let err = ParsedSchema::expanded(parsed_schema, &PathBuf::new());
 
         assert!(err.is_err());
         assert!(err
