@@ -1,1 +1,0 @@
-- `map`: passthrough carries the input schema of a type a passed-through type refers to, transitively, when neither the input nor the output holds any of it and the target `schema` does not declare it, so a ref to a type with no objects no longer fails validation (#541)
