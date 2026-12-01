@@ -307,9 +307,9 @@ pub(crate) async fn apply(
     let adopt_by_key = plan.adopt_by_key.unwrap_or(true);
     state.set_adopt_by_key(adopt_by_key);
     let mut apply_report = emitter.write(&plan.schema, &ordered, state).await?;
+    guard_key_adoption(&apply_report, &ordered, adopt_by_key)?;
 
     if let Some(provision_report) = provision_report {
-        guard_key_adoption(&apply_report, &ordered, adopt_by_key)?;
         // write provisions too: tags come from the plan's ops, so only the write pass
         // knows them. merging keeps both passes instead of the schema pass winning.
         apply_report.provision.merge(provision_report);
