@@ -1,7 +1,9 @@
 use alembic_adapter_sdk::apply_retry::{
-    apply_non_delete_with_journal, JournalGuard, RetryApplyDriver, RetryApplyResult,
+    apply_non_delete_with_journal, JournalGuard, RetryApplyDriver, RetryApplyError,
+    RetryApplyResult,
 };
-use alembic_adapter_sdk::Op;
+use alembic_adapter_sdk::{AppliedOp, Op};
+use async_trait::async_trait;
 
 /// journal-wiring shared by the internal apply-adapters: build the journal from `state`,
 /// run the retry loop, and return the result, the resumed count (`None` when none) ready
@@ -17,7 +19,71 @@ pub async fn apply_non_delete_journaled<D: RetryApplyDriver>(
     // so two instances of one backend applied from one directory cannot resume
     // into each other's runs.
     let scope = state.journal_scope(adapter_name);
-    apply_non_delete_with_journal(state.journal_storage(), &scope, creates_updates, driver).await
+    let mut gate = AdoptionGate {
+        driver,
+        adopt_by_key: state.adopt_by_key(),
+    };
+    apply_non_delete_with_journal(state.journal_storage(), &scope, creates_updates, &mut gate).await
+}
+
+/// adapters report a create that met a same-key object as `adopted`; whether the
+/// binding stands is the plan's call, made here before the loop journals the op or
+/// applies the next one, so nothing proceeds against a twin the plan did not adopt.
+struct AdoptionGate<'a, D> {
+    driver: &'a mut D,
+    adopt_by_key: bool,
+}
+
+impl<D: RetryApplyDriver> AdoptionGate<'_, D> {
+    fn admit(&self, op: &Op, applied: AppliedOp) -> Result<AppliedOp, D::Error> {
+        if !applied.adopted || self.adopt_by_key {
+            return Ok(applied);
+        }
+        let key = match op {
+            Op::Create { desired, .. } | Op::Update { desired, .. } => {
+                alembic_core::key_string(&desired.key)
+            }
+            Op::Delete { key, .. } => alembic_core::key_string(key),
+        };
+        Err(RetryApplyError::AdoptionRefused {
+            type_name: applied.type_name,
+            key,
+            backend_id: applied.backend_id,
+        }
+        .into())
+    }
+}
+
+#[async_trait]
+impl<D: RetryApplyDriver> RetryApplyDriver for AdoptionGate<'_, D> {
+    type Error = D::Error;
+
+    async fn apply_non_delete(&mut self, op: &Op) -> Result<AppliedOp, D::Error> {
+        let applied = self.driver.apply_non_delete(op).await?;
+        self.admit(op, applied)
+    }
+
+    fn is_retryable(&self, err: &D::Error) -> bool {
+        self.driver.is_retryable(err)
+    }
+
+    fn batch_size(&self) -> usize {
+        self.driver.batch_size()
+    }
+
+    async fn apply_non_delete_batch(&mut self, ops: &[Op]) -> Result<Vec<AppliedOp>, D::Error> {
+        // no writer's batch adopts: a conflict fails the whole batch, and each op then
+        // goes on its own through `apply_non_delete`, where it is admitted or refused.
+        let applied = self.driver.apply_non_delete_batch(ops).await?;
+        ops.iter()
+            .zip(applied)
+            .map(|(op, applied)| self.admit(op, applied))
+            .collect()
+    }
+
+    fn resume(&mut self, resumed: &[AppliedOp]) {
+        self.driver.resume(resumed)
+    }
 }
 
 #[cfg(test)]
@@ -167,6 +233,7 @@ mod tests {
                     uid: op.uid(),
                     type_name: op.type_name().clone(),
                     backend_id: Some(BackendId::Int(1)),
+                    adopted: false,
                 }),
             }
         }
@@ -330,6 +397,7 @@ mod tests {
                 uid: op.uid(),
                 type_name: op.type_name().clone(),
                 backend_id: None,
+                adopted: false,
             };
             self.applied_ops.push(applied_op.clone());
 
@@ -557,6 +625,7 @@ mod tests {
                 uid: op.uid(),
                 type_name: op.type_name().clone(),
                 backend_id: Some(backend_id),
+                adopted: false,
             })
         }
 
@@ -1157,6 +1226,71 @@ mod tests {
         assert_eq!(report.previously_applied_count, None);
     }
 
+    /// reports op 1 as a create that met a same-key object, and records each op.
+    struct TwinDriver {
+        calls: Vec<u128>,
+    }
+
+    #[async_trait]
+    impl RetryApplyDriver for TwinDriver {
+        type Error = anyhow::Error;
+
+        async fn apply_non_delete(&mut self, op: &Op) -> Result<AppliedOp> {
+            self.calls.push(op.uid().as_u128());
+            Ok(AppliedOp {
+                uid: op.uid(),
+                type_name: op.type_name().clone(),
+                backend_id: Some(BackendId::Int(7)),
+                adopted: op.uid().as_u128() == 1,
+            })
+        }
+
+        fn is_retryable(&self, _err: &anyhow::Error) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_plan_without_key_adoption_refuses_an_adopted_create_before_the_next_op() {
+        let ops = vec![create_of(1, "a"), create_of(2, "b")];
+        let mut state = crate::StateStore::new(None, StateData::default());
+        state.set_adopt_by_key(false);
+        let mut driver = TwinDriver { calls: vec![] };
+        let err = block_on(apply_non_delete_journaled(
+            &state,
+            "test",
+            &ops,
+            &mut driver,
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<RetryApplyError>(),
+                Some(RetryApplyError::AdoptionRefused { .. })
+            ),
+            "{err:#}"
+        );
+        assert_eq!(driver.calls, vec![1]);
+    }
+
+    #[test]
+    fn a_plan_with_key_adoption_keeps_an_adopted_create() {
+        let ops = vec![create_of(1, "a"), create_of(2, "b")];
+        let state = crate::StateStore::new(None, StateData::default());
+        let mut driver = TwinDriver { calls: vec![] };
+        let (result, _, journal) = block_on(apply_non_delete_journaled(
+            &state,
+            "test",
+            &ops,
+            &mut driver,
+        ))
+        .unwrap();
+        block_on(journal.finish()).unwrap();
+        assert_eq!(driver.calls, vec![1, 2]);
+        assert!(result.applied[0].adopted);
+        assert!(!result.applied[1].adopted);
+    }
+
     fn create_of(uid: u128, type_name: &str) -> Op {
         let uid = Uid::from_u128(uid);
         Op::Create {
@@ -1185,6 +1319,7 @@ mod tests {
                 uid: op.uid(),
                 type_name: op.type_name().clone(),
                 backend_id: Some(BackendId::Int(op.uid().as_u128() as u64)),
+                adopted: false,
             }
         }
     }

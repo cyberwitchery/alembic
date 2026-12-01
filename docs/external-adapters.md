@@ -41,7 +41,22 @@ answer the adapter never gave. the `key` and `attrs` maps you fill stay your own
 
 the `alembic-adapter-sdk` crate ships a small helper module for external
 adapters that removes request/response boilerplate and guarantees well-formed
-responses:
+responses.
+
+for your own custom configuration struct to work, the associated type
+`Config` must be set to it. note that this struct must be a plain
+struct and cannot use `#[serde(flatten)]` (which will make introspection
+on its struct fields fail). to turn off checking of the `Config`
+struct and use a manual `serde_json::Value` instead, set the trait
+const bool `CHECK_SETUP_KEYS` to false in your external adapter
+implementation.
+
+note that when checking is enabled, all top level keys will be
+automatically checked by the sdk, no extra annotations needed. for
+full checking of nested values in the config,
+`#[serde(deny_unknown_fields)]` must be set on each struct.
+
+here's an example that can be used as a starting point for a new (checked) external adapter:
 
 ```rust
 use alembic_adapter_sdk::{ExternalAdapter, ExternalObject};
@@ -49,15 +64,17 @@ use alembic_adapter_sdk::alembic_external_main;
 
 struct MyAdapter;
 
+#[derive(serde::Deserialize)]
+struct MyConfig {
+    #[serde(default)]
+    my_backend_variable_x: f64,
+}
+
 impl ExternalAdapter for MyAdapter {
     type Error = anyhow::Error;
+    type Config = MyConfig;
 
-    fn setup(&mut self, configuration: &serde_json::Value) -> anyhow::Result<()> {
-        if let Some(x) = configuration
-            .get("my_backend_variable_x")
-            .and_then(serde_json::Value::as_f64) {
-            ...
-        }
+    fn setup(&mut self, _configuration: MyConfig) -> anyhow::Result<()> {
         Ok(())
     }
 
@@ -89,46 +106,74 @@ for more control, call `run_external_adapter()` directly and build custom
 
 ### journaled writes
 
-`write_journaled` receives the [`journal`](#write) the request named; its default
-ignores it and calls `write`. to resume a partial apply, override it and run the ops
-through `apply_non_delete_with_requested_journal`, the retry loop the built-in
-adapters use, with a `RetryApplyDriver` that applies one op. it is async, and a
+to resume a partial apply, report `journal` from `capabilities` and override
+`write_journaled`. the sdk calls it when the write request has a
+[`journal`](#write), and `write` when it has none. the default `write_journaled`
+returns `None`, and the sdk then refuses the write without applying anything.
+
+run the ops through `apply_non_delete_with_requested_journal`, the retry loop the
+built-in adapters use, with a `RetryApplyDriver` that applies one op. it takes an
+optional journal, so `write` can run the same code with `None`. it is async, and a
 postgres journal needs a tokio runtime and the sdk's `postgres` feature:
 
 ```rust
-fn write_journaled(
-    &mut self,
-    _schema: &alembic_core::Schema,
-    ops: &[Op],
-    _state: &StateData,
-    journal: Option<&JournalSpec>,
-) -> anyhow::Result<ApplyReport> {
-    let (creates_updates, deletes): (Vec<Op>, Vec<Op>) = ops
-        .iter()
-        .cloned()
-        .partition(|op| !matches!(op, Op::Delete { .. }));
-    tokio::runtime::Runtime::new()?.block_on(async {
-        let (result, previously_applied_count, journal) =
-            apply_non_delete_with_requested_journal(journal, &creates_updates, &mut self.driver)
-                .await?;
-        let mut applied = result.applied;
-        // deletes are not journaled: apply them after, and before `finish`
-        for op in &deletes {
-            self.delete(op)?; // your backend's delete
-            applied.push(AppliedOp {
-                uid: op.uid(),
-                type_name: op.type_name().clone(),
-                backend_id: None,
-            });
-        }
-        journal.finish().await?;
-        Ok(ApplyReport {
-            applied,
-            resumed: result.resumed,
-            previously_applied_count,
-            ..ApplyReport::default()
+impl ExternalAdapter for MyAdapter {
+    // setup, read, ...
+
+    fn write(
+        &mut self,
+        _schema: &alembic_core::Schema,
+        ops: &[Op],
+        _state: &StateData,
+    ) -> anyhow::Result<ApplyReport> {
+        self.apply(ops, None)
+    }
+
+    fn write_journaled(
+        &mut self,
+        _schema: &alembic_core::Schema,
+        ops: &[Op],
+        _state: &StateData,
+        journal: &JournalSpec,
+    ) -> Option<anyhow::Result<ApplyReport>> {
+        Some(self.apply(ops, Some(journal)))
+    }
+
+    fn capabilities(&mut self) -> ExternalCapabilities {
+        ExternalCapabilities { journal: true, ..Default::default() }
+    }
+}
+
+impl MyAdapter {
+    fn apply(&mut self, ops: &[Op], journal: Option<&JournalSpec>) -> anyhow::Result<ApplyReport> {
+        let (creates_updates, deletes): (Vec<Op>, Vec<Op>) = ops
+            .iter()
+            .cloned()
+            .partition(|op| !matches!(op, Op::Delete { .. }));
+        tokio::runtime::Runtime::new()?.block_on(async {
+            let (result, previously_applied_count, journal) =
+                apply_non_delete_with_requested_journal(journal, &creates_updates, &mut self.driver)
+                    .await?;
+            let mut applied = result.applied;
+            // deletes are not journaled: apply them after, and before `finish`
+            for op in &deletes {
+                self.delete(op)?; // your backend's delete
+                applied.push(AppliedOp {
+                    uid: op.uid(),
+                    type_name: op.type_name().clone(),
+                    backend_id: None,
+                    adopted: false,
+                });
+            }
+            journal.finish().await?;
+            Ok(ApplyReport {
+                applied,
+                resumed: result.resumed,
+                previously_applied_count,
+                ..ApplyReport::default()
+            })
         })
-    })
+    }
 }
 ```
 
@@ -147,13 +192,15 @@ formatted with `{:#}`, as `error`; nothing else about the error reaches alembic.
 ```rust
 impl ExternalAdapter for MyAdapter {
     type Error = String;
+    type Config = MyConfig;
 
-    fn setup(&mut self, configuration: &serde_json::Value) -> Result<(), String> {
-        configuration
-            .get("my_backend_variable_x")
-            .ok_or_else(|| "setup needs `my_backend_variable_x`".to_string())?;
+    fn setup(&mut self, configuration: MyConfig) -> Result<(), String> {
+        if configuration.my_backend_variable_x < 0.0 {
+            return Err("`x` can't be negative".into());
+        }
         Ok(())
     }
+
     // read, write, ...
 }
 ```
@@ -228,12 +275,18 @@ response:
 }
 ```
 
+each op is a plan op, in the shapes `docs/plan.md` gives for create, update and
+delete; `fixtures/external_protocol/` has a write of each. an update carries the
+whole `desired` object, and a delete its `key` and the `refs` that must outlive it.
+
 an update without a `backend_id` targets an object a create earlier in the same
 `ops` made: the plan breaks a reference cycle that way (`docs/engine.md`, apply
 ordering), so resolve its id the way a later create resolves a ref to it.
 
-the result's keys are optional the same way, so a write that applied nothing
-answers `{}`. apply sends the method on every run, including a converged one whose
+the result holds `applied`, one entry per op applied, with its backend id where
+there is one (a delete may leave it out); `resumed` and `previously_applied_count`
+for a journaled write; and `provision`, both below. every key is optional, so a
+write that applied nothing answers `{}`. apply sends the method on every run, including a converged one whose
 plan carries no ops.
 
 the result may also carry a `provision` key, in the same shape `ensure_schema`
@@ -243,8 +296,9 @@ reference here, since a schema pass cannot know them. the host merges it with th
 `ensure_schema` report, so fill only the categories your write actually created.
 
 the request may also carry a `journal` key, naming where this plan's apply journal
-lives so a write that fails partway can resume on any worker (`docs/state.md`). it
-follows the state backend and is absent when the run keeps no journal:
+lives so a write that fails partway can resume on any worker (`docs/state.md`). the
+host sends it only to an adapter whose [`capabilities`](#capabilities) report
+`journal`. it follows the state backend and is absent when the run keeps no journal:
 
 ```json
 "journal": { "storage": "file", "path": "/work/.alembic/external-1a2b3c4d_journal_5133211470659736648.yaml" }
@@ -258,8 +312,8 @@ connection url is not sent, so the external adapter must read
 inherits.
 
 for an adapter to properly support resuming via the journal,
-it must own the journal (as a file or db connection) and perform the
-following tasks:
+it must report `journal`, own the journal (as a file or db
+connection) and perform the following tasks:
 
 - record the creates and updates as they land (deletes are not journaled)
 - skip the ops that an earlier run recorded and answer them as
@@ -267,7 +321,7 @@ following tasks:
 - remove the journal once the whole write is through (deletes included)
 
 the rust sdk does all three ([journaled writes](#journaled-writes)). an adapter that
-ignores the journal key applies every op on every run.
+does not report `journal` gets no journal key, and applies every op on every run.
 
 ### ensure_schema
 
@@ -379,20 +433,28 @@ the adapter contract the adapter implements. the result carries a `role`:
   plans every declared object as a create against an empty observation, while
   `import` and `plan --report` reject the backend up front instead of
   observing nothing. the role governs read vs write only: provisioning is a
-  write, so `ensure_schema` and `preview_schema` are still called.
+  write, so `ensure_schema` and `preview_schema` are still called. the rust sdk
+  answers a `read` for an emitter with a write-only error without calling the
+  trait's `read`, so an emitter leaves it out. the default panics, so an adapter
+  in any other role that leaves `read` out fails on its first read.
 - `adapter`: read+write; the host may call every method. `apply` calls `read`
   before `write` too, for the plan's types, to check the backend still holds what
   the plan was diffed against (`docs/cli.md`, apply), unless run with
   `--no-stale-check`.
 
+an adapter that can resume a partial apply also sets `"journal": true`, and the host
+then sends it the [`journal`](#write) with each write. an adapter that cannot resume
+leaves the key out, as the rust sdk does: a host that does not know the key rejects
+the whole answer and treats the adapter as `adapter`.
+
 an adapter that does not answer capabilities (the unknown-method error, or any
-other probe failure) defaults to `adapter`, so existing adapters keep working
-unchanged. the rust sdk answers it automatically: the trait's default reports
-`adapter`, and an adapter that implements one side overrides it in one method:
+other probe failure) defaults to `adapter` without a journal, so existing adapters
+keep working unchanged. the rust sdk answers it automatically: the trait's default
+reports `adapter`, and an adapter that implements one side overrides it in one method:
 
 ```rust
 fn capabilities(&mut self) -> ExternalCapabilities {
-    ExternalCapabilities { role: ExternalRole::Emitter }
+    ExternalCapabilities { role: ExternalRole::Emitter, ..Default::default() }
 }
 ```
 
@@ -484,10 +546,10 @@ expected to error whatever the role. answering `capabilities` itself with the
 unknown-method error stays conformant and means the default read+write role.
 
 "right-shaped" also means only the keys the protocol defines: a response
-carrying an unknown one fails, naming where it sat, from the envelope beside
-`result` down to inside `applied` and `provision`. your own `key` and `attrs`
-maps are not checked. the host rejects the same keys but names only the key, so
-a failure here is the one that says where to look.
+carrying an unknown one fails, naming the key and the line and column it sat at,
+from the envelope beside `result` down to inside `applied` and `provision`. your
+own `key` and `attrs` maps are not checked. the host rejects the same keys but
+names only the key, so a failure here is the one that says where to look.
 
 two built-ins write. the empty schema provisioning is a real `ensure_schema`,
 which a converging adapter reads as "delete everything you own", and the empty
@@ -545,9 +607,17 @@ an expectation:
 
 `expect` takes `ok` plus `result` or `error`, both optional. `result` omitted, the
 runner only checks the payload shape; present, it compares the returned json
-structurally. a read case's result is additionally validated against the
-request's schema (the value-space contract above), so an out-of-space value or a
-backend id in a ref field fails the case even when `expect.result` is omitted. `error` pins the exact message an `ok: false` case must come back with.
+structurally. a read case's result is additionally held to what `plan` takes, by
+the check `plan` runs on every read: two objects of one type with one backend id,
+or a backend id in a ref field, fail the case with the error `plan` would stop on.
+each object is also held to the request's schema on its own: one with an empty
+type or key fails, and so does one of a declared type whose key does not hold
+exactly the type's key fields, that leaves out a required attr, or that holds a
+value outside the value-space contract above. both apply even when
+`expect.result` is omitted. what `plan` treats as data passes: objects sharing a
+key, a ref to an object the read did not return or to one of another type, attrs
+the schema does not declare, and objects of types it does not declare. `error`
+pins the exact message an `ok: false` case must come back with.
 a key that is none of those three is a parse error naming it, and so is a
 stray key beside `name`/`request`/`expect`: `result` and `error` are the assertions, so
 a typo in one would drop it and report the case as passing. the runner exits `0` when

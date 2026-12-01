@@ -1,0 +1,1 @@
+- `alembic-file-generator`: `--adapter nautobot` writes the plan or inventory in the types and fields nautobot takes, so it applies to a nautobot as it is; `netbox` stays the default, with the same output (#583)

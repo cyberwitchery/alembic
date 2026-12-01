@@ -371,6 +371,7 @@ impl Journal {
                 uid: owm.op_uid,
                 type_name: owm.op_typename.clone(),
                 backend_id: owm.backend_id.clone(),
+                adopted: false,
             })
             .collect()
     }

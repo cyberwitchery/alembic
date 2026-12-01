@@ -10,8 +10,10 @@ pub struct AppliedOpsAdapter {}
 
 impl ExternalAdapter for AppliedOpsAdapter {
     type Error = anyhow::Error;
+    type Config = serde_json::Value;
+    const CHECK_SETUP_KEYS: bool = false;
 
-    fn setup(&mut self, _configuration: &serde_json::Value) -> Result<()> {
+    fn setup(&mut self, _configuration: serde_json::Value) -> Result<()> {
         Ok(())
     }
 
@@ -34,6 +36,7 @@ impl ExternalAdapter for AppliedOpsAdapter {
                     uid: op.uid(),
                     type_name: op.type_name().clone(),
                     backend_id: None,
+                    adopted: false,
                 })
                 .collect(),
             ..ApplyReport::default()

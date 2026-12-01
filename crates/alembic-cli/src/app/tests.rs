@@ -3895,3 +3895,51 @@ fn every_report_writer_creates_missing_parent_dirs() {
         assert!(path.exists(), "{name}");
     }
 }
+
+#[test]
+fn apply_names_each_create_it_adopted_by_key() {
+    let site = alembic_core::Object::new(
+        uuid::Uuid::from_u128(1),
+        TypeName::new("dcim.site"),
+        alembic_core::Key::from(BTreeMap::from([(
+            "name".to_string(),
+            serde_json::json!("FRA1"),
+        )])),
+        alembic_core::JsonMap::default(),
+    )
+    .unwrap();
+    let plan = Plan {
+        schema: Schema {
+            types: BTreeMap::new(),
+        },
+        ops: vec![Op::Create {
+            uid: site.uid,
+            type_name: site.type_name.clone(),
+            desired: site,
+        }],
+        summary: None,
+        schema_preview: None,
+        effects: None,
+        adopt_by_key: Some(true),
+    };
+    let applied = |uid: u128, adopted| alembic_adapter_sdk::AppliedOp {
+        uid: uuid::Uuid::from_u128(uid),
+        type_name: TypeName::new("dcim.site"),
+        backend_id: Some(BackendId::Int(7)),
+        adopted,
+    };
+    let report = ApplyReport {
+        applied: vec![applied(1, true), applied(2, false)],
+        ..ApplyReport::default()
+    };
+    assert_eq!(
+        apply_adoption_lines(&report, &plan),
+        vec![
+            "adopted 1 existing object(s) by key at apply:".to_string(),
+            r#"  dcim.site {"name":"FRA1"} -> backend id 7"#.to_string(),
+        ]
+    );
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["applied"][0]["adopted"], serde_json::json!(true));
+    assert!(json["applied"][1].get("adopted").is_none());
+}

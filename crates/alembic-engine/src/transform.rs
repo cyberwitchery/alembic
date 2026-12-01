@@ -589,17 +589,33 @@ pub fn compile_map(input: &Inventory, spec: &MapSpec) -> Result<Inventory> {
     }
 
     // the output schema is the target schema, plus the source schema for every
-    // passed-through type not already declared, so the spec need only spell out
-    // the types it reshapes.
+    // passed-through type not already declared and, transitively, for every type
+    // a carried one refers to, so the spec need only spell out the types it
+    // reshapes. a referenced type is carried only when no input or output
+    // object has it: one whose objects the map left out would be declared empty,
+    // and one a rule emits is the target schema's to declare.
     let mut out_schema = spec.schema.clone();
-    for type_name in &passthrough_types {
-        if !out_schema.types.contains_key(type_name) {
-            if let Some(type_schema) = input.schema.types.get(type_name) {
-                out_schema
-                    .types
-                    .insert(type_name.clone(), type_schema.clone());
-            }
+    let held: BTreeSet<&str> = input
+        .objects
+        .iter()
+        .chain(emitted.iter().map(|e| &e.object))
+        .map(|o| o.type_name.as_str())
+        .collect();
+    let mut carry: Vec<String> = passthrough_types.iter().cloned().collect();
+    while let Some(type_name) = carry.pop() {
+        if out_schema.types.contains_key(&type_name) {
+            continue;
         }
+        if !passthrough_types.contains(&type_name) && held.contains(type_name.as_str()) {
+            continue;
+        }
+        let Some(type_schema) = input.schema.types.get(&type_name) else {
+            continue;
+        };
+        for field_schema in type_schema.key.values().chain(type_schema.fields.values()) {
+            push_ref_targets(&field_schema.r#type, &mut carry);
+        }
+        out_schema.types.insert(type_name, type_schema.clone());
     }
 
     rewrite_key_refs(&mut emitted, &out_schema, &mut remap)?;
@@ -878,29 +894,44 @@ fn resolve_spec_object_ref_value(
     ctx: &RenderCtx,
     context: &str,
 ) -> Result<()> {
+    resolve_ref_exprs(field_type, value, context, &mut |value, context| {
+        let spec: EmitUid = serde_json::from_value(value.clone())
+            .with_context(|| format!("rule {}: invalid uid expression in {context}", ctx.rule))?;
+        resolve_uid_spec(&spec, ctx, context).map(Some)
+    })
+}
+
+/// replace each mapping a `field_type` value holds where a ref goes with the uid
+/// `mint` gives it, or leave it where `mint` gives none; literal uuid strings and
+/// every other position are left as they are. shared by map's `objects:` entries
+/// and the inventory loader.
+pub(crate) fn resolve_ref_exprs(
+    field_type: &FieldType,
+    value: &mut JsonValue,
+    context: &str,
+    mint: &mut dyn FnMut(&JsonValue, &str) -> Result<Option<Uid>>,
+) -> Result<()> {
     match field_type {
         FieldType::Ref { .. } => {
             let JsonValue::Object(_) = value else {
                 // literal uuid strings keep their established path through
-                // output validation.
+                // validation.
                 return Ok(());
             };
-            let spec: EmitUid = serde_json::from_value(value.clone()).with_context(|| {
-                format!("rule {}: invalid uid expression in {context}", ctx.rule)
-            })?;
-            let uid = resolve_uid_spec(&spec, ctx, context)?;
-            *value = JsonValue::String(uid.to_string());
+            if let Some(uid) = mint(value, context)? {
+                *value = JsonValue::String(uid.to_string());
+            }
         }
         FieldType::ListRef { .. } => {
             if let JsonValue::Array(items) = value {
                 for (index, item) in items.iter_mut().enumerate() {
-                    resolve_spec_object_ref_value(
+                    resolve_ref_exprs(
                         &FieldType::Ref {
                             target: String::new(),
                         },
                         item,
-                        ctx,
                         &format!("{context}[{index}]"),
+                        mint,
                     )?;
                 }
             }
@@ -908,19 +939,14 @@ fn resolve_spec_object_ref_value(
         FieldType::List { item } => {
             if let JsonValue::Array(items) = value {
                 for (index, entry) in items.iter_mut().enumerate() {
-                    resolve_spec_object_ref_value(
-                        item,
-                        entry,
-                        ctx,
-                        &format!("{context}[{index}]"),
-                    )?;
+                    resolve_ref_exprs(item, entry, &format!("{context}[{index}]"), mint)?;
                 }
             }
         }
         FieldType::Map { value: inner } => {
             if let JsonValue::Object(entries) = value {
                 for (key, entry) in entries {
-                    resolve_spec_object_ref_value(inner, entry, ctx, &format!("{context}.{key}"))?;
+                    resolve_ref_exprs(inner, entry, &format!("{context}.{key}"), mint)?;
                 }
             }
         }
@@ -1175,6 +1201,33 @@ fn rewrite_refs_in_value(
         }
         // scalar leaves carry no refs to remap; enumerated explicitly so a new
         // ref-bearing FieldType variant forces a compile error here.
+        FieldType::String
+        | FieldType::Text
+        | FieldType::Int
+        | FieldType::Float
+        | FieldType::Bool
+        | FieldType::Uuid
+        | FieldType::Date
+        | FieldType::Datetime
+        | FieldType::Time
+        | FieldType::Json
+        | FieldType::IpAddress
+        | FieldType::Cidr
+        | FieldType::Prefix
+        | FieldType::Mac
+        | FieldType::Slug
+        | FieldType::Enum { .. } => {}
+    }
+}
+
+/// push the types a field refers to, recursing through list and map item types.
+fn push_ref_targets(field_type: &FieldType, targets: &mut Vec<String>) {
+    match field_type {
+        FieldType::Ref { target } | FieldType::ListRef { target } => targets.push(target.clone()),
+        FieldType::List { item } => push_ref_targets(item, targets),
+        FieldType::Map { value } => push_ref_targets(value, targets),
+        // enumerated explicitly so a new ref-bearing FieldType variant forces a
+        // compile error here.
         FieldType::String
         | FieldType::Text
         | FieldType::Int
@@ -2145,6 +2198,165 @@ rules:
             iface.uid.to_string()
         );
         assert!(ip.attrs.get("assigned_interface").is_none());
+    }
+
+    const PASSTHROUGH_ALL: &str = r#"
+rules:
+  - name: rest
+    match: "*"
+    emit: passthrough
+"#;
+
+    /// one device with no primary ip, over a schema in which every ip address is
+    /// keyed in a vrf, a vrf imports route targets, and a tenant has no referrer.
+    fn device_without_ip() -> Inventory {
+        serde_json::from_value(json!({
+            "schema": { "types": {
+                "dcim.device": { "key": { "name": {"type":"string"} },
+                                 "fields": { "name": {"type":"string"},
+                                             "primary_ip4": {"type":"ref","target":"ipam.ipaddress","nullable":true} } },
+                "ipam.ipaddress": { "key": { "address": {"type":"string"},
+                                             "vrf": {"type":"ref","target":"ipam.vrf"} },
+                                    "fields": { "address": {"type":"string"} } },
+                "ipam.vrf": { "key": { "name": {"type":"string"} },
+                              "fields": { "import_targets": {"type":"list","item":{"type":"ref","target":"ipam.routetarget"}} } },
+                "ipam.routetarget": { "key": { "name": {"type":"string"} } },
+                "tenancy.tenant": { "key": { "name": {"type":"string"} } }
+            }},
+            "objects": [
+                { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.device",
+                  "key": {"name":"leaf1"}, "attrs": {"name":"leaf1", "primary_ip4": null} }
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn passthrough_carries_the_schema_of_a_ref_target_with_no_objects() {
+        let input = device_without_ip();
+        let out = compile_map(&input, &spec(PASSTHROUGH_ALL)).unwrap();
+        assert_eq!(
+            out.schema.types.get("ipam.ipaddress"),
+            input.schema.types.get("ipam.ipaddress")
+        );
+        assert_eq!(out.objects.len(), 1);
+        assert_eq!(out.objects[0].uid, Uuid::from_u128(1));
+    }
+
+    #[test]
+    fn passthrough_carries_ref_targets_transitively() {
+        let input = device_without_ip();
+        let out = compile_map(&input, &spec(PASSTHROUGH_ALL)).unwrap();
+        // the vrf through the ip's key, the route target through the vrf's list
+        // items; nothing refers to the tenant.
+        let carried: Vec<&str> = out.schema.types.keys().map(String::as_str).collect();
+        assert_eq!(
+            carried,
+            [
+                "dcim.device",
+                "ipam.ipaddress",
+                "ipam.routetarget",
+                "ipam.vrf"
+            ]
+        );
+    }
+
+    #[test]
+    fn passthrough_keeps_a_ref_target_the_target_schema_declares() {
+        let input = device_without_ip();
+        let target = spec(
+            r#"
+schema:
+  types:
+    ipam.ipaddress:
+      key: { address: { type: ip_address } }
+      fields: { address: { type: ip_address } }
+rules:
+  - name: rest
+    match: "*"
+    emit: passthrough
+"#,
+        );
+        let out = compile_map(&input, &target).unwrap();
+        assert_eq!(
+            out.schema.types.get("ipam.ipaddress"),
+            target.schema.types.get("ipam.ipaddress")
+        );
+        // the declared ip address refers to no vrf, so none is carried.
+        assert!(!out.schema.types.contains_key("ipam.vrf"));
+    }
+
+    /// one device with no primary ip and two addresses of `ip_type`, over a
+    /// schema in which the device refers to `ipam.ipaddress`.
+    fn device_and_two_ips(ip_type: &str) -> Inventory {
+        let ip = |n: u128, address: &str| {
+            json!({ "uid": Uuid::from_u128(n).to_string(), "type": ip_type,
+                    "key": {"address": address}, "attrs": {"address": address} })
+        };
+        serde_json::from_value(json!({
+            "schema": { "types": {
+                "dcim.device": { "key": { "name": {"type":"string"} },
+                                 "fields": { "name": {"type":"string"},
+                                             "primary_ip4": {"type":"ref","target":"ipam.ipaddress","nullable":true} } },
+                "ipam.ipaddress": { "key": { "address": {"type":"string"} },
+                                    "fields": { "address": {"type":"string"} } },
+                "src.ip": { "key": { "address": {"type":"string"} },
+                            "fields": { "address": {"type":"string"} } }
+            }},
+            "objects": [
+                { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.device",
+                  "key": {"name":"leaf1"}, "attrs": {"name":"leaf1", "primary_ip4": null} },
+                ip(2, "10.0.0.1/32"),
+                ip(3, "10.0.0.2/32")
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn passthrough_does_not_carry_a_ref_target_whose_objects_the_map_leaves_out() {
+        // carried, the ip address type would be declared without the two the
+        // input holds.
+        let input = device_and_two_ips("ipam.ipaddress");
+        let dcim = spec(
+            r#"
+rules:
+  - name: dcim
+    match: "dcim.*"
+    emit: passthrough
+"#,
+        );
+        let err = compile_map(&input, &dcim).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unknown ref target dcim.device.primary_ip4 -> ipam.ipaddress"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn passthrough_does_not_carry_a_ref_target_a_rule_emits() {
+        // the rule's type is the target schema's to declare, not the input's.
+        let input = device_and_two_ips("src.ip");
+        let reshape = spec(
+            r#"
+rules:
+  - name: ips
+    match: src.ip
+    emit:
+      type: ipam.ipaddress
+      key: { address: "${key.address}" }
+      attrs: { address: "${attrs.address}" }
+  - name: rest
+    match: "*"
+    emit: passthrough
+"#,
+        );
+        let err = compile_map(&input, &reshape).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown type: ipam.ipaddress"),
+            "{err:#}"
+        );
     }
 
     #[test]

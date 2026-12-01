@@ -376,12 +376,14 @@ impl AdapterConfig {
                     )
                 });
                 let identity = BackendIdentity::new("external", instance);
-                let adapter = ProcessAdapter::new(cfg)?;
+                let mut adapter = ProcessAdapter::new(cfg)?;
+                let capabilities = adapter.probe_capabilities();
+                adapter.journals = capabilities.journal;
                 // box the adapter into the backend variant matching its declared
                 // role, so an emit-only external adapter gets the same handling a
                 // built-in emitter like django gets (all-creates plan, up-front
                 // import error) instead of silently observing nothing.
-                let backend = match adapter.probe_role() {
+                let backend = match capabilities.role {
                     ExternalRole::Observer => Backend::Observer(Box::new(adapter)),
                     ExternalRole::Emitter => Backend::Emitter(Box::new(adapter)),
                     ExternalRole::Adapter => Backend::Adapter(Box::new(adapter)),
@@ -429,6 +431,8 @@ struct ProcessAdapter {
     env: BTreeMap<String, String>,
     timeout: Duration,
     setup: serde_json::Value,
+    // whether the probe reported `journal`. a write names a journal only if it did.
+    journals: bool,
 }
 
 impl ProcessAdapter {
@@ -446,6 +450,7 @@ impl ProcessAdapter {
             env: cfg.env,
             timeout,
             setup: cfg.setup,
+            journals: false,
         })
     }
 
@@ -499,11 +504,11 @@ impl ProcessAdapter {
         }
     }
 
-    /// ask the adapter which role it implements, once at construction. any probe
-    /// failure (an old adapter answering unknown-method, a crash, a garbage
-    /// payload) defaults to the full read+write role, the pre-capabilities
-    /// behavior, so the probe can never fail construction.
-    fn probe_role(&self) -> ExternalRole {
+    /// ask the adapter for its role and whether it journals, once at construction.
+    /// any failure, such as an adapter without the method, a crash or an unreadable
+    /// answer, falls back to the full read+write role and no journal. the probe never
+    /// fails construction.
+    fn probe_capabilities(&self) -> ExternalCapabilities {
         // build() is sync but may run inside the cli's tokio runtime, where
         // blocking on a future in place is not allowed; a scoped thread with its
         // own small runtime works from both sync and async callers.
@@ -520,8 +525,8 @@ impl ProcessAdapter {
                 .join()
         });
         match probed {
-            Ok(Ok(capabilities)) => capabilities.role,
-            Ok(Err(_)) | Err(_) => ExternalRole::Adapter,
+            Ok(Ok(capabilities)) => capabilities,
+            Ok(Err(_)) | Err(_) => ExternalCapabilities::default(),
         }
     }
 
@@ -615,9 +620,13 @@ impl Emitter for ProcessAdapter {
         ops: &[Op],
         state: &StateStore,
     ) -> Result<ApplyReport> {
-        let journal = state
-            .journal_storage()
-            .spec(&state.journal_scope("external"), ops)?;
+        let journal = if self.journals {
+            state
+                .journal_storage()
+                .spec(&state.journal_scope("external"), ops)?
+        } else {
+            None
+        };
         let state = StateData::from(state);
         self.call(ExternalRequestRef::Write {
             schema,
@@ -1188,10 +1197,10 @@ esac
         let backend = build_external(
             dir.path(),
             "adapter.sh",
-            &answering_script(&format!(
-                r#"printf '%s' "$req" > '{}'; printf '{{"ok":true,"result":{{}}}}'"#,
-                request_path.display()
-            )),
+            &answering_script_with(
+                r#"{"ok":true,"result":{"role":"adapter","journal":true}}"#,
+                &recording_answer(&request_path),
+            ),
         );
         let schema = Schema::default();
         let emitter = backend.emitter().unwrap();
@@ -1219,6 +1228,48 @@ esac
             "{}",
             path.display()
         );
+    }
+
+    #[tokio::test]
+    async fn external_write_carries_no_journal_unless_the_adapter_reports_journaling() {
+        let _spawn = spawn_lock().lock().await;
+        let dir = tempdir().unwrap();
+        let state = StateStore::new(None, StateData::default())
+            .with_journal_dir(dir.path().join("journals"));
+
+        // the state keeps a journal. the adapter still gets none when its answer leaves
+        // `journal` out, sets it false, fails, or cannot be read.
+        let answers = [
+            ("unreported", r#"{"ok":true,"result":{"role":"adapter"}}"#),
+            (
+                "false",
+                r#"{"ok":true,"result":{"role":"emitter","journal":false}}"#,
+            ),
+            (
+                "old",
+                r#"{"ok":false,"error":"invalid request: unknown method"}"#,
+            ),
+            (
+                "garbage",
+                r#"{"ok":true,"result":{"role":"adapter","journal":"yes"}}"#,
+            ),
+        ];
+        for (name, capabilities) in answers {
+            let request_path = dir.path().join(format!("{name}.json"));
+            let backend = build_external(
+                dir.path(),
+                &format!("{name}.sh"),
+                &answering_script_with(capabilities, &recording_answer(&request_path)),
+            );
+            let emitter = backend.emitter().unwrap();
+            emitter
+                .write(&Schema::default(), &[], &state)
+                .await
+                .unwrap();
+            let sent: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&request_path).unwrap()).unwrap();
+            assert!(sent.get("journal").is_none(), "{name}: {sent}");
+        }
     }
 
     #[tokio::test]
@@ -1258,14 +1309,27 @@ esac
 
     /// a script that answers capabilities as an adapter and `answer` to everything else.
     fn answering_script(answer: &str) -> String {
+        answering_script_with(r#"{"ok":true,"result":{"role":"adapter"}}"#, answer)
+    }
+
+    /// a script that answers capabilities with `capabilities` and `answer` to everything else.
+    fn answering_script_with(capabilities: &str, answer: &str) -> String {
         format!(
             r#"#!/usr/bin/env bash
 req="$(cat)"
 case "$req" in
-  *'"method":"capabilities"'*) printf '{{"ok":true,"result":{{"role":"adapter"}}}}' ;;
+  *'"method":"capabilities"'*) printf '{capabilities}' ;;
   *) {answer} ;;
 esac
 "#
+        )
+    }
+
+    /// an `answer` that saves the request to `path` and answers an empty result.
+    fn recording_answer(path: &Path) -> String {
+        format!(
+            r#"printf '%s' "$req" > '{}'; printf '{{"ok":true,"result":{{}}}}'"#,
+            path.display()
         )
     }
 
@@ -1363,6 +1427,7 @@ esac
             env: BTreeMap::new(),
             timeout: Duration::from_secs(1),
             setup: serde_json::Value::default(),
+            journals: false,
         };
 
         let err = adapter.run(Vec::new()).await.unwrap_err();
@@ -1404,6 +1469,7 @@ esac
             env: BTreeMap::new(),
             timeout: Duration::from_secs(5),
             setup: serde_json::Value::default(),
+            journals: false,
         };
 
         // 100 KB > the 64 KB pipe buffer, so the unread write hits BrokenPipe.
@@ -1438,6 +1504,7 @@ esac
             env: BTreeMap::new(),
             timeout: Duration::from_secs(1),
             setup: serde_json::Value::default(),
+            journals: false,
         };
 
         // 256 KB > the 64 KB pipe buffer, so an un-drained write blocks once the

@@ -94,6 +94,8 @@ pub struct StateStore {
     // supersedes costs a lookup rather than a walk of the type.
     by_backend_id: BTreeMap<TypeName, BTreeMap<BackendId, Uid>>,
     journal_storage: JournalStorageLocation,
+    // whether apply keeps a create that met a same-key object; set from the plan.
+    adopt_by_key: bool,
     // advisory lock held for a local-file store's whole lifetime, so two concurrent
     // runs against the same state file cannot both load-modify-save it and clobber
     // each other's mappings (the save is atomic but last-writer-wins). shared for a
@@ -112,6 +114,7 @@ impl StateStore {
             backend_identity: None,
             by_backend_id: BTreeMap::new(),
             journal_storage: JournalStorageLocation::None,
+            adopt_by_key: true,
             lock: None,
         };
         store.reindex();
@@ -140,6 +143,17 @@ impl StateStore {
     /// how and where to store a journal of applied ops.
     pub fn journal_storage(&self) -> &JournalStorageLocation {
         &self.journal_storage
+    }
+
+    /// whether apply may bind a create to the same-key object it conflicts with.
+    /// on by default; apply sets it from the plan's `adopt_by_key`.
+    pub fn set_adopt_by_key(&mut self, adopt_by_key: bool) {
+        self.adopt_by_key = adopt_by_key;
+    }
+
+    /// see `set_adopt_by_key`.
+    pub fn adopt_by_key(&self) -> bool {
+        self.adopt_by_key
     }
 
     /// load state from a file path under an exclusive lock.
