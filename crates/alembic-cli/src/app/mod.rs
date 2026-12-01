@@ -9,9 +9,9 @@ mod version;
 
 use alembic_adapter_registry::{create_backend, Plugin};
 use alembic_engine::{
-    apply_plan, build_plan, guard_drift_report, guard_stale_plan, load_inventory,
-    load_inventory_unvalidated, plan_write_only, render_plan, select_ops, Backend, DriftReport,
-    InputError, Plan, StateLock, StateStore,
+    apply_plan, build_plan, guard_drift_report, guard_stale_plan, guard_unprovisioned_schema,
+    load_inventory, load_inventory_unvalidated, plan_write_only, render_plan, select_ops, Backend,
+    DriftReport, InputError, Plan, StateLock, StateStore,
 };
 use anyhow::{anyhow, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
@@ -494,6 +494,11 @@ pub(crate) async fn run(cli: Cli, config: AppConfig) -> Result<ExitCode> {
                     return Err(anyhow!(
                         "plan contains delete operations; re-run with --allow-delete"
                     ));
+                }
+                if !provision {
+                    guard_unprovisioned_schema(
+                        backend.emitter()?.preview_schema(&plan.schema).await?,
+                    )?;
                 }
                 let ordered = alembic_engine::sort_ops_for_apply(&plan.ops, &plan.schema);
                 let mut approved = Vec::new();

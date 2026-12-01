@@ -163,11 +163,11 @@ pub fn guard_schema_deletes(preview: &ProvisionReport, allow_delete: bool) -> Re
 
 /// refuse an apply without `--provision` when the backend's schema preview has
 /// changes, or cannot be given: its ops would be written against unchecked schema.
-fn guard_unprovisioned_schema(preview: Option<ProvisionReport>) -> Result<()> {
+pub fn guard_unprovisioned_schema(preview: Option<ProvisionReport>) -> Result<()> {
     let Some(preview) = preview else {
         return Err(anyhow!(
             "this backend cannot preview schema, so apply cannot tell whether the plan \
-             needs provisioning; re-run with --provision"
+             needs provisioning; re-run with --provision --allow-delete to provision unpreviewed"
         ));
     };
     if preview.is_empty() {

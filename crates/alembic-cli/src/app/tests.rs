@@ -3394,6 +3394,67 @@ async fn run_apply_provision_fails_closed_on_preview_error() {
     );
 }
 
+// unprovisioned schema refuses an interactive apply before the first prompt.
+#[tokio::test(flavor = "multi_thread")]
+async fn run_apply_interactive_refuses_unprovisioned_schema_before_prompting() {
+    let _cwd = CwdGuard::acquire_async().await;
+    let dir = tempdir().unwrap();
+    let state_path = dir.path().join(".alembic").join("state.json");
+    let _env = EnvVarGuard::acquire_async(&[
+        ("ALEMBIC_STATE_BACKEND", Some("local")),
+        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
+    ])
+    .await;
+
+    let adapter = example_binary("provisioning_emitter_adapter");
+    let inventory = write_site_inventory(dir.path());
+    let plan_path = dir.path().join("plan.json");
+    let config_path = dir.path().join("backend.yaml");
+    std::fs::write(
+        &config_path,
+        format!(
+            "backend: external\ncommand: \"{}\"\ntimeout_seconds: 5\n",
+            adapter.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+
+    std::env::set_current_dir(dir.path()).unwrap();
+    let plan = Cli {
+        command: Command::Plan {
+            file: inventory,
+            output: Some(plan_path.clone()),
+            backend: Some("external".to_string()),
+            backend_config: Some(config_path.clone()),
+            dry_run: false,
+            report: false,
+            allow_delete: false,
+            no_adopt: false,
+        },
+    };
+    run(plan, AppConfig::load().unwrap()).await.unwrap();
+
+    let apply = Cli {
+        command: Command::Apply {
+            plan: plan_path,
+            output: None,
+            backend: Some("external".to_string()),
+            backend_config: Some(config_path),
+            allow_delete: false,
+            provision: false,
+            interactive: true,
+            only: vec![],
+            only_file: None,
+            no_stale_check: false,
+        },
+    };
+    let err = run(apply, AppConfig::load().unwrap()).await.unwrap_err();
+    assert!(
+        err.to_string().contains("plan needs schema provisioning"),
+        "{err:#}"
+    );
+}
+
 // an external adapter declaring the emitter role, without --provision: the
 // read-only preview is what a plain plan carries, so a write-only backend that
 // can preview must fill it in.

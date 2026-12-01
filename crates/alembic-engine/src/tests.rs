@@ -1864,7 +1864,10 @@ fn apply_plan_without_provision_refuses_a_backend_that_cannot_preview() {
     .unwrap_err()
     .to_string();
     assert!(err.contains("cannot preview schema"), "{err}");
-    assert!(err.contains("re-run with --provision"), "{err}");
+    assert!(
+        err.contains("re-run with --provision --allow-delete"),
+        "{err}"
+    );
     assert_eq!(provisioned.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 

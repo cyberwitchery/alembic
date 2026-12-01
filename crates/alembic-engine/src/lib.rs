@@ -50,6 +50,7 @@ pub use input_error::InputError;
 pub use loader::{load_inventory, load_inventory_unvalidated};
 pub use pipeline::{
     guard_drift_report, guard_observation, guard_schema_deletes, guard_schema_provisioning,
+    guard_unprovisioned_schema,
 };
 pub use plan_view::render_plan;
 pub use planner::{plan, select_ops, sort_ops_for_apply};
