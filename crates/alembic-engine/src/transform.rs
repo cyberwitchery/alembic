@@ -344,7 +344,7 @@ pub fn load_map_spec(path: impl AsRef<Path>) -> Result<MapSpec> {
             crate::InputError::Invalid(format!("parse map spec: {}", path.display()))
         })?;
     let mut spec = ParsedMapSpec::expanded(parsed_spec, path).context(
-        crate::InputError::Invalid(format!("expand map spec: {}", path.display()g)),
+        crate::InputError::Invalid(format!("expand map spec: {}", path.display())),
     )?;
 
     spec.base_dir = path.parent().map(Path::to_path_buf);
