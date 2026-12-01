@@ -19,6 +19,7 @@ use crate::predicate::{parse_predicates, Predicate, PredicateOp};
 use crate::render::{
     render_attrs, render_key, render_template, RenderCtx, TransformRegistry, UidV5Spec,
 };
+use alembic_core::ir::{ParsedSchema, ParsedSchemaExpansionError};
 use alembic_core::{
     key_string, uid_v5, FieldType, Inventory, JsonMap, Key, Object, Schema, TypeName, Uid,
 };
@@ -103,6 +104,35 @@ pub struct MapSpec {
     /// the process cwd and `load()` is an error.
     #[serde(skip)]
     pub base_dir: Option<PathBuf>,
+}
+
+/// enables schema key shorthand by reading `ParsedMapSpec` instead of `MapSpec`.
+/// this representation is immediately transformed into a regular `MapSpec` after parsing.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParsedMapSpec {
+    #[serde(default)]
+    pub schema: ParsedSchema,
+    #[serde(default)]
+    pub rules: Vec<MapRule>,
+    #[serde(default)]
+    pub objects: Vec<MapEmit>,
+    #[serde(default)]
+    pub transforms: Option<TransformsSpec>,
+    #[serde(skip)]
+    pub base_dir: Option<PathBuf>,
+}
+
+impl ParsedMapSpec {
+    pub fn expanded(self, path: &Path) -> Result<MapSpec, ParsedSchemaExpansionError> {
+        Ok(MapSpec {
+            schema: ParsedSchema::expanded(self.schema, path)?,
+            rules: self.rules,
+            objects: self.objects,
+            transforms: self.transforms,
+            base_dir: self.base_dir,
+        })
+    }
 }
 
 /// the `transforms:` block of a map spec: starlark source from a file or
@@ -308,11 +338,15 @@ pub fn load_map_spec(path: impl AsRef<Path>) -> Result<MapSpec> {
     let path = path.as_ref();
     let raw = std::fs::read_to_string(path)
         .with_context(|| crate::InputError::Usage(format!("read map spec: {}", path.display())))?;
-    let mut spec: MapSpec = crate::yaml::from_str(&raw)
+    let parsed_spec: ParsedMapSpec = crate::yaml::from_str(&raw)
         .map_err(|err| crate::explain_parse_error(crate::DocumentKind::MapSpec, &raw, err.into()))
         .with_context(|| {
             crate::InputError::Invalid(format!("parse map spec: {}", path.display()))
         })?;
+    let mut spec = ParsedMapSpec::expanded(parsed_spec, path).context(
+        crate::InputError::Invalid(format!("expand map spec: {}", path.display()g)),
+    )?;
+
     spec.base_dir = path.parent().map(Path::to_path_buf);
     Ok(spec)
 }
