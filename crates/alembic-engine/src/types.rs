@@ -418,7 +418,8 @@ impl BootstrapReport {
 
 #[cfg(test)]
 mod tests {
-    use crate::{MatchSummary, Plan, PlanSummary};
+    use crate::{MatchSummary, ParsedPlan, Plan, PlanSummary};
+    use serde_json::json;
 
     #[test]
     fn a_misspelled_schema_preview_key_is_rejected() {
@@ -464,5 +465,38 @@ mod tests {
             serde_json::from_str::<PlanSummary>(r#"{"create":1,"update":0,"delete":0,"dlete":3}"#)
                 .unwrap_err();
         assert!(err.to_string().contains("dlete"), "{err}");
+    }
+
+    #[test]
+    fn parse_plan_with_schema_key_shorthand() {
+        let parsed_plan: ParsedPlan = serde_json::from_str(
+            r#"{"schema":{
+            "types":{
+                "dcim.cable": {
+                    "key": ["label"],
+                    "fields": {
+                        "label": {
+                            "type": "string",
+                            "required": false,
+                            "nullable": false
+                        }
+                    }
+                }
+            }},
+            "ops":[],
+            "summary":{"create":0,"update":0,"delete":0}}"#,
+        )
+        .unwrap();
+        let plan = ParsedPlan::expanded(parsed_plan).unwrap();
+        assert_eq!(plan.schema.types.len(), 1);
+        assert_eq!(
+            plan.schema.types["dcim.cable"].key,
+            serde_json::from_value(json!({"label": {
+                "type": "string",
+                "required": false,
+                "nullable": false
+            }g}))
+            .unwrap()
+        );
     }
 }
