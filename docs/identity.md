@@ -25,7 +25,9 @@ the uid survives a type change; the materialization does not (see retype).
 
 exactly one of four ways:
 
-1. **authored**: you write it in an inventory. the file is the ledger.
+1. **authored**: you write it in an inventory, as a uuid or as
+   `{ v5: { type, stable } }`, which loads as `uid_v5(type, stable)`. the file
+   is the ledger.
 2. **minted at first sight**: `import` meets a backend object no state binds
    and mints `uid_v5(type, key)` deterministically from its first-sight
    identity. the minted uid lands in the imported file; from then on it is
@@ -95,6 +97,25 @@ bindings, and a binding that displaces another uid is reported as superseded.
 backend: state-known objects still match, everything else plans as a create.
 it conflicts with `--allow-delete`: refusing to identify a backend object by
 key is refusing to know enough to replace it.
+
+apply follows the plan's choice (`adopt_by_key` in `docs/plan.md`). a create
+that conflicts with a backend object of the same key, because the object
+appeared after the plan was made or an earlier run created it, binds that
+object only if the plan adopted by key: apply then reports it like `plan` does,
+`adopted N existing object(s) by key at apply` on stderr and `"adopted": true`
+on its entry in the apply report. under a `--no-adopt` plan the create fails
+instead, naming the object, and nothing is bound. a built-in writer is refused
+at that create, before any operation that references it runs. an external
+adapter runs its whole write before apply sees the report, so the operations
+after the conflict have run by the time apply refuses, and nothing the adapter
+wrote is bound. the objects its creates made stay on the backend unbound, so a
+re-run of the same plan sends those creates again, an adapter that adopts on a
+conflict reports them `adopted`, and the re-run is refused too. to go on,
+remove the objects that refusal names, or plan again without `--no-adopt`. the
+built-in writers each detect the conflict their own way (netbox and nautobot a
+400 or 409 naming a unique or existing object, generic a 409, infrahub any
+failed create) and then look up the one object with the declared key; the
+engine makes the decision.
 
 adoption also settles the refs that point at what it binds. a ref to an object
 state did not know reads as the uid its key derives; once adoption binds the

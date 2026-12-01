@@ -99,8 +99,19 @@ rules:
 passthrough only emits objects no other rule emitted, so a `match: "*"` catch-all
 never collides with a specific rule, whatever the rule order. the passed-through
 type's schema is taken from the input, so the target `schema` need only declare
-the types you actually reshape. a passed-through object is genuinely unchanged:
-key, attrs, and uid. `passthrough` cannot be combined with `group_by`.
+the types you actually reshape; a type it declares keeps that declaration. a
+passed-through object is genuinely unchanged: key, attrs, and uid. `passthrough`
+cannot be combined with `group_by`.
+
+a type that a passed-through type refers to through a `ref` or `list_ref`
+(nested in a `list` or `map` too) is carried as well, schema only, and so on
+transitively, but only when neither the input nor the output holds any of it.
+a type carried only because something refers to it therefore has no objects,
+and counts as declared like any other: `--provision` provisions it, and `plan
+--allow-delete` deletes every backend object of it unless the input's `scope:`
+leaves it out (`docs/inventory.md`). a referenced type whose objects the map
+leaves out is not carried, and the output fails validation with `unknown ref
+target` unless the target `schema` declares it.
 
 ## objects
 

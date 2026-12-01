@@ -551,7 +551,7 @@ pub(crate) async fn run(cli: Cli, config: AppConfig) -> Result<ExitCode> {
             }
             let report = apply_plan(&backend, &plan, &mut state, allow_delete, provision).await?;
             state.save_async().await?;
-            print_apply_report(&report);
+            print_apply_report(&report, &plan);
             if !skipped.is_empty() {
                 println!("skipped {} operations not named by --only", skipped.len());
             }
@@ -693,7 +693,8 @@ fn print_bootstrap(report: &alembic_engine::BootstrapReport) {
     }
 }
 
-fn print_apply_report(report: &ApplyReport) {
+fn print_apply_report(report: &ApplyReport, plan: &Plan) {
+    print_apply_adoptions(report, plan);
     if !report.provision.is_empty() {
         println!("provision: {}", report.provision);
         for (label, name) in report.provision.named_changes(Tense::Past) {
@@ -709,6 +710,46 @@ fn print_apply_report(report: &ApplyReport) {
     } else {
         println!("applied {} operations", report.applied.len());
     }
+}
+
+/// creates that met a same-key object and bound it, which the plan allowed; to
+/// stderr in `print_bootstrap`'s shape, and `adopted` in the apply report.
+fn print_apply_adoptions(report: &ApplyReport, plan: &Plan) {
+    for line in apply_adoption_lines(report, plan) {
+        eprintln!("{line}");
+    }
+}
+
+fn apply_adoption_lines(report: &ApplyReport, plan: &Plan) -> Vec<String> {
+    let adopted: Vec<_> = report.applied.iter().filter(|op| op.adopted).collect();
+    if adopted.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![format!(
+        "adopted {} existing object(s) by key at apply:",
+        adopted.len()
+    )];
+    for applied in adopted {
+        let key = plan
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                Op::Create { uid, desired, .. } if *uid == applied.uid => {
+                    Some(alembic_core::key_string(&desired.key))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| applied.uid.to_string());
+        let backend_id = applied
+            .backend_id
+            .as_ref()
+            .map_or_else(|| "unknown".to_string(), ToString::to_string);
+        lines.push(format!(
+            "  {} {} -> backend id {}",
+            applied.type_name, key, backend_id
+        ));
+    }
+    lines
 }
 
 /// the uids `--only` and `--only-file` name together, or `None` when neither was

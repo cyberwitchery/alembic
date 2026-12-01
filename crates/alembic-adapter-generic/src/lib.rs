@@ -160,21 +160,19 @@ impl GenericAdapter {
             Ok(resp) => resp,
             Err(err) if err.status() == Some(reqwest::StatusCode::CONFLICT) => {
                 // a prior (possibly interrupted) run may already have created this
-                // object; reuse the existing one when present.
+                // object; report the existing one as adopted, and the engine decides
+                // whether the plan allows that.
                 let key = key_from_inventory(type_schema, desired, type_name)?;
                 if let Some(existing) = self
                     .lookup_backend_id(type_name, endpoint, type_schema, mappings, &key)
                     .await?
                 {
-                    tracing::warn!(
-                        type_name = %type_name,
-                        "create already exists; using existing object"
-                    );
                     resolved.insert(uid, existing.clone());
                     return Ok(AppliedOp {
                         uid,
                         type_name: type_name.clone(),
                         backend_id: Some(existing),
+                        adopted: true,
                     });
                 }
                 return Err(err.into());
@@ -191,6 +189,7 @@ impl GenericAdapter {
             uid,
             type_name: type_name.clone(),
             backend_id: Some(backend_id),
+            adopted: false,
         })
     }
 
@@ -288,6 +287,7 @@ impl GenericAdapter {
             uid,
             type_name: type_name.clone(),
             backend_id: Some(id.clone()),
+            adopted: false,
         })
     }
 
@@ -616,6 +616,7 @@ impl Emitter for GenericAdapter {
                     uid,
                     type_name,
                     backend_id: None,
+                    adopted: false,
                 });
             }
         }

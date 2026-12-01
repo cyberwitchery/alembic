@@ -1409,6 +1409,69 @@ mod tests {
         );
     }
 
+    /// a site create that conflicts (409) with a same-key site, written with key
+    /// adoption on or off.
+    async fn write_site_create_conflict(
+        adopt_by_key: bool,
+    ) -> anyhow::Result<alembic_adapter_sdk::ApplyReport> {
+        let server = MockServer::start();
+        let dir = tempdir().unwrap();
+        mock_content_types(&server);
+        mock_empty_custom_fields(&server);
+        let _create = server.mock(|when, then| {
+            when.method(POST).path("/api/dcim/sites/");
+            then.status(409)
+                .json_body(json!({ "detail": "site with this name already exists." }));
+        });
+        let _lookup = server.mock(|when, then| {
+            when.method(GET).path("/api/dcim/sites/");
+            then.status(200).json_body(page(json!([
+                { "id": "11111111-0000-0000-0000-000000000001", "name": "FRA1" }
+            ])));
+        });
+
+        let ops = vec![Op::Create {
+            uid: uid(1),
+            type_name: TypeName::new("dcim.site"),
+            desired: Object::new(
+                uid(1),
+                TypeName::new("dcim.site"),
+                key("name", json!("FRA1")),
+                attrs(json!({ "name": "FRA1", "slug": "fra1" })),
+            )
+            .unwrap(),
+        }];
+
+        let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
+        let mut state = state(dir.path());
+        state.set_adopt_by_key(adopt_by_key);
+        adapter.write(&site_schema(), &ops, &state).await
+    }
+
+    #[tokio::test]
+    async fn create_conflict_adopts_the_existing_object() {
+        let report = write_site_create_conflict(true).await.unwrap();
+        assert_eq!(report.applied.len(), 1);
+        assert_eq!(
+            report.applied[0].backend_id,
+            Some(BackendId::String(
+                "11111111-0000-0000-0000-000000000001".to_string()
+            ))
+        );
+        assert!(report.applied[0].adopted);
+    }
+
+    #[tokio::test]
+    async fn create_conflict_under_no_adopt_fails() {
+        let err = write_site_create_conflict(false).await.unwrap_err();
+        let chain = format!("{err:#}");
+        assert!(
+            chain.contains("conflicts with an existing object of the same key (backend id 11111111-0000-0000-0000-000000000001)"),
+            "{chain}"
+        );
+        assert!(chain.contains("--no-adopt"), "{chain}");
+    }
+
     #[tokio::test]
     async fn create_conflict_with_two_key_matches_is_refused() {
         // a conflict-recovery lookup finding two backend objects under the key

@@ -151,7 +151,7 @@ NETBOX_URL=https://netbox.example.com NETBOX_TOKEN=$NETBOX_TOKEN \
 - honors `--allow-delete` if you want delete ops; delete candidates are the observed objects the inventory asserts completeness over — bounded by its `scope:` block when one is declared (`docs/inventory.md`), the whole backend per declared type otherwise
 - says first, on stderr, which state it loaded: `state: <path or row key> for <backend>, N bindings`, or `state: none at <path> for <backend>, 0 bindings` when nothing was saved there yet. the plan's `summary.state` records the same, as loaded before any adoption (`storage`, `location`, `present`, `backend`, `bindings_loaded`); postgres state names the row key, never the url
 - prints how declared objects matched, under the operation counts: `matching: 12 by state, 3 by key (3 adopted), 2 to create`, also in `summary.matching` (`by_state`, `by_key`, `adopted`, `to_create`). `adopted` is the part of `by_key` the run bound by key; a state binding that no longer resolves can still match by key without one. a write-only backend matches nothing and omits `matching`
-- reports what bootstrapping wrote into identity memory, on stderr like the schema preview so `--dry-run`'s stdout stays raw json: `adopted N existing object(s) by key` names each backend object the run bound to a declared uid, and `superseded:` names any binding an adoption displaced. adoption persists with the plan's state save, so it is never silent; `--no-adopt` disables key adoption (state-known objects still match, everything else plans as a create). it conflicts with `--allow-delete` at parse time: refusing to identify a backend object by key is refusing to know enough to replace it, and their combination would plan the unidentified twin of every declared object as a delete beside its create
+- reports what bootstrapping wrote into identity memory, on stderr like the schema preview so `--dry-run`'s stdout stays raw json: `adopted N existing object(s) by key` names each backend object the run bound to a declared uid, and `superseded:` names any binding an adoption displaced. adoption persists with the plan's state save, so it is never silent; `--no-adopt` disables key adoption (state-known objects still match, everything else plans as a create), and the plan records it, so its apply fails a create that conflicts with a same-key object instead of binding it (`docs/identity.md`). it conflicts with `--allow-delete` at parse time: refusing to identify a backend object by key is refusing to know enough to replace it, and their combination would plan the unidentified twin of every declared object as a delete beside its create
 - a uid planned as one create and one delete under two types renders as a `retype`: one logical object re-materialized (see `docs/identity.md`), created under the new type before the old one is deleted
 - plan never writes schema. it asks the backend for a read-only schema preview (what `apply --provision` would create/delete, writing nothing) and prints it to stderr as `schema preview: ...`; the machine-readable copy rides in the plan's `schema_preview`, and under `--report` (which writes no plan) in the drift report's. backends that cannot preview report `schema preview: unavailable for this backend`, and a preview that fails is reported as `schema preview failed: ...` while the plan goes on. a preview that finds a schema the backend will reject (a netbox custom object field name outside `[A-Za-z0-9_]`) fails the plan instead, since apply would refuse it
 - `--dry-run` prints the raw plan json instead of writing it; it writes no file, so `-o`/`--output` is rejected with it at parse time rather than accepted and ignored
@@ -294,6 +294,7 @@ alembic plan -f examples/inventory.yaml --dry-run \
 - infrahub provisioning can generate and load a schema file when
   configured in the backend config
 - `-o`/`--output` writes the apply report as json, or yaml for a `.yaml`/`.yml` path (optional; without it apply writes no artifact, as before)
+- a create that conflicts with a backend object of the same key binds it only when the plan adopted by key, and says so: `adopted N existing object(s) by key at apply` on stderr, one line per object, and `"adopted": true` on its report entry. under a `--no-adopt` plan the create fails and nothing is bound: a built-in writer stops at that create, and an external adapter's whole write has run by the time apply refuses (`docs/identity.md`)
 
 note that apply has no transaction semantics. writes land on the backend one at a time and there is no rollback, so a crash partway through leaves backend objects behind with no corresponding cleanup. state is saved once, after the whole apply returns, not per write; the journal is what carries a crashed run's progress until then (see below).
 
@@ -319,6 +320,8 @@ covers both passes: what `ensure_schema` created or deleted, and the tags the
 write created. tags are derived from the plan's ops rather than from the schema,
 so only the write pass knows them and `plan`'s schema preview cannot report
 them. the write creates them with or without `--provision`.
+`adopted` is present, and `true`, only on a create that bound an existing
+object of the same key instead of creating one.
 `backend_id` is absent when the write returns none: a delete, which leaves no
 object behind, or an emitter backend such as `django`, which assigns no ids of
 its own and keys the emitted objects by uid. `previously_applied_count` is
@@ -355,8 +358,8 @@ directory several workers share lets any of them resume an apply another one sta
 
 with the postgres state backend, the built-in adapters keep the journal in the same
 database instead, in `alembic_journal` under the state row key (see [state](state.md)),
-and `ALEMBIC_JOURNAL_DIR` is not used. an external adapter is sent the same location
-in its `write` request, and resumes only if it journals there
+and `ALEMBIC_JOURNAL_DIR` is not used. an external adapter that reports `journal` is
+sent the same location in its `write` request
 ([external adapters](external-adapters.md#write)).
 
 when a run stops with operations already applied, its error says so, with the
