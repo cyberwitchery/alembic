@@ -246,8 +246,10 @@ pub(super) fn read_plan(path: &Path) -> Result<Plan> {
     parsed
         .map_err(|err| explain_parse_error(DocumentKind::Plan, &raw, err))
         .with_context(|| InputError::Invalid(format!("parse plan: {source}")))
-        .map(|pp| ParsedPlan::expanded(pp, &path.to_path_buf()))?
-        .map_err(|err| anyhow!("parse plan: {}", err))
+        .and_then(|pp| {
+            pp.expanded(Path::new(&source))
+                .context(InputError::Invalid(format!("parse plan: {source}")))
+        })
 }
 
 #[cfg(test)]

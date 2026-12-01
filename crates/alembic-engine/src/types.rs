@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::Path;
 
 /// full plan document.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,9 +52,9 @@ pub struct ParsedPlan {
 }
 
 impl ParsedPlan {
-    pub fn expanded(self, path_buf: &PathBuf) -> Result<Plan, ParsedSchemaExpansionError> {
+    pub fn expanded(self, path: &Path) -> Result<Plan, ParsedSchemaExpansionError> {
         Ok(Plan {
-            schema: ParsedSchema::expanded(self.schema, path_buf)?,
+            schema: ParsedSchema::expanded(self.schema, path)?,
             ops: self.ops,
             summary: self.summary,
             schema_preview: self.schema_preview,

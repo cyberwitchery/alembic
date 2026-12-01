@@ -172,8 +172,9 @@ fn load_recursive(
 
     let expanded_schema = if let Some(parsed_schema) = inventory.schema {
         Some(
-            ParsedSchema::expanded(parsed_schema, &path.to_path_buf())
-                .map_err(|e| explain_parse_error(DocumentKind::Inventory, "{}", anyhow!(e)))?,
+            ParsedSchema::expanded(parsed_schema, &canonical).with_context(|| {
+                InputError::Invalid(format!("parse schema: {}", canonical.display()))
+            })?,
         )
     } else {
         None
