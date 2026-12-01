@@ -495,7 +495,7 @@ mod tests {
                 "type": "string",
                 "required": false,
                 "nullable": false
-            }g}))
+            }}))
             .unwrap()
         );
     }
