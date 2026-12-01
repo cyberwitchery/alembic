@@ -1830,23 +1830,41 @@ fn mapping_adapter() -> TestAdapter {
 }
 
 #[test]
-fn apply_plan_without_provision_refuses_a_plan_that_previewed_schema_changes() {
+fn apply_plan_without_provision_refuses_when_the_live_preview_has_changes() {
     let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
     let plan = Plan {
-        schema_preview: Some(ProvisionReport {
-            created_fields: vec!["dcim.site.tier".to_string()],
-            ..Default::default()
-        }),
+        schema_preview: Some(ProvisionReport::default()),
         ..empty_plan()
     };
-    let backend = Backend::Adapter(Box::new(mapping_adapter()));
+    let backend = Backend::Adapter(Box::new(PreviewAdapter {
+        preview: ProvisionReport {
+            created_fields: vec!["dcim.site.tier".to_string()],
+            ..Default::default()
+        },
+    }));
     let err = futures::executor::block_on(apply_plan(&backend, &plan, &mut state, false, false))
         .unwrap_err()
         .to_string();
     assert!(err.contains("re-run with --provision"), "{err}");
     assert!(err.contains("dcim.site.tier"), "{err}");
-    // refused before the write, so no op landed.
-    assert!(state.all_mappings().is_empty());
+}
+
+#[test]
+fn apply_plan_without_provision_refuses_a_backend_that_cannot_preview() {
+    let (backend, provisioned) = provisioning_emitter(ProvisionReport::default(), None);
+    let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
+    let err = futures::executor::block_on(apply_plan(
+        &backend,
+        &empty_plan(),
+        &mut state,
+        false,
+        false,
+    ))
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("cannot preview schema"), "{err}");
+    assert!(err.contains("re-run with --provision"), "{err}");
+    assert_eq!(provisioned.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 #[test]

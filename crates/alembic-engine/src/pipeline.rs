@@ -152,20 +152,25 @@ pub fn guard_schema_deletes(preview: &ProvisionReport, allow_delete: bool) -> Re
     Ok(())
 }
 
-/// refuse an apply without `--provision` whose plan previewed schema changes:
-/// its ops would be written against schema the backend does not have yet.
-fn guard_unprovisioned_schema(preview: Option<&ProvisionReport>) -> Result<()> {
-    let Some(preview) = preview.filter(|preview| !preview.is_empty()) else {
-        return Ok(());
+/// refuse an apply without `--provision` when the backend's schema preview has
+/// changes, or cannot be given: its ops would be written against unchecked schema.
+fn guard_unprovisioned_schema(preview: Option<ProvisionReport>) -> Result<()> {
+    let Some(preview) = preview else {
+        return Err(anyhow!(
+            "this backend cannot preview schema, so apply cannot tell whether the plan \
+             needs provisioning; re-run with --provision"
+        ));
     };
+    if preview.is_empty() {
+        return Ok(());
+    }
     let pending: Vec<String> = preview
         .named_changes(Tense::Would)
         .into_iter()
         .map(|(label, name)| format!("{label} {name}"))
         .collect();
     Err(anyhow!(
-        "plan needs schema provisioning; re-run with --provision, or re-plan if \
-         the schema was provisioned since:\n{}",
+        "plan needs schema provisioning; re-run with --provision:\n{}",
         bullet_list(&pending)
     ))
 }
@@ -244,7 +249,7 @@ pub(crate) async fn apply(
         }
         Some(emitter.ensure_schema(&plan.schema).await?)
     } else {
-        guard_unprovisioned_schema(plan.schema_preview.as_ref())?;
+        guard_unprovisioned_schema(emitter.preview_schema(&plan.schema).await?)?;
         None
     };
 
