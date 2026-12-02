@@ -1,1 +1,0 @@
-- **breaking** apply: a create that conflicts with a same-key backend object fails under a `--no-adopt` plan instead of binding it, and otherwise binds it and says so, on stderr and as `adopted` on its apply report entry; `AppliedOp` gains an `adopted` field (#559)

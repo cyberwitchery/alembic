@@ -4,6 +4,29 @@
 
 unreleased changes live in `changelog.d/` until a release collects them.
 
+## [0.14.0] - 2026-12-01
+
+- **breaking** apply: a create that conflicts with a same-key backend object fails under a `--no-adopt` plan instead of binding it, and otherwise binds it and says so, on stderr and as `adopted` on its apply report entry; `AppliedOp` gains an `adopted` field (#559)
+- `alembic-adapter-sdk`: `ExternalAdapter::read` is optional, so an emit-only adapter leaves it out; the sdk answers a read for an adapter that reports the `emitter` role with a write-only error without calling `read`, and an adapter in any other role that leaves `read` out panics on its first read (#549)
+- inventories: an object's `uid`, and a value where the schema declares a ref, can be written as `{ v5: { type, stable } }`, which loads as the uid a map spec mints for the same pair (#573)
+- **breaking** inventories: an unquoted `uid` of only digits reads as a number and fails to load; quote it (#573)
+- `map`: passthrough carries the input schema of a type a passed-through type refers to, transitively, when neither the input nor the output holds any of it and the target `schema` does not declare it, so a ref to a type with no objects no longer fails validation (#541)
+- external adapters: a `write` request carries the `journal` key only when the adapter's `capabilities` report `"journal": true`; `alembic-adapter-sdk`: `ExternalCapabilities` gains `journal` (#575)
+- `alembic-adapter-test`: a read case is held to the check `plan` runs on every read, so two objects of one type with one backend id fail it, and each object to the request's schema on its own, so objects sharing a key, refs to objects the read did not return or of another type, and attrs the schema does not declare pass, while an object with an empty type or key fails whatever its type; an unknown response key is named by line and column (#554)
+- `alembic-adapter-sdk`: add a `Config` type that the sdk deserializes `setup` into before calling `setup` for external adapters; the sdk rejects unknown top-level setup keys, naming the accepted ones (#548)
+- netbox and nautobot adapters: an object keyed on a reference the read did not return (left out by object permissions, or created between two listings) is adopted, with what is keyed on it, instead of the plan being refused; generic and infrahub adapters: the refusal of such a plan names only that reference, not the references to the object keyed on it (#555)
+- nautobot adapter: tags and custom field values now apply and read back on nautobot 3.2.8 (#565)
+- netbox adapter: validated against netbox 4.7.4 instead of 4.6.2 (#563)
+- netbox, nautobot and infrahub adapters: a read no longer misses objects when the server's maximum page size is below 200 (#553)
+- http adapters: on macos, a run that cannot read the system proxy settings (as in a sandbox) goes on without them instead of panicking (#564)
+- **breaking** http adapters: netbox and infrahub requests go through the http proxy that `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` or the macos and windows system settings name, unless `NO_PROXY` covers the host, as nautobot, generic and peeringdb already did; add a backend reached directly to `NO_PROXY` (#564)
+- infrahub: a response in an unexpected shape now fails the read (#558)
+- infrahub adapter: repository-mode schema provisioning waits for the `InfrahubRepositoryProcess` import task and fails if it is not queued, does not complete, or runs past 60s
+- peeringdb: a run that only needs objects already bound in state reads those ids instead of whole tables (#481)
+- **breaking** netbox and nautobot adapters: status/role/site are no longer assumed native; a declared field that is not yet a custom field is refused when neither OPTIONS nor a sample shows the type's fields
+- postgres: creating `alembic_state` or `alembic_journal` tolerates another connection creating the table at the same time when postgres reports the type or relation as already existing
+- external adapters: `write` requests carry a `journal` key naming the apply journal's file path or postgres row key, so an adapter can resume a partial apply on any worker; the sdk's `JournalBackendFactory` gains a `spec` method and `PostgresTlsMode` moves into the sdk (#540)
+
 ## [0.13.0] - 2026-11-05
 
 - apply: the stale-plan check re-diffs with key adoption as the plan was made, recorded as `adopt_by_key`, so a `plan --no-adopt` create of a same-key twin is no longer refused as stale; a plan without the field is checked as before (#528)
