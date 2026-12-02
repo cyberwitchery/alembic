@@ -3432,7 +3432,10 @@ async fn run_apply_interactive_refuses_unprovisioned_schema_before_prompting() {
             no_adopt: false,
         },
     };
-    run(plan, AppConfig::load().unwrap()).await.unwrap();
+    assert_eq!(
+        run(plan, AppConfig::load().unwrap()).await.unwrap(),
+        ExitCode::SUCCESS
+    );
 
     let apply = Cli {
         command: Command::Apply {

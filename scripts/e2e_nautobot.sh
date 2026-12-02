@@ -55,7 +55,7 @@ ALEMBIC_STATE_BACKEND=local ALEMBIC_STATE_PATH="$NAUTOBOT_STATE_PATH" \
 
 echo "applying nautobot plan (with custom field + tag provisioning)..."
 ALEMBIC_STATE_BACKEND=local ALEMBIC_STATE_PATH="$NAUTOBOT_STATE_PATH" \
-  cargo run -p alembic-cli -- apply \
+  cargo run -p alembic-cli -- apply --provision \
   -p /tmp/alembic-nautobot-plan.json \
   --backend-config "$NAUTOBOT_CONFIG" \
   --allow-delete
