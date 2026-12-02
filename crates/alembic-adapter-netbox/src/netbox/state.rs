@@ -1,53 +1,17 @@
+#[cfg(test)]
 use alembic_adapter_sdk::BackendId;
 use alembic_core::Uid;
-use alembic_engine::{resolved_ids_from_state, state_mappings_by_id, RefMappings, StateStore};
+use alembic_engine::StateStore;
 use std::collections::BTreeMap;
 
-#[derive(Debug, Default, Clone)]
-pub(super) struct StateMappings {
-    pub(super) by_type: BTreeMap<String, BTreeMap<u64, Uid>>,
-}
-
-impl StateMappings {
-    pub(super) fn uid_for(&self, type_name: &str, backend_id: u64) -> Option<Uid> {
-        self.by_type
-            .get(type_name)
-            .and_then(|mapping| mapping.get(&backend_id).copied())
-    }
-}
-
-impl RefMappings for StateMappings {
-    fn uid_of(&self, type_name: &str, backend_id: &BackendId) -> Option<Uid> {
-        match backend_id {
-            BackendId::Int(id) => self.uid_for(type_name, *id),
-            _ => None,
-        }
-    }
-
-    fn learn(&mut self, type_name: &str, backend_id: BackendId, uid: Uid) {
-        if let BackendId::Int(id) = backend_id {
-            self.by_type
-                .entry(type_name.to_string())
-                .or_default()
-                .insert(id, uid);
-        }
-    }
-}
+pub(super) type StateMappings = alembic_adapter_netbox_common::StateMappings<u64>;
 
 pub(super) fn state_mappings(state: &StateStore) -> StateMappings {
-    StateMappings {
-        by_type: state_mappings_by_id(state, |b| match b {
-            BackendId::Int(id) => Some(*id),
-            _ => None,
-        }),
-    }
+    alembic_adapter_netbox_common::state_mappings(state)
 }
 
 pub(super) fn resolved_from_state(state: &StateStore) -> BTreeMap<Uid, u64> {
-    resolved_ids_from_state(state, |b| match b {
-        BackendId::Int(id) => Some(*id),
-        _ => None,
-    })
+    alembic_adapter_netbox_common::resolved_from_state(state)
 }
 
 #[cfg(test)]

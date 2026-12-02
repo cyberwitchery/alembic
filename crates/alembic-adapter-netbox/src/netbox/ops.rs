@@ -1,31 +1,39 @@
+use super::backend::NetBox;
 use super::client::{
     is_404_anyhow, parse_choice_set, ChoiceSet, CustomFieldDef, CustomObjectField, CustomObjectType,
 };
 use super::mapping::{
-    build_tag_inputs, custom_field_type_for_schema, custom_field_update_payload,
-    describe_custom_field_update, merge_shared_field_properties, slugify, supports_feature,
-    tags_from_value, validation_regex_for_schema, ExistingCustomField,
+    custom_field_type_for_schema, custom_field_update_payload, describe_custom_field_update,
+    merge_shared_field_properties, slugify, supports_feature, validation_regex_for_schema,
+    ExistingCustomField,
 };
-use super::registry::ObjectTypeRegistry;
+use super::registry::{NetBoxRegistry, ObjectTypeRegistry};
 use super::state::{resolved_from_state, state_mappings};
 use super::NetBoxAdapter;
-use alembic_adapter_sdk::apply_retry::{
-    describe_missing_refs, is_missing_ref_error, RetryApplyDriver,
+use alembic_adapter_netbox_common::{
+    self as common, apply_non_deletes, bound_ids, create_or_adopt, declared_choices,
+    describe_added_choices, extract_attrs, find_backend_id, merge_shared_field_choices,
+    native_fields_for_type, observe, op_backend_id, refuse_unjudged_fields, requested_types,
+    resolve_ref_uid, resolve_value_for_type, NonDeletes, Writer,
 };
+#[cfg(test)]
+use alembic_adapter_netbox_common::{normalize_attrs, normalize_value};
 use alembic_adapter_sdk::{
     AdapterApplyError, AppliedOp, ApplyReport, BackendId, Op, ProvisionReport,
 };
+#[cfg(test)]
+use alembic_core::Key;
 use alembic_core::{
-    key_string, FieldSchema, FieldType, JsonMap, Key, Schema, TypeName, TypeSchema, Uid,
+    key_string, FieldSchema, FieldType, JsonMap, Schema, TypeName, TypeSchema, Uid,
 };
-use alembic_engine::{
-    apply_non_delete_journaled, build_key_from_schema, collect_tag_names, query_filters_from_key,
-    resolve_nested_ref_uid, resolve_ref_keyed_identity, Adapter, Emitter, ObservedState, Observer,
-    RawNode,
-};
+#[cfg(test)]
+use alembic_engine::query_filters_from_key;
+use alembic_engine::{collect_tag_names, Adapter, Emitter, ObservedState, Observer, RawNode};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
-use netbox::{BulkDelete, QueryBuilder, Resource};
+#[cfg(test)]
+use netbox::QueryBuilder;
+use netbox::{BulkDelete, Resource};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -56,89 +64,7 @@ impl Observer for NetBoxAdapter {
     }
 }
 
-/// the netbox ids bound in state for one type. an empty vec means the type has
-/// no bindings and can be skipped. `None` means at least one binding is not a
-/// netbox integer pk, so the caller must fall back to the full listing.
-fn bound_int_ids(
-    state_store: &alembic_engine::StateStore,
-    type_name: &TypeName,
-) -> Option<Vec<u64>> {
-    let Some(bound) = state_store.backend_ids().get(type_name) else {
-        return Some(Vec::new());
-    };
-    bound
-        .keys()
-        .map(|id| match id {
-            BackendId::Int(id) => Some(*id),
-            BackendId::String(_) => None,
-        })
-        .collect()
-}
-
 impl NetBoxAdapter {
-    /// fail on a declared ref the type has neither as a field nor as a custom
-    /// field: netbox ignores unknown keys on write, so it would be dropped and
-    /// diff forever. without OPTIONS metadata the fields are unknown and nothing
-    /// is judged. plain fields are not checked here, since a missing one is
-    /// provisioned as a custom field.
-    async fn check_declared_refs(
-        &self,
-        type_name: &TypeName,
-        info: &super::registry::ObjectTypeInfo,
-        type_schema: &TypeSchema,
-        registry: &ObjectTypeRegistry,
-        custom_fields: &mut Option<BTreeMap<String, BTreeSet<String>>>,
-    ) -> Result<()> {
-        let declared_refs: Vec<&String> = type_schema
-            .fields
-            .iter()
-            .filter(|(_, field)| {
-                matches!(
-                    field.r#type,
-                    FieldType::Ref { .. } | FieldType::ListRef { .. }
-                )
-            })
-            .map(|(name, _)| name)
-            .collect();
-        if declared_refs.is_empty() {
-            return Ok(());
-        }
-        let Some(fields) = self.client.endpoint_fields(&info.endpoint).await else {
-            return Ok(());
-        };
-        let unknown: Vec<&String> = declared_refs
-            .into_iter()
-            .filter(|name| !fields.contains(*name))
-            .collect();
-        if unknown.is_empty() {
-            return Ok(());
-        }
-        if custom_fields.is_none() {
-            *custom_fields = Some(self.client.fetch_custom_fields().await?);
-        }
-        let content_type = content_type_of(registry, type_name.as_str());
-        let custom = custom_fields
-            .as_ref()
-            .and_then(|by_type| by_type.get(&content_type));
-        let missing: Vec<&str> = unknown
-            .into_iter()
-            .filter(|name| !custom.is_some_and(|custom| custom.contains(*name)))
-            .map(String::as_str)
-            .collect();
-        if missing.is_empty() {
-            return Ok(());
-        }
-        Err(anyhow!(
-            "{type_name} has no field {}: netbox would drop it on write. its fields are {}",
-            missing.join(", "),
-            fields
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ))
-    }
-
     /// list one type by primary key, in chunks, so a long id set cannot outgrow
     /// the query string. each chunk still pages through `list_all`.
     ///
@@ -146,9 +72,8 @@ impl NetBoxAdapter {
     /// drops a filter it does not recognize rather than refusing it, so
     /// `id__in` reads as no filter at all and quietly returns the whole table.
     async fn list_by_ids(&self, endpoint: &str, ids: &[u64]) -> Result<Vec<Value>> {
-        const CHUNK: usize = 100;
         let mut objects = Vec::new();
-        for chunk in ids.chunks(CHUNK) {
+        for chunk in ids.chunks(common::ID_CHUNK) {
             objects.extend(self.client.list_all(endpoint, Some(chunk)).await?);
         }
         Ok(objects)
@@ -164,20 +89,8 @@ impl NetBoxAdapter {
         let registry: ObjectTypeRegistry = build_registry_for_schema(self, schema).await?;
         let mut mappings = state_mappings(state_store);
 
-        let requested: BTreeSet<TypeName> = if types.is_empty() {
-            // empty means every schema-declared type; skip backend types the schema omits.
-            registry
-                .type_names()
-                .into_iter()
-                .filter(|tn| schema.types.contains_key(tn.as_str()))
-                .collect()
-        } else {
-            types.iter().cloned().collect()
-        };
-
-        let mut raw = Vec::new();
-        let mut custom_fields = None;
-        for type_name in requested {
+        let mut checked = Vec::new();
+        for type_name in requested_types(&registry, schema, types) {
             let info = registry
                 .info_for(&type_name)
                 .ok_or_else(|| anyhow!("unsupported type {}", type_name))?;
@@ -185,19 +98,27 @@ impl NetBoxAdapter {
                 .types
                 .get(type_name.as_str())
                 .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
-            if !info.features.contains(CUSTOM_OBJECT_FEATURE) {
-                self.check_declared_refs(
-                    &type_name,
-                    &info,
-                    type_schema,
-                    &registry,
-                    &mut custom_fields,
+            checked.push((type_name, info, type_schema));
+        }
+        let declared: Vec<_> = checked
+            .iter()
+            .filter(|(_, info, _)| !info.features.contains(CUSTOM_OBJECT_FEATURE))
+            .map(|(type_name, info, type_schema)| {
+                (
+                    type_name.clone(),
+                    info.endpoint.clone(),
+                    content_type_of(&registry, type_name.as_str()),
+                    *type_schema,
                 )
-                .await?;
-            }
+            })
+            .collect();
+        common::check_declared_refs(&self.client, &declared).await?;
+
+        let mut raw = Vec::new();
+        for (type_name, info, _) in checked {
             // An unbound type cannot affect this run, so skip its listing.
             let bound = bound_only
-                .then(|| bound_int_ids(state_store, &type_name))
+                .then(|| bound_ids::<u64>(state_store, &type_name))
                 .flatten();
             if bound.as_ref().is_some_and(|ids| ids.is_empty()) {
                 continue;
@@ -216,7 +137,7 @@ impl NetBoxAdapter {
                 Err(err) => return Err(err),
             };
             for object in objects {
-                let (backend_id, attrs) = extract_attrs(object)?;
+                let (backend_id, attrs) = extract_attrs::<NetBox>(object, &BTreeMap::new())?;
                 raw.push(RawNode {
                     type_name: type_name.clone(),
                     backend_id: BackendId::Int(backend_id),
@@ -225,30 +146,85 @@ impl NetBoxAdapter {
             }
         }
 
-        let observed = resolve_ref_keyed_identity(
+        // decode generic FKs first: they carry a nested object brief that
+        // `normalize_attrs` would otherwise mangle as an ordinary ref.
+        observe(
             &raw,
             schema,
+            &registry,
             &mut mappings,
-            |node, type_schema, mappings| {
-                let mut attrs = node.attrs.clone();
-                // decode generic FKs first: they carry a nested object brief that
-                // `normalize_attrs` would otherwise mangle as an ordinary ref.
-                decode_generic_fks(&mut attrs, &node.type_name, schema, &registry, mappings);
-                normalize_attrs(&mut attrs, type_schema, schema, &registry, mappings);
-                attrs
+            |attrs, node, mappings| {
+                decode_generic_fks(attrs, &node.type_name, schema, &registry, mappings);
             },
-            |node, type_schema, attrs| {
-                build_key_from_schema(type_schema, attrs)
-                    .with_context(|| format!("build key for {}", node.type_name))
-            },
-        )?;
+        )
+    }
+}
 
-        let mut state = ObservedState::default();
-        for object in observed {
-            state.insert(object)?;
-        }
+struct NetBoxWriter<'a> {
+    adapter: &'a NetBoxAdapter,
+    registry: &'a ObjectTypeRegistry,
+    schema: &'a Schema,
+    custom_fields_by_type: &'a BTreeMap<String, BTreeSet<String>>,
+}
 
-        Ok(state)
+#[async_trait]
+impl Writer for NetBoxWriter<'_> {
+    type Backend = NetBox;
+
+    async fn create(&self, op: &Op, resolved: &mut BTreeMap<Uid, u64>) -> Result<(u64, bool)> {
+        self.adapter
+            .apply_create(
+                op,
+                resolved,
+                self.registry,
+                self.schema,
+                self.custom_fields_by_type,
+            )
+            .await
+    }
+
+    async fn update(&self, op: &Op, resolved: &BTreeMap<Uid, u64>) -> Result<u64> {
+        self.adapter
+            .apply_update(
+                op,
+                resolved,
+                self.registry,
+                self.schema,
+                self.custom_fields_by_type,
+            )
+            .await
+    }
+
+    fn batch_size(&self) -> usize {
+        BULK_WRITE_SIZE
+    }
+
+    async fn create_batch(
+        &self,
+        ops: &[Op],
+        resolved: &mut BTreeMap<Uid, u64>,
+    ) -> Result<Vec<u64>> {
+        self.adapter
+            .apply_create_batch(
+                ops,
+                resolved,
+                self.registry,
+                self.schema,
+                self.custom_fields_by_type,
+            )
+            .await
+    }
+
+    async fn update_batch(&self, ops: &[Op], resolved: &BTreeMap<Uid, u64>) -> Result<Vec<u64>> {
+        self.adapter
+            .apply_update_batch(
+                ops,
+                resolved,
+                self.registry,
+                self.schema,
+                self.custom_fields_by_type,
+            )
+            .await
     }
 }
 
@@ -262,14 +238,7 @@ impl Emitter for NetBoxAdapter {
     ) -> Result<ApplyReport> {
         let registry: ObjectTypeRegistry = build_registry_for_schema(self, schema).await?;
         let custom_fields_by_type = self.client.fetch_custom_fields().await?;
-        let mut applied = Vec::new();
         let mut resolved = resolved_from_state(state);
-
-        for op in ops {
-            if let Op::Create { uid, .. } = op {
-                resolved.remove(uid);
-            }
-        }
 
         let mut created_tags = Vec::new();
         let tag_names = collect_tag_names(ops, |tn| registry.info_for(tn).map(|i| i.features))?;
@@ -284,142 +253,19 @@ impl Emitter for NetBoxAdapter {
             }
         }
 
-        let mut creates_updates = Vec::new();
-        let mut deletes = Vec::new();
-        for op in ops {
-            match op {
-                Op::Delete { .. } => deletes.push(op.clone()),
-                _ => creates_updates.push(op.clone()),
-            }
-        }
-
-        struct ApplyDriver<'a> {
-            adapter: &'a NetBoxAdapter,
-            resolved: &'a mut BTreeMap<Uid, u64>,
-            registry: &'a ObjectTypeRegistry,
-            schema: &'a Schema,
-            custom_fields_by_type: &'a BTreeMap<String, BTreeSet<String>>,
-        }
-
-        #[async_trait]
-        impl RetryApplyDriver for ApplyDriver<'_> {
-            type Error = anyhow::Error;
-
-            async fn apply_non_delete(&mut self, op: &Op) -> Result<AppliedOp> {
-                match op {
-                    Op::Create { .. } => self
-                        .adapter
-                        .apply_create(
-                            op,
-                            self.resolved,
-                            self.registry,
-                            self.schema,
-                            self.custom_fields_by_type,
-                        )
-                        .await
-                        .map(|(backend_id, adopted)| AppliedOp {
-                            uid: op.uid(),
-                            type_name: op.type_name().clone(),
-                            backend_id: Some(BackendId::Int(backend_id)),
-                            adopted,
-                        }),
-                    Op::Update { .. } => self
-                        .adapter
-                        .apply_update(
-                            op,
-                            self.resolved,
-                            self.registry,
-                            self.schema,
-                            self.custom_fields_by_type,
-                        )
-                        .await
-                        .map(|backend_id| AppliedOp {
-                            uid: op.uid(),
-                            type_name: op.type_name().clone(),
-                            backend_id: Some(BackendId::Int(backend_id)),
-                            adopted: false,
-                        }),
-                    Op::Delete { .. } => unreachable!("delete ops filtered before retry"),
-                }
-            }
-
-            fn is_retryable(&self, err: &anyhow::Error) -> bool {
-                is_missing_ref_error(err.as_ref())
-            }
-
-            fn batch_size(&self) -> usize {
-                BULK_WRITE_SIZE
-            }
-
-            async fn apply_non_delete_batch(&mut self, ops: &[Op]) -> Result<Vec<AppliedOp>> {
-                let ids = match ops.first() {
-                    Some(Op::Create { .. }) => {
-                        self.adapter
-                            .apply_create_batch(
-                                ops,
-                                self.resolved,
-                                self.registry,
-                                self.schema,
-                                self.custom_fields_by_type,
-                            )
-                            .await?
-                    }
-                    Some(Op::Update { .. }) => {
-                        self.adapter
-                            .apply_update_batch(
-                                ops,
-                                self.resolved,
-                                self.registry,
-                                self.schema,
-                                self.custom_fields_by_type,
-                            )
-                            .await?
-                    }
-                    _ => return Err(anyhow!("a batch holds creates or updates")),
-                };
-                Ok(ops
-                    .iter()
-                    .zip(ids)
-                    .map(|(op, id)| AppliedOp {
-                        uid: op.uid(),
-                        type_name: op.type_name().clone(),
-                        backend_id: Some(BackendId::Int(id)),
-                        adopted: false,
-                    })
-                    .collect())
-            }
-
-            fn resume(&mut self, resumed: &[AppliedOp]) {
-                for op in resumed {
-                    if let Some(BackendId::Int(id)) = &op.backend_id {
-                        self.resolved.insert(op.uid, *id);
-                    }
-                }
-            }
-        }
-
-        let mut driver = ApplyDriver {
+        let writer = NetBoxWriter {
             adapter: self,
-            resolved: &mut resolved,
             registry: &registry,
             schema,
             custom_fields_by_type: &custom_fields_by_type,
         };
-        let (retry_result, previously_applied_count, journal) =
-            apply_non_delete_journaled(state, "netbox", &creates_updates, &mut driver).await?;
-
-        if !retry_result.pending.is_empty() {
-            let missing = describe_missing_refs(&retry_result.pending, &resolved);
-            return Err(anyhow!("unresolved references: {missing}"));
-        }
-
-        let resumed = retry_result.resumed;
-        for applied_op in retry_result.applied {
-            if let Some(BackendId::Int(backend_id)) = &applied_op.backend_id {
-                resolved.insert(applied_op.uid, *backend_id);
-            }
-            applied.push(applied_op);
-        }
+        let NonDeletes {
+            mut applied,
+            resumed,
+            previously_applied_count,
+            journal,
+            deletes,
+        } = apply_non_deletes(state, &writer, ops, &mut resolved).await?;
 
         // deletes of one type in a row go in one request, which netbox applies all
         // or nothing; a batch it refuses goes again one object at a time.
@@ -822,27 +668,17 @@ impl NetBoxAdapter {
         };
         let (info, type_schema, body) =
             write_body(op, resolved, registry, schema, custom_fields_by_type)?;
-        let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
-        let response: Value = match resource.create(&body).await {
-            Ok(response) => response,
-            Err(err) if is_conflict_error(&err) => {
-                if let Some(existing) = self
-                    .lookup_backend_id(type_name, &info, &type_schema, &desired.key, resolved)
-                    .await?
-                {
-                    resolved.insert(uid, existing);
-                    return Ok((existing, true));
-                }
-                return Err(err.into());
-            }
-            Err(err) => return Err(err.into()),
-        };
-        let backend_id = response
-            .get("id")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| anyhow!("create {} returned no id", type_name))?;
-        resolved.insert(uid, backend_id);
-        Ok((backend_id, false))
+        create_or_adopt(
+            &self.client,
+            uid,
+            type_name,
+            &info.endpoint,
+            &type_schema,
+            &desired.key,
+            &body,
+            resolved,
+        )
+        .await
     }
 
     async fn apply_update(
@@ -860,39 +696,28 @@ impl NetBoxAdapter {
                 desired,
                 backend_id,
                 ..
-            } => {
-                let id = match backend_id {
-                    Some(BackendId::Int(id)) => Some(*id),
-                    Some(_) => return Err(anyhow!("netbox requires integer backend id")),
-                    None => None,
-                };
-                (*uid, type_name, desired, id)
-            }
+            } => (
+                *uid,
+                type_name,
+                desired,
+                op_backend_id::<NetBox>(backend_id)?,
+            ),
             _ => return Err(anyhow!("expected update operation")),
         };
         let (info, type_schema, body) =
             write_body(op, resolved, registry, schema, custom_fields_by_type)?;
-        let id = if let Some(id) = backend_id {
-            id
-        } else if let Some(id) = resolved.get(&uid).copied() {
-            id
-        } else {
-            self.lookup_backend_id(type_name, &info, &type_schema, &desired.key, resolved)
-                .await
-                .and_then(|found| {
-                    found.ok_or_else(|| {
-                        anyhow!(
-                            "{} not found for key {}",
-                            type_name,
-                            key_string(&desired.key)
-                        )
-                    })
-                })
-                .with_context(|| format!("resolve backend id for {}", type_name))?
-        };
-        let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
-        let _response = resource.patch(id, &body).await?;
-        Ok(id)
+        common::update(
+            &self.client,
+            uid,
+            type_name,
+            &info.endpoint,
+            &type_schema,
+            &desired.key,
+            backend_id,
+            &body,
+            resolved,
+        )
+        .await
     }
 
     /// delete `ops`, all of one type and each with a known backend id, in one request.
@@ -952,14 +777,16 @@ impl NetBoxAdapter {
                 .types
                 .get(type_name.as_str())
                 .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
-            self.lookup_backend_id(type_name, &info, type_schema, key, resolved)
-                .await
-                .and_then(|found| {
-                    found.ok_or_else(|| {
-                        anyhow!("{} not found for key {}", type_name, key_string(key))
-                    })
-                })
-                .with_context(|| format!("resolve backend id for delete: {}", key_string(key)))?
+            find_backend_id(
+                &self.client,
+                type_name,
+                &info.endpoint,
+                type_schema,
+                key,
+                resolved,
+            )
+            .await
+            .with_context(|| format!("resolve backend id for delete: {}", key_string(key)))?
         };
         let info = registry
             .info_for(type_name)
@@ -1058,61 +885,24 @@ impl NetBoxAdapter {
         Ok(ids)
     }
 
-    /// list the endpoint and return the backend id of the object whose key matches,
-    /// or `None` when no such object exists. used to recover from a create conflict.
-    /// a key matching several backend objects is an error naming the count:
-    /// alembic never picks among same-key objects.
-    async fn lookup_backend_id(
-        &self,
-        type_name: &TypeName,
-        info: &super::registry::ObjectTypeInfo,
-        type_schema: &TypeSchema,
-        key: &Key,
-        resolved: &BTreeMap<Uid, u64>,
-    ) -> Result<Option<u64>> {
-        let query = query_from_key(type_schema, key, resolved)?;
-        let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
-        let page = resource.list(Some(query)).await?;
-        if page.count > 1 {
-            return Err(anyhow!(
-                "{} backend objects match the {} key {}; alembic cannot pick one, so \
-                 resolve the collision or key the type the way the backend scopes uniqueness",
-                page.count,
-                type_name,
-                alembic_core::key_string(key)
-            ));
-        }
-        let Some(item) = page.results.into_iter().next() else {
-            return Ok(None);
-        };
-        let id = item
-            .get("id")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| anyhow!("{} lookup missing id", type_name))?;
-        Ok(Some(id))
-    }
-
     /// returns the tags this call created. a tag that lost the race and already
     /// existed is not one of them.
     async fn create_tags(&self, tags: &[String]) -> Result<Vec<String>> {
-        let resource = self.client.extras().tags();
-        let mut created = Vec::new();
-        for tag in tags {
-            let payload = serde_json::json!({
-                "name": tag,
-                "slug": slugify(tag),
-            });
-            if let Err(err) = resource.create(&payload).await {
-                let existing = self.client.fetch_tags().await?;
-                if existing.contains(tag) {
-                    tracing::warn!(tag = %tag, "tag already exists");
-                    continue;
-                }
-                return Err(err.into());
-            }
-            created.push(tag.clone());
-        }
-        Ok(created)
+        common::create_tags(
+            &self.client,
+            tags.iter()
+                .map(|tag| {
+                    (
+                        tag.clone(),
+                        json!({
+                            "name": tag,
+                            "slug": slugify(tag),
+                        }),
+                    )
+                })
+                .collect(),
+        )
+        .await
     }
 
     async fn create_custom_field(
@@ -1244,7 +1034,8 @@ impl NetBoxAdapter {
                 if !supports_feature(&info.features, &["custom-fields"]) {
                     continue;
                 }
-                let native = native_fields_for_type(self, &info, type_schema).await?;
+                let native =
+                    native_fields_for_type(&self.client, &info.endpoint, type_schema).await?;
                 let content_type = content_type_of(registry, type_name.as_str());
                 let existing = custom_fields_by_type.get(&content_type);
                 let mut unjudged = Vec::new();
@@ -1332,7 +1123,7 @@ impl NetBoxAdapter {
                     });
                 }
                 if !unjudged.is_empty() {
-                    return Err(refuse_unjudged_fields(&info, &unjudged));
+                    return Err(refuse_unjudged_fields::<NetBox>(&info, &unjudged));
                 }
                 continue;
             }
@@ -1654,144 +1445,12 @@ impl NetBoxAdapter {
     }
 }
 
-fn extract_attrs(value: Value) -> Result<(u64, JsonMap)> {
-    let Value::Object(mut map) = value else {
-        return Err(anyhow!("expected object payload"));
-    };
-    let backend_id = map
-        .get("id")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| anyhow!("missing id in payload"))?;
-    let custom_fields = map.remove("custom_fields");
-    let tags = map.remove("tags");
-    map.remove("id");
-    map.remove("url");
-    map.remove("display");
-    map.remove("custom_object_type");
-    let mut attrs: JsonMap = map.into_iter().collect::<BTreeMap<_, _>>().into();
-    if let Some(Value::Object(fields)) = custom_fields {
-        for (key, value) in fields {
-            attrs.entry(key).or_insert(value);
-        }
-    }
-    if let Some(tags_value) = tags {
-        let tags = tags_from_value(&tags_value)?;
-        attrs.insert(
-            "tags".to_string(),
-            Value::Array(tags.into_iter().map(Value::String).collect()),
-        );
-    }
-    Ok((backend_id, attrs))
-}
-
-fn normalize_attrs(
-    attrs: &mut JsonMap,
-    type_schema: &TypeSchema,
-    schema: &Schema,
-    registry: &ObjectTypeRegistry,
-    mappings: &super::state::StateMappings,
-) {
-    let keys: Vec<String> = attrs.keys().cloned().collect();
-    for key in keys {
-        if let Some(value) = attrs.get(&key).cloned() {
-            // ref-typed key fields resolve to their canonical uid on read too, so
-            // consult `.key` alongside `.fields` (the adapter-side counterpart of
-            // the engine's `normalize_attrs_refs`, which walks `key.chain(fields)`).
-            // a field in both resolves from `.fields`.
-            let target_hint = type_schema
-                .fields
-                .get(&key)
-                .or_else(|| type_schema.key.get(&key))
-                .map(|fs| &fs.r#type)
-                .and_then(|ft| match ft {
-                    FieldType::Ref { target } => Some(target.as_str()),
-                    FieldType::ListRef { target } => Some(target.as_str()),
-                    _ => None,
-                });
-            let normalized = normalize_value(value, target_hint, schema, registry, mappings);
-            attrs.insert(key, normalized);
-        }
-    }
-    // generic foreign keys (`assigned_object`, `scope`, terminations, ...) are
-    // decoded uniformly from the schema-derived metadata in `decode_generic_fks`.
-}
-
-fn normalize_value(
-    value: Value,
-    target_hint: Option<&str>,
-    schema: &Schema,
-    registry: &ObjectTypeRegistry,
-    mappings: &super::state::StateMappings,
-) -> Value {
-    match value {
-        Value::Array(items) => Value::Array(
-            items
-                .into_iter()
-                .map(|item| normalize_value(item, target_hint, schema, registry, mappings))
-                .collect(),
-        ),
-        Value::Object(map) => {
-            if let Some(id) = map.get("id").and_then(as_u64) {
-                // resolve the nested brief back to its canonical uid via recorded
-                // mappings or the target's key fields.
-                if let Some(uid) = resolve_ref_uid(&map, target_hint, schema, registry, mappings) {
-                    return Value::String(uid.to_string());
-                }
-
-                // a nested object that couldn't be matched to a uid is kept as a netbox
-                // integer id. desired state holds uids in ref fields, so the
-                // engine rejects it instead of treating it as a match.
-                if map.contains_key("url") || map.contains_key("display") {
-                    return Value::Number(id.into());
-                }
-            }
-            if let Some(value) = map.get("value").and_then(Value::as_str) {
-                let label_only = map.keys().all(|key| key == "value" || key == "label");
-                if label_only {
-                    return Value::String(value.to_string());
-                }
-            }
-            // recurse into nested objects without a target hint
-            let mut normalized = Map::new();
-            for (key, value) in map {
-                normalized.insert(
-                    key,
-                    normalize_value(value, None, schema, registry, mappings),
-                );
-            }
-            Value::Object(normalized)
-        }
-        other => other,
-    }
-}
-
-fn as_u64(value: &Value) -> Option<u64> {
+pub(super) fn as_u64(value: &Value) -> Option<u64> {
     match value {
         Value::Number(num) => num.as_u64(),
         Value::String(raw) => raw.parse().ok(),
         _ => None,
     }
-}
-
-/// resolve a nested reference brief to its canonical uid, binding netbox's
-/// integer id-space to the shared engine resolver.
-fn resolve_ref_uid(
-    map: &Map<String, Value>,
-    target_hint: Option<&str>,
-    schema: &Schema,
-    registry: &ObjectTypeRegistry,
-    mappings: &super::state::StateMappings,
-) -> Option<Uid> {
-    resolve_nested_ref_uid(
-        map,
-        target_hint,
-        schema,
-        |type_name, backend_id| match backend_id {
-            BackendId::Int(id) => mappings.uid_for(type_name, *id),
-            BackendId::String(_) => None,
-        },
-        |url| registry.type_name_for_endpoint(url).map(str::to_string),
-    )
 }
 
 /// the report entry for a delete.
@@ -1854,64 +1513,28 @@ fn build_request_body(
     registry: &ObjectTypeRegistry,
 ) -> Result<Value> {
     let content_type = content_type_of(registry, type_name.as_str());
-    let content_type = content_type.as_str();
-    let mut body = Map::new();
-    let mut custom = Map::new();
-
-    for (key, value) in attrs.iter() {
-        if key == "tags" {
-            if !supports_feature(features, &["tags"]) {
-                return Err(anyhow!("{} does not support tags", type_name));
-            }
-            let tags = tags_from_value(value)?;
-            let tag_inputs = build_tag_inputs(&tags);
-            body.insert(key.clone(), serde_json::to_value(tag_inputs)?);
-            continue;
-        }
-
-        let field_schema = type_schema
-            .fields
-            .get(key)
-            .ok_or_else(|| anyhow!("missing schema for field {key}"))?;
-
-        // generic foreign keys are encoded from the schema-derived metadata: a
-        // nested `{ object_type, object_id }` (single or array) or a split
-        // `<field>_type` / `<field>_id` pair, depending on how NetBox models it.
-        if let Some(encoding) = netbox::generic_fk_encoding(content_type, key) {
-            encode_generic_fk(
-                &mut body,
-                key.as_str(),
+    common::build_request_body::<NetBox>(
+        type_schema,
+        attrs,
+        resolved,
+        custom_fields,
+        Some((type_name, features)),
+        |body, key, field_schema, value| {
+            // generic foreign keys are encoded from the schema-derived metadata: a
+            // nested `{ object_type, object_id }` (single or array) or a split
+            // `<field>_type` / `<field>_id` pair, depending on how NetBox models it.
+            let encoding = netbox::generic_fk_encoding(&content_type, key)?;
+            Some(encode_generic_fk(
+                body,
+                key,
                 encoding,
                 &field_schema.r#type,
                 value.clone(),
                 resolved,
                 registry,
-            )?;
-            continue;
-        }
-
-        // a null clears the field
-        let encoded = if value.is_null() {
-            Value::Null
-        } else {
-            resolve_value_for_type(&field_schema.r#type, value.clone(), resolved)?
-        };
-
-        if custom_fields.contains(key) {
-            if !supports_feature(features, &["custom-fields"]) {
-                return Err(anyhow!("{} does not support custom fields", type_name));
-            }
-            custom.insert(key.clone(), encoded);
-        } else {
-            body.insert(key.clone(), encoded);
-        }
-    }
-
-    if !custom.is_empty() {
-        body.insert("custom_fields".to_string(), Value::Object(custom));
-    }
-
-    Ok(Value::Object(body))
+            ))
+        },
+    )
 }
 
 /// the NetBox content type (`app_label.model`) for an alembic `type_name`: the
@@ -1988,16 +1611,7 @@ fn encode_generic_fk(
     Ok(())
 }
 
-fn resolve_value_for_type(
-    field_type: &alembic_core::FieldType,
-    value: Value,
-    resolved: &BTreeMap<Uid, u64>,
-) -> Result<Value> {
-    alembic_engine::resolve_value_for_type(field_type, value, resolved, |id| {
-        Value::Number((*id).into())
-    })
-}
-
+#[cfg(test)]
 fn query_from_key(
     type_schema: &TypeSchema,
     key: &Key,
@@ -2246,55 +1860,6 @@ struct PlannedTypeDelete {
     type_id: u64,
 }
 
-/// a type's own columns, and whether the backend named them at all.
-struct NativeFields {
-    names: BTreeSet<String>,
-    /// false when neither OPTIONS nor a sample answered: only the key is known.
-    known: bool,
-}
-
-async fn native_fields_for_type(
-    adapter: &NetBoxAdapter,
-    info: &super::registry::ObjectTypeInfo,
-    type_schema: &TypeSchema,
-) -> Result<NativeFields> {
-    let mut native: BTreeSet<String> = type_schema.key.keys().cloned().collect();
-    let options = adapter.client.endpoint_fields(&info.endpoint).await;
-    let answered_options = options.is_some();
-    if let Some(fields) = options {
-        native.extend(fields);
-    }
-
-    let resource: Resource<Value> = adapter.client.resource(info.endpoint.clone());
-    let page = resource
-        .list(Some(QueryBuilder::default().limit(1)))
-        .await?;
-    let sample = page.results.into_iter().next();
-    let answered_sample = matches!(sample, Some(Value::Object(_)));
-    if let Some(Value::Object(map)) = sample {
-        native.extend(map.into_iter().map(|(key, _)| key));
-    }
-
-    Ok(NativeFields {
-        names: native,
-        known: answered_options || answered_sample,
-    })
-}
-
-/// refuse to provision `unjudged`, the declared fields of a type whose columns
-/// netbox did not name: each could be a native field or a custom field.
-fn refuse_unjudged_fields(
-    info: &super::registry::ObjectTypeInfo,
-    unjudged: &[&str],
-) -> anyhow::Error {
-    anyhow!(
-        "cannot tell which fields of {} are netbox's: {} gave no OPTIONS create metadata (the server or a proxy refused OPTIONS, or the token cannot create there) and has no object to sample, so {} could be a native field or a custom field",
-        info.type_name,
-        info.endpoint,
-        unjudged.join(", "),
-    )
-}
-
 fn custom_object_type_name(type_name: &TypeName) -> String {
     let mut out = String::new();
     let mut last_underscore = false;
@@ -2449,7 +2014,7 @@ fn custom_object_field_action(
 /// custom-object path already carries, and enums to a select over a choice set.
 /// its object/multiobject arms have no equivalent here: ref/listref are skipped
 /// before a native field is created.
-fn native_custom_field_type(field_schema: &FieldSchema) -> String {
+pub(super) fn native_custom_field_type(field_schema: &FieldSchema) -> String {
     match &field_schema.r#type {
         FieldType::Float => "decimal".to_string(),
         FieldType::Text => "longtext".to_string(),
@@ -2464,35 +2029,6 @@ fn native_custom_field_type(field_schema: &FieldSchema) -> String {
 /// whether a live field of this type offers its values from a choice set.
 fn takes_choices(backend_type: Option<&str>) -> bool {
     matches!(backend_type, Some("select" | "multiselect"))
-}
-
-/// the values a `select`/`multiselect` offers, in declaration order. empty for
-/// every other type.
-fn declared_choices(field_schema: &FieldSchema) -> &[String] {
-    match &field_schema.r#type {
-        FieldType::Enum { values } => values,
-        FieldType::List { item } => match &**item {
-            FieldType::Enum { values } => values,
-            _ => &[],
-        },
-        _ => &[],
-    }
-}
-
-/// fold one declaration's choices into what the others on the same field agreed
-/// on, naming the property when they disagree. order is display order.
-fn merge_shared_field_choices(
-    agreed: &mut Vec<String>,
-    declared: &[String],
-) -> Option<&'static str> {
-    if declared.is_empty() {
-        return None;
-    }
-    if agreed.is_empty() {
-        *agreed = declared.to_vec();
-        return None;
-    }
-    (agreed != declared).then_some("choices")
 }
 
 /// add the `declared` values `existing` lacks to the plan for the set `name`,
@@ -2535,42 +2071,8 @@ fn choice_value(entry: &Value) -> Option<&str> {
     entry.get(0).and_then(Value::as_str)
 }
 
-/// what adding them would do, worded the way `describe_custom_field_update`
-/// words a property.
-fn describe_added_choices(values: &[String]) -> String {
-    format!("choices + {}", json!(values))
-}
-
-/// the create payload for a custom field on a native netbox model.
 fn custom_field_payload(content_type: &str, field_name: &str, field_schema: &FieldSchema) -> Value {
-    let field_type = native_custom_field_type(field_schema);
-    let validation_regex = validation_regex_for_schema(field_schema, &field_type);
-    let mut payload = Map::new();
-    payload.insert("name".to_string(), Value::String(field_name.to_string()));
-    payload.insert("label".to_string(), Value::String(field_name.to_string()));
-    payload.insert("type".to_string(), Value::String(field_type));
-    // netbox keys a custom field's object_types by the django content type
-    // (`ipam.ipaddress`).
-    payload.insert(
-        "object_types".to_string(),
-        Value::Array(vec![Value::String(content_type.to_string())]),
-    );
-    if field_schema.required {
-        payload.insert("required".to_string(), Value::Bool(true));
-    }
-    if let Some(description) = &field_schema.description {
-        payload.insert(
-            "description".to_string(),
-            Value::String(description.clone()),
-        );
-    }
-    if let Some(pattern) = validation_regex {
-        payload.insert(
-            "validation_regex".to_string(),
-            Value::String(pattern.to_string()),
-        );
-    }
-    Value::Object(payload)
+    common::custom_field_payload::<NetBox>(content_type, field_name, field_schema)
 }
 
 fn custom_object_field_payload(
@@ -2656,23 +2158,13 @@ fn is_404_error(err: &netbox::Error) -> bool {
     matches!(err, netbox::Error::ApiError { status: 404, .. })
 }
 
-fn is_conflict_error(err: &netbox::Error) -> bool {
+pub(super) fn is_conflict_error(err: &netbox::Error) -> bool {
     match err {
         netbox::Error::ApiError {
             status,
             message,
             body,
-        } => {
-            if !matches!(status, 400 | 409) {
-                return false;
-            }
-            let message = message.to_lowercase();
-            let body = body.to_lowercase();
-            message.contains("already exists")
-                || message.contains("unique")
-                || body.contains("already exists")
-                || body.contains("unique")
-        }
+        } => common::is_conflict(*status, message, body),
         _ => false,
     }
 }

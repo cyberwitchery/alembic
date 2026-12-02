@@ -1,5 +1,6 @@
 //! netbox adapter implementation.
 
+mod backend;
 mod client;
 mod mapping;
 mod ops;

@@ -1,15 +1,15 @@
+use alembic_adapter_netbox_common::{post_fields, RestClient, PAGE_SIZE};
 use anyhow::Result;
+use async_trait::async_trait;
 use nautobot::{Client, ClientConfig, QueryBuilder};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::backend::Nautobot;
 use super::mapping::{slugify, ExistingCustomField};
-use super::registry::ObjectTypeRegistry;
-
-/// the page size a listing asks for. a server that caps it lower answers with
-/// shorter pages, and the listing follows them.
-const PAGE_SIZE: usize = 200;
+use super::ops::is_conflict_error;
+use super::registry::{registry_from_object_types, ObjectTypeRegistry};
 
 /// an existing custom field, reduced to what a provision needs: its backend id,
 /// its type and the properties convergence compares.
@@ -130,26 +130,6 @@ impl NautobotClient {
         Ok(by_field)
     }
 
-    /// the fields an endpoint's create accepts, from its OPTIONS metadata. this
-    /// holds on an endpoint with no objects yet; `None` when the server does not
-    /// answer, so a caller can fall back to reading a sample object instead.
-    pub(super) async fn create_accepts(&self, endpoint: &str) -> Option<BTreeSet<String>> {
-        match self
-            .client
-            .request_raw(reqwest::Method::OPTIONS, endpoint, None)
-            .await
-        {
-            Ok(metadata) => metadata
-                .pointer("/actions/POST")
-                .and_then(Value::as_object)
-                .map(|post| post.keys().cloned().collect()),
-            Err(err) => {
-                tracing::debug!(endpoint, error = %err, "no OPTIONS metadata for endpoint");
-                None
-            }
-        }
-    }
-
     pub(super) async fn fetch_tags(&self) -> Result<BTreeSet<String>> {
         let tags = self.list_all(&self.client.extras().tags(), None).await?;
         Ok(tags.into_iter().map(|t| t.name).collect())
@@ -166,7 +146,67 @@ impl NautobotClient {
 
     /// fetched once per client: nautobot.rs keeps the pairing for later calls.
     pub(super) async fn fetch_object_types(&self) -> Result<ObjectTypeRegistry> {
-        ObjectTypeRegistry::from_object_types(&self.client.object_types().await?)
+        registry_from_object_types(&self.client.object_types().await?)
+    }
+}
+
+#[async_trait]
+impl RestClient for NautobotClient {
+    type Backend = Nautobot;
+    type Error = nautobot::Error;
+
+    async fn list_page(
+        &self,
+        endpoint: &str,
+        filters: Vec<(String, String)>,
+        limit: Option<usize>,
+    ) -> Result<(usize, Vec<Value>), nautobot::Error> {
+        let mut query = QueryBuilder::new();
+        for (field, value) in filters {
+            query = query.filter(field, value);
+        }
+        if let Some(limit) = limit {
+            query = query.limit(limit);
+        }
+        let page = self
+            .resource::<Value>(endpoint.to_string())
+            .list(Some(query))
+            .await?;
+        Ok((page.count, page.results))
+    }
+
+    async fn create(&self, endpoint: &str, body: &Value) -> Result<Value, nautobot::Error> {
+        self.resource(endpoint.to_string()).create(body).await
+    }
+
+    async fn patch(
+        &self,
+        endpoint: &str,
+        id: &String,
+        body: &Value,
+    ) -> Result<Value, nautobot::Error> {
+        self.resource(endpoint.to_string()).patch(id, body).await
+    }
+
+    async fn create_accepts(&self, endpoint: &str) -> Option<BTreeSet<String>> {
+        post_fields(
+            self.client
+                .request_raw(reqwest::Method::OPTIONS, endpoint, None)
+                .await,
+            endpoint,
+        )
+    }
+
+    async fn fetch_custom_fields(&self) -> Result<BTreeMap<String, BTreeSet<String>>> {
+        NautobotClient::fetch_custom_fields(self).await
+    }
+
+    async fn fetch_tags(&self) -> Result<BTreeSet<String>> {
+        NautobotClient::fetch_tags(self).await
+    }
+
+    fn is_conflict(err: &nautobot::Error) -> bool {
+        is_conflict_error(err)
     }
 }
 

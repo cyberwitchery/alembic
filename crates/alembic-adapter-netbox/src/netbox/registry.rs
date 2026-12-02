@@ -1,8 +1,10 @@
+use super::backend::NetBox;
+use alembic_adapter_netbox_common::TypeInfo;
 use alembic_core::TypeName;
 use alembic_engine::normalize_endpoint;
 use anyhow::{anyhow, Result};
 use netbox::models::ObjectType;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 #[derive(Debug, Clone)]
 pub(super) struct ObjectTypeInfo {
     pub(super) type_name: TypeName,
@@ -12,14 +14,33 @@ pub(super) struct ObjectTypeInfo {
     pub(super) model: String,
 }
 
-#[derive(Debug, Clone, Default)]
-pub(super) struct ObjectTypeRegistry {
-    by_type: BTreeMap<String, ObjectTypeInfo>,
-    by_endpoint: BTreeMap<String, String>,
+impl TypeInfo for ObjectTypeInfo {
+    fn type_name(&self) -> &TypeName {
+        &self.type_name
+    }
+
+    fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
 }
 
-impl ObjectTypeRegistry {
-    pub(super) fn from_object_types(types: Vec<ObjectType>) -> Result<Self> {
+pub(super) type ObjectTypeRegistry = alembic_adapter_netbox_common::ObjectTypeRegistry<NetBox>;
+
+pub(super) trait NetBoxRegistry: Sized {
+    fn from_object_types(types: Vec<ObjectType>) -> Result<Self>;
+
+    fn insert_custom_object_type(
+        &mut self,
+        type_name: TypeName,
+        endpoint: String,
+        features: BTreeSet<String>,
+        app_label: String,
+        model: String,
+    );
+}
+
+impl NetBoxRegistry for ObjectTypeRegistry {
+    fn from_object_types(types: Vec<ObjectType>) -> Result<Self> {
         let mut registry = ObjectTypeRegistry::default();
         for object_type in types {
             let Some(endpoint) = object_type
@@ -38,18 +59,16 @@ impl ObjectTypeRegistry {
                 .into_iter()
                 .map(|feature| feature.replace('_', "-"))
                 .collect();
-            let info = ObjectTypeInfo {
-                type_name: TypeName::new(type_name.clone()),
-                endpoint: endpoint.clone(),
+            registry.insert(ObjectTypeInfo {
+                type_name: TypeName::new(type_name),
+                endpoint,
                 features,
                 app_label: object_type.app_label.clone(),
                 model: object_type.model.clone(),
-            };
-            registry.by_endpoint.insert(endpoint, type_name.clone());
-            registry.by_type.insert(type_name, info);
+            });
         }
 
-        if registry.by_type.is_empty() {
+        if registry.is_empty() {
             return Err(anyhow!(
                 "netbox returned no object types with rest_api_endpoint"
             ));
@@ -58,15 +77,7 @@ impl ObjectTypeRegistry {
         Ok(registry)
     }
 
-    pub(super) fn info_for(&self, type_name: &TypeName) -> Option<ObjectTypeInfo> {
-        self.by_type.get(type_name.as_str()).cloned()
-    }
-
-    pub(super) fn contains_type(&self, type_name: &TypeName) -> bool {
-        self.by_type.contains_key(type_name.as_str())
-    }
-
-    pub(super) fn insert_custom_object_type(
+    fn insert_custom_object_type(
         &mut self,
         type_name: TypeName,
         endpoint: String,
@@ -74,28 +85,13 @@ impl ObjectTypeRegistry {
         app_label: String,
         model: String,
     ) {
-        let info = ObjectTypeInfo {
-            type_name: type_name.clone(),
-            endpoint: endpoint.clone(),
+        self.insert(ObjectTypeInfo {
+            type_name,
+            endpoint,
             features,
             app_label,
             model,
-        };
-        self.by_endpoint
-            .insert(endpoint, type_name.as_str().to_string());
-        self.by_type.insert(type_name.as_str().to_string(), info);
-    }
-
-    pub(super) fn type_names(&self) -> Vec<TypeName> {
-        self.by_type
-            .values()
-            .map(|info| info.type_name.clone())
-            .collect()
-    }
-
-    pub(super) fn type_name_for_endpoint(&self, endpoint: &str) -> Option<&str> {
-        let normalized = normalize_endpoint(endpoint, |s| s.chars().all(|c| c.is_ascii_digit()))?;
-        self.by_endpoint.get(&normalized).map(|name| name.as_str())
+        });
     }
 }
 

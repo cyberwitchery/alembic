@@ -124,6 +124,7 @@ relationships are validated strictly by schema and `uid` references.
 - `crates/alembic-adapter-sdk`: protocol types and helpers for external adapters
 - `crates/alembic-engine`: loader, graph validation, planning, state store
 - `crates/alembic-adapter-registry`: adapter config + registry for the cli
+- `crates/alembic-adapter-netbox-common`: support shared by the netbox and nautobot adapters
 - `crates/alembic-adapter-netbox`: netbox adapter
 - `crates/alembic-adapter-nautobot`: nautobot adapter
 - `crates/alembic-adapter-infrahub`: infrahub graphql adapter
