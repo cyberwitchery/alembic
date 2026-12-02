@@ -1,1 +1,0 @@
-- inventories: an object's `uid`, and a value where the schema declares a ref, can be written as `{ v5: { type, stable } }`, which loads as the uid a map spec mints for the same pair (#573)
