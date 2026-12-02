@@ -1,23 +1,28 @@
+use super::backend::Nautobot;
 use super::mapping::{
-    build_tag_inputs, custom_field_type_for_schema, custom_field_update_payload,
-    describe_custom_field_update, merge_shared_field_properties, tags_from_value,
-    validation_regex_for_schema, ExistingCustomField,
+    custom_field_type_for_schema, custom_field_update_payload, describe_custom_field_update,
+    merge_shared_field_properties, tags_from_value, ExistingCustomField,
 };
-use super::registry::ObjectTypeRegistry;
+use super::registry::{ObjectTypeInfo, ObjectTypeRegistry};
 use super::state::{resolved_from_state, state_mappings};
 use super::NautobotAdapter;
-use alembic_adapter_sdk::apply_retry::{
-    describe_missing_refs, is_missing_ref_error, RetryApplyDriver,
+use alembic_adapter_netbox_common::{
+    self as common, apply_non_deletes, bound_ids, create_or_adopt, declared_choices,
+    describe_added_choices, extract_attrs, find_backend_id, has_unnamed_tag,
+    merge_shared_field_choices, observe, op_backend_id, refuse_unjudged_fields, requested_types,
+    NativeFields, NonDeletes, Writer,
 };
+#[cfg(test)]
+use alembic_adapter_netbox_common::{normalize_attrs, normalize_value, resolve_ref_uid};
 use alembic_adapter_sdk::{AppliedOp, ApplyReport, BackendId, Op, ProvisionReport};
+#[cfg(test)]
+use alembic_core::Key;
 use alembic_core::{
-    key_string, FieldSchema, FieldType, JsonMap, Key, Schema, TypeName, TypeSchema, Uid,
+    key_string, FieldSchema, FieldType, JsonMap, Schema, TypeName, TypeSchema, Uid,
 };
-use alembic_engine::{
-    apply_non_delete_journaled, build_key_from_schema, query_filters_from_key,
-    resolve_nested_ref_uid, resolve_ref_keyed_identity, Adapter, Emitter, ObservedState, Observer,
-    RawNode,
-};
+#[cfg(test)]
+use alembic_engine::query_filters_from_key;
+use alembic_engine::{Adapter, Emitter, ObservedState, Observer, RawNode};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use nautobot::{QueryBuilder, Resource};
@@ -46,25 +51,6 @@ impl Observer for NautobotAdapter {
     }
 }
 
-/// the nautobot uuids bound in state for one type. an empty vec means the type
-/// has no bindings and can be skipped. `None` means at least one binding is not
-/// a uuid, so the caller must fall back to the full listing.
-fn bound_uuids(
-    state_store: &alembic_engine::StateStore,
-    type_name: &TypeName,
-) -> Option<Vec<String>> {
-    let Some(bound) = state_store.backend_ids().get(type_name) else {
-        return Some(Vec::new());
-    };
-    bound
-        .keys()
-        .map(|id| match id {
-            BackendId::String(id) => Some(id.clone()),
-            BackendId::Int(_) => None,
-        })
-        .collect()
-}
-
 /// nautobot reads repeated `id` params as an OR, so one query covers a chunk.
 fn query_for_ids(ids: &[String]) -> QueryBuilder {
     ids.iter()
@@ -82,19 +68,8 @@ impl NautobotAdapter {
         let registry: ObjectTypeRegistry = self.client.fetch_object_types().await?;
         let mut mappings = state_mappings(state_store);
 
-        let requested: BTreeSet<TypeName> = if types.is_empty() {
-            // empty means every schema-declared type; skip backend types the schema omits.
-            registry
-                .type_names()
-                .into_iter()
-                .filter(|tn| schema.types.contains_key(tn.as_str()))
-                .collect()
-        } else {
-            types.iter().cloned().collect()
-        };
-
         let mut checked = Vec::new();
-        for type_name in requested {
+        for type_name in requested_types(&registry, schema, types) {
             let info = registry
                 .info_for(&type_name)
                 .ok_or_else(|| anyhow!("unsupported type {}", type_name))?;
@@ -110,7 +85,7 @@ impl NautobotAdapter {
         for (type_name, info, _) in checked {
             // An unbound type cannot affect this run, so skip its listing.
             let bound = bound_only
-                .then(|| bound_uuids(state_store, &type_name))
+                .then(|| bound_ids::<String>(state_store, &type_name))
                 .flatten();
             if bound.as_ref().is_some_and(|ids| ids.is_empty()) {
                 continue;
@@ -121,9 +96,8 @@ impl NautobotAdapter {
                 let resource: Resource<Value> = client.resource(info.endpoint.clone());
                 let objects = match &bound {
                     Some(ids) => {
-                        const CHUNK: usize = 100;
                         let mut objects = Vec::new();
-                        for chunk in ids.chunks(CHUNK) {
+                        for chunk in ids.chunks(common::ID_CHUNK) {
                             objects.extend(
                                 client
                                     .list_all(&resource, Some(query_for_ids(chunk)))
@@ -157,7 +131,7 @@ impl NautobotAdapter {
         let mut raw = Vec::new();
         for (type_name, objects) in listed {
             for object in objects {
-                let (backend_id, attrs) = extract_attrs(object, &tag_names)?;
+                let (backend_id, attrs) = extract_attrs::<Nautobot>(object, &tag_names)?;
                 raw.push(RawNode {
                     type_name: type_name.clone(),
                     backend_id: BackendId::String(backend_id),
@@ -166,27 +140,47 @@ impl NautobotAdapter {
             }
         }
 
-        let observed = resolve_ref_keyed_identity(
-            &raw,
-            schema,
-            &mut mappings,
-            |node, type_schema, mappings| {
-                let mut attrs = node.attrs.clone();
-                normalize_attrs(&mut attrs, type_schema, schema, &registry, mappings);
-                attrs
-            },
-            |node, type_schema, attrs| {
-                build_key_from_schema(type_schema, attrs)
-                    .with_context(|| format!("build key for {}", node.type_name))
-            },
-        )?;
+        observe(&raw, schema, &registry, &mut mappings, |_, _, _| {})
+    }
+}
 
-        let mut state = ObservedState::default();
-        for object in observed {
-            state.insert(object)?;
-        }
+struct NautobotWriter<'a> {
+    adapter: &'a NautobotAdapter,
+    registry: &'a ObjectTypeRegistry,
+    schema: &'a Schema,
+    custom_fields_by_type: &'a BTreeMap<String, BTreeSet<String>>,
+}
 
-        Ok(state)
+#[async_trait]
+impl Writer for NautobotWriter<'_> {
+    type Backend = Nautobot;
+
+    async fn create(
+        &self,
+        op: &Op,
+        resolved: &mut BTreeMap<Uid, String>,
+    ) -> Result<(String, bool)> {
+        self.adapter
+            .apply_create(
+                op,
+                resolved,
+                self.registry,
+                self.schema,
+                self.custom_fields_by_type,
+            )
+            .await
+    }
+
+    async fn update(&self, op: &Op, resolved: &BTreeMap<Uid, String>) -> Result<String> {
+        self.adapter
+            .apply_update(
+                op,
+                resolved,
+                self.registry,
+                self.schema,
+                self.custom_fields_by_type,
+            )
+            .await
     }
 }
 
@@ -200,14 +194,7 @@ impl Emitter for NautobotAdapter {
     ) -> Result<ApplyReport> {
         let registry: ObjectTypeRegistry = self.client.fetch_object_types().await?;
         let custom_fields_by_type = self.client.fetch_custom_fields().await?;
-        let mut applied = Vec::new();
         let mut resolved = resolved_from_state(state);
-
-        for op in ops {
-            if let Op::Create { uid, .. } = op {
-                resolved.remove(uid);
-            }
-        }
 
         let mut created_tags = Vec::new();
         let mut missing_tags = tag_content_types(ops, &registry)?;
@@ -219,100 +206,19 @@ impl Emitter for NautobotAdapter {
             }
         }
 
-        let mut creates_updates = Vec::new();
-        let mut deletes = Vec::new();
-        for op in ops {
-            match op {
-                Op::Delete { .. } => deletes.push(op.clone()),
-                _ => creates_updates.push(op.clone()),
-            }
-        }
-
-        struct ApplyDriver<'a> {
-            adapter: &'a NautobotAdapter,
-            resolved: &'a mut BTreeMap<Uid, String>,
-            registry: &'a ObjectTypeRegistry,
-            schema: &'a Schema,
-            custom_fields_by_type: &'a BTreeMap<String, BTreeSet<String>>,
-        }
-
-        #[async_trait]
-        impl RetryApplyDriver for ApplyDriver<'_> {
-            type Error = anyhow::Error;
-
-            async fn apply_non_delete(&mut self, op: &Op) -> Result<AppliedOp> {
-                match op {
-                    Op::Create { .. } => self
-                        .adapter
-                        .apply_create(
-                            op,
-                            self.resolved,
-                            self.registry,
-                            self.schema,
-                            self.custom_fields_by_type,
-                        )
-                        .await
-                        .map(|(backend_id, adopted)| AppliedOp {
-                            uid: op.uid(),
-                            type_name: op.type_name().clone(),
-                            backend_id: Some(BackendId::String(backend_id)),
-                            adopted,
-                        }),
-                    Op::Update { .. } => self
-                        .adapter
-                        .apply_update(
-                            op,
-                            self.resolved,
-                            self.registry,
-                            self.schema,
-                            self.custom_fields_by_type,
-                        )
-                        .await
-                        .map(|backend_id| AppliedOp {
-                            uid: op.uid(),
-                            type_name: op.type_name().clone(),
-                            backend_id: Some(BackendId::String(backend_id)),
-                            adopted: false,
-                        }),
-                    Op::Delete { .. } => unreachable!("delete ops filtered before retry"),
-                }
-            }
-
-            fn is_retryable(&self, err: &anyhow::Error) -> bool {
-                is_missing_ref_error(err.as_ref())
-            }
-
-            fn resume(&mut self, resumed: &[AppliedOp]) {
-                for op in resumed {
-                    if let Some(BackendId::String(id)) = &op.backend_id {
-                        self.resolved.insert(op.uid, id.clone());
-                    }
-                }
-            }
-        }
-
-        let mut driver = ApplyDriver {
+        let writer = NautobotWriter {
             adapter: self,
-            resolved: &mut resolved,
             registry: &registry,
             schema,
             custom_fields_by_type: &custom_fields_by_type,
         };
-        let (retry_result, previously_applied_count, journal) =
-            apply_non_delete_journaled(state, "nautobot", &creates_updates, &mut driver).await?;
-
-        if !retry_result.pending.is_empty() {
-            let missing = describe_missing_refs(&retry_result.pending, &resolved);
-            return Err(anyhow!("unresolved references: {missing}"));
-        }
-
-        let resumed = retry_result.resumed;
-        for applied_op in retry_result.applied {
-            if let Some(BackendId::String(backend_id)) = &applied_op.backend_id {
-                resolved.insert(applied_op.uid, backend_id.clone());
-            }
-            applied.push(applied_op);
-        }
+        let NonDeletes {
+            mut applied,
+            resumed,
+            previously_applied_count,
+            journal,
+            deletes,
+        } = apply_non_deletes(state, &writer, ops, &mut resolved).await?;
 
         for op in deletes {
             if let Op::Delete {
@@ -335,16 +241,18 @@ impl Emitter for NautobotAdapter {
                         .types
                         .get(type_name.as_str())
                         .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
-                    self.lookup_backend_id(&type_name, &info, type_schema, &key, &resolved)
-                        .await
-                        .and_then(|found| {
-                            found.ok_or_else(|| {
-                                anyhow!("{} not found for key {}", type_name, key_string(&key))
-                            })
-                        })
-                        .with_context(|| {
-                            format!("resolve backend id for delete: {}", key_string(&key))
-                        })?
+                    find_backend_id(
+                        &*self.client,
+                        &type_name,
+                        &info.endpoint,
+                        type_schema,
+                        &key,
+                        &resolved,
+                    )
+                    .await
+                    .with_context(|| {
+                        format!("resolve backend id for delete: {}", key_string(&key))
+                    })?
                 };
                 let info = registry
                     .info_for(&type_name)
@@ -465,23 +373,6 @@ struct SharedCustomField {
     declarations: Vec<String>,
 }
 
-/// fold one declaration's choices into what the others on the same field agreed
-/// on, naming the property when they disagree: the create payload the engine
-/// merges does not carry them. order is weight, and only a `select` has any.
-fn merge_shared_field_choices(
-    agreed: &mut Vec<String>,
-    declared: &[String],
-) -> Option<&'static str> {
-    if declared.is_empty() {
-        return None;
-    }
-    if agreed.is_empty() {
-        *agreed = declared.to_vec();
-        return None;
-    }
-    (agreed != declared).then_some("choices")
-}
-
 impl NautobotAdapter {
     /// read the live schema and compute which declared custom fields the backend
     /// lacks and which of the ones it has diverge from their declaration.
@@ -571,7 +462,7 @@ impl NautobotAdapter {
                 missing.push((type_name.clone(), field_name, field_schema));
             }
             if !unjudged.is_empty() {
-                return Err(refuse_unjudged_fields(&info, &unjudged));
+                return Err(refuse_unjudged_fields::<Nautobot>(&info, &unjudged));
             }
         }
 
@@ -627,7 +518,12 @@ impl NautobotAdapter {
                 .map(|patch| describe_custom_field_update(&shared.current, patch))
                 .unwrap_or_default();
             if !choices.is_empty() {
-                changes.push(describe_added_choices(&choices));
+                changes.push(describe_added_choices(
+                    &choices
+                        .iter()
+                        .map(|(value, _)| value.clone())
+                        .collect::<Vec<_>>(),
+                ));
             }
             let changes = changes.join(", ");
             updates.push(PlannedFieldUpdate {
@@ -668,33 +564,22 @@ impl NautobotAdapter {
             .types
             .get(type_name.as_str())
             .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
-        let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
         let custom_fields = custom_fields_by_type
             .get(info.type_name.as_str())
             .cloned()
             .unwrap_or_default();
         let body = build_request_body(type_schema, &desired.attrs, resolved, &custom_fields)?;
-        let response: Value = match resource.create(&body).await {
-            Ok(response) => response,
-            Err(err) if is_conflict_error(&err) => {
-                if let Some(existing) = self
-                    .lookup_backend_id(type_name, &info, type_schema, &desired.key, resolved)
-                    .await?
-                {
-                    resolved.insert(uid, existing.clone());
-                    return Ok((existing, true));
-                }
-                return Err(err.into());
-            }
-            Err(err) => return Err(err.into()),
-        };
-        let backend_id = response
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("create {} returned no id", type_name))?
-            .to_string();
-        resolved.insert(uid, backend_id.clone());
-        Ok((backend_id, false))
+        create_or_adopt(
+            &*self.client,
+            uid,
+            type_name,
+            &info.endpoint,
+            type_schema,
+            &desired.key,
+            &body,
+            resolved,
+        )
+        .await
     }
 
     async fn apply_update(
@@ -712,14 +597,12 @@ impl NautobotAdapter {
                 desired,
                 backend_id,
                 ..
-            } => {
-                let id = match backend_id {
-                    Some(BackendId::String(id)) => Some(id.clone()),
-                    Some(_) => return Err(anyhow!("nautobot requires string backend id")),
-                    None => None,
-                };
-                (*uid, type_name, desired, id)
-            }
+            } => (
+                *uid,
+                type_name,
+                desired,
+                op_backend_id::<Nautobot>(backend_id)?,
+            ),
             _ => return Err(anyhow!("expected update operation")),
         };
         let info = registry
@@ -729,91 +612,44 @@ impl NautobotAdapter {
             .types
             .get(type_name.as_str())
             .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
-        let id = if let Some(id) = backend_id {
-            id
-        } else if let Some(id) = resolved.get(&uid).cloned() {
-            id
-        } else {
-            self.lookup_backend_id(type_name, &info, type_schema, &desired.key, resolved)
-                .await
-                .and_then(|found| {
-                    found.ok_or_else(|| {
-                        anyhow!(
-                            "{} not found for key {}",
-                            type_name,
-                            key_string(&desired.key)
-                        )
-                    })
-                })
-                .with_context(|| format!("resolve backend id for {}", type_name))?
-        };
-        let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
         let custom_fields = custom_fields_by_type
             .get(info.type_name.as_str())
             .cloned()
             .unwrap_or_default();
         let body = build_request_body(type_schema, &desired.attrs, resolved, &custom_fields)?;
-        let _response = resource.patch(&id, &body).await?;
-        Ok(id)
-    }
-
-    /// list the endpoint and return the backend id of the object whose key matches,
-    /// or `None` when no such object exists. used to recover from a create conflict.
-    /// a key matching several backend objects is an error naming the count:
-    /// alembic never picks among same-key objects.
-    async fn lookup_backend_id(
-        &self,
-        type_name: &TypeName,
-        info: &super::registry::ObjectTypeInfo,
-        type_schema: &TypeSchema,
-        key: &Key,
-        resolved: &BTreeMap<Uid, String>,
-    ) -> Result<Option<String>> {
-        let query = query_from_key(type_schema, key, resolved)?;
-        let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
-        let page = resource.list(Some(query)).await?;
-        if page.count > 1 {
-            return Err(anyhow!(
-                "{} backend objects match the {} key {}; alembic cannot pick one, so \
-                 resolve the collision or key the type the way the backend scopes uniqueness",
-                page.count,
-                type_name,
-                alembic_core::key_string(key)
-            ));
-        }
-        let Some(item) = page.results.into_iter().next() else {
-            return Ok(None);
-        };
-        let id = item
-            .get("id")
-            .and_then(Value::as_str)
-            .map(|s| s.to_string())
-            .ok_or_else(|| anyhow!("{} lookup missing id", type_name))?;
-        Ok(Some(id))
+        common::update(
+            &*self.client,
+            uid,
+            type_name,
+            &info.endpoint,
+            type_schema,
+            &desired.key,
+            backend_id,
+            &body,
+            resolved,
+        )
+        .await
     }
 
     /// creates each tag for the content types it is given, and returns the tags
     /// this call created. a tag that lost the race and already existed is not one
     /// of them.
     async fn create_tags(&self, tags: &BTreeMap<String, BTreeSet<String>>) -> Result<Vec<String>> {
-        let resource = self.client.extras().tags();
-        let mut created = Vec::new();
-        for (tag, content_types) in tags {
-            let payload = serde_json::json!({
-                "name": tag,
-                "content_types": content_types,
-            });
-            if let Err(err) = resource.create(&payload).await {
-                let existing = self.client.fetch_tags().await?;
-                if existing.contains(tag) {
-                    tracing::warn!(tag = %tag, "tag already exists");
-                    continue;
-                }
-                return Err(err.into());
-            }
-            created.push(tag.clone());
-        }
-        Ok(created)
+        common::create_tags(
+            &*self.client,
+            tags.iter()
+                .map(|(tag, content_types)| {
+                    (
+                        tag.clone(),
+                        serde_json::json!({
+                            "name": tag,
+                            "content_types": content_types,
+                        }),
+                    )
+                })
+                .collect(),
+        )
+        .await
     }
 
     async fn create_custom_field(
@@ -892,7 +728,7 @@ impl NautobotAdapter {
 /// nautobot enforces a declared enum itself, so upgrade the cell the shared
 /// netbox+nautobot map has to flatten to `text`: a `select` carries its values
 /// as per-field choices, unlike netbox's separately named choice sets.
-fn nautobot_custom_field_type(field_schema: &FieldSchema) -> String {
+pub(super) fn nautobot_custom_field_type(field_schema: &FieldSchema) -> String {
     match &field_schema.r#type {
         FieldType::Enum { .. } => "select".to_string(),
         FieldType::List { item } if matches!(**item, FieldType::Enum { .. }) => {
@@ -906,19 +742,6 @@ fn nautobot_custom_field_type(field_schema: &FieldSchema) -> String {
 /// naming no type, which a real one does not do: unknown is not a select.
 fn takes_choices(backend_type: Option<&str>) -> bool {
     matches!(backend_type, Some("select" | "multi-select"))
-}
-
-/// the values a `select`/`multi-select` field offers, in declaration order.
-/// empty for every other type.
-fn declared_choices(field_schema: &FieldSchema) -> &[String] {
-    match &field_schema.r#type {
-        FieldType::Enum { values } => values,
-        FieldType::List { item } => match &**item {
-            FieldType::Enum { values } => values,
-            _ => &[],
-        },
-        _ => &[],
-    }
 }
 
 /// the declared choices a field does not offer yet, each at the weight its
@@ -937,48 +760,8 @@ fn missing_choices(
         .collect()
 }
 
-/// what posting them would add, worded the way `describe_custom_field_update`
-/// words a property. additive, so only the values the field gains.
-fn describe_added_choices(choices: &[(String, usize)]) -> String {
-    let values: Vec<Value> = choices
-        .iter()
-        .map(|(value, _)| Value::String(value.clone()))
-        .collect();
-    format!("choices + {}", Value::Array(values))
-}
-
-/// the create payload for a custom field on a nautobot model.
 fn custom_field_payload(content_type: &str, field_name: &str, field_schema: &FieldSchema) -> Value {
-    let field_type = nautobot_custom_field_type(field_schema);
-    let validation_regex = validation_regex_for_schema(field_schema, &field_type);
-    let mut payload = Map::new();
-    // nautobot 2.x identifies a custom field by `key`, not `name`: the writable
-    // serializer has no `name`, so sending it lets nautobot derive `key` from
-    // `label` (slugified), and a non-slug field name then never matches the
-    // `field.key` the read/detect/write paths key on. set `key` = field name.
-    payload.insert("key".to_string(), Value::String(field_name.to_string()));
-    payload.insert("label".to_string(), Value::String(field_name.to_string()));
-    payload.insert("type".to_string(), Value::String(field_type));
-    payload.insert(
-        "content_types".to_string(),
-        Value::Array(vec![Value::String(content_type.to_string())]),
-    );
-    if field_schema.required {
-        payload.insert("required".to_string(), Value::Bool(true));
-    }
-    if let Some(description) = &field_schema.description {
-        payload.insert(
-            "description".to_string(),
-            Value::String(description.clone()),
-        );
-    }
-    if let Some(pattern) = validation_regex {
-        payload.insert(
-            "validation_regex".to_string(),
-            Value::String(pattern.to_string()),
-        );
-    }
-    Value::Object(payload)
+    common::custom_field_payload::<Nautobot>(content_type, field_name, field_schema)
 }
 
 /// the tags `ops` set, each with the content types of the objects carrying it:
@@ -1014,220 +797,23 @@ fn tag_content_types(
     Ok(by_tag)
 }
 
-fn has_unnamed_tag(object: &Value) -> bool {
-    object
-        .get("tags")
-        .and_then(Value::as_array)
-        .is_some_and(|tags| {
-            tags.iter()
-                .any(|tag| tag.is_object() && tag.get("name").is_none())
-        })
-}
-
-/// `tags` with each brief nautobot returned replaced by its name from `tag_names`.
-fn name_tag_briefs(tags: Value, tag_names: &BTreeMap<String, String>) -> Value {
-    let Value::Array(items) = tags else {
-        return tags;
-    };
-    Value::Array(
-        items
-            .into_iter()
-            .map(|item| {
-                let name = item
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .and_then(|id| tag_names.get(id));
-                name.map_or(item, |name| Value::String(name.clone()))
-            })
-            .collect(),
-    )
-}
-
-fn extract_attrs(value: Value, tag_names: &BTreeMap<String, String>) -> Result<(String, JsonMap)> {
-    let Value::Object(mut map) = value else {
-        return Err(anyhow!("expected object payload"));
-    };
-    let backend_id = map
-        .get("id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("missing id in payload"))?
-        .to_string();
-    let custom_fields = map.remove("custom_fields");
-    let tags = map.remove("tags");
-    map.remove("id");
-    map.remove("url");
-    map.remove("display");
-    let mut attrs: JsonMap = map.into_iter().collect::<BTreeMap<_, _>>().into();
-    if let Some(Value::Object(fields)) = custom_fields {
-        for (key, value) in fields {
-            attrs.entry(key).or_insert(value);
-        }
-    }
-    if let Some(tags_value) = tags {
-        let tags = tags_from_value(&name_tag_briefs(tags_value, tag_names))?;
-        attrs.insert(
-            "tags".to_string(),
-            Value::Array(tags.into_iter().map(Value::String).collect()),
-        );
-    }
-    Ok((backend_id, attrs))
-}
-
-fn normalize_attrs(
-    attrs: &mut JsonMap,
-    type_schema: &TypeSchema,
-    schema: &Schema,
-    registry: &ObjectTypeRegistry,
-    mappings: &super::state::StateMappings,
-) {
-    let keys: Vec<String> = attrs.keys().cloned().collect();
-    for key in keys {
-        if let Some(value) = attrs.get(&key).cloned() {
-            // ref-typed key fields resolve to their canonical uid on read too, so
-            // consult `.key` alongside `.fields` (the adapter-side counterpart of
-            // the engine's `normalize_attrs_refs`, which walks `key.chain(fields)`).
-            // a field in both resolves from `.fields`.
-            let target_hint = type_schema
-                .fields
-                .get(&key)
-                .or_else(|| type_schema.key.get(&key))
-                .map(|fs| &fs.r#type)
-                .and_then(|ft| match ft {
-                    FieldType::Ref { target } => Some(target.as_str()),
-                    FieldType::ListRef { target } => Some(target.as_str()),
-                    _ => None,
-                });
-            let normalized = normalize_value(value, target_hint, schema, registry, mappings);
-            attrs.insert(key, normalized);
-        }
-    }
-}
-
-fn normalize_value(
-    value: Value,
-    target_hint: Option<&str>,
-    schema: &Schema,
-    registry: &ObjectTypeRegistry,
-    mappings: &super::state::StateMappings,
-) -> Value {
-    match value {
-        Value::Array(items) => Value::Array(
-            items
-                .into_iter()
-                .map(|item| normalize_value(item, target_hint, schema, registry, mappings))
-                .collect(),
-        ),
-        Value::Object(map) => {
-            if let Some(id) = map.get("id").and_then(Value::as_str) {
-                // resolve the nested brief back to its canonical uid via recorded
-                // mappings or the target's key fields.
-                if let Some(uid) = resolve_ref_uid(&map, target_hint, schema, registry, mappings) {
-                    return Value::String(uid.to_string());
-                }
-                // if it looks like a resource summary but isn't managed by us,
-                // fall back to the ID string to match desired state UUIDs.
-                if map.contains_key("url") || map.contains_key("object_type") {
-                    return Value::String(id.to_string());
-                }
-            }
-            if let Some(value) = map.get("value").and_then(Value::as_str) {
-                let label_only = map.keys().all(|key| key == "value" || key == "label");
-                if label_only {
-                    return Value::String(value.to_string());
-                }
-            }
-            // recurse into nested objects without a target hint
-            let mut normalized = Map::new();
-            for (key, value) in map {
-                normalized.insert(
-                    key,
-                    normalize_value(value, None, schema, registry, mappings),
-                );
-            }
-            Value::Object(normalized)
-        }
-        // a bare id: the id half of a generic fk (`termination_a_id`) is not a brief
-        Value::String(id) => match target_hint.and_then(|target| mappings.uid_for(target, &id)) {
-            Some(uid) => Value::String(uid.to_string()),
-            None => Value::String(id),
-        },
-        other => other,
-    }
-}
-
-/// resolve a nested reference brief to its canonical uid, binding nautobot's
-/// uuid-string id-space to the shared engine resolver.
-fn resolve_ref_uid(
-    map: &Map<String, Value>,
-    target_hint: Option<&str>,
-    schema: &Schema,
-    registry: &ObjectTypeRegistry,
-    mappings: &super::state::StateMappings,
-) -> Option<Uid> {
-    resolve_nested_ref_uid(
-        map,
-        target_hint,
-        schema,
-        |type_name, backend_id| match backend_id {
-            BackendId::String(id) => mappings.uid_for(type_name, id),
-            BackendId::Int(_) => None,
-        },
-        |url| registry.type_name_for_endpoint(url).map(str::to_string),
-    )
-}
-
 fn build_request_body(
     type_schema: &TypeSchema,
     attrs: &JsonMap,
     resolved: &BTreeMap<Uid, String>,
     custom_fields: &BTreeSet<String>,
 ) -> Result<Value> {
-    let mut body = Map::new();
-    let mut custom = Map::new();
-
-    for (key, value) in attrs.iter() {
-        if key == "tags" {
-            let tags = tags_from_value(value)?;
-            let tag_inputs = build_tag_inputs(&tags);
-            body.insert(key.clone(), Value::Array(tag_inputs));
-            continue;
-        }
-
-        let field_schema = type_schema
-            .fields
-            .get(key)
-            .ok_or_else(|| anyhow!("missing schema for field {key}"))?;
-        // a null clears the field
-        let encoded = if value.is_null() {
-            Value::Null
-        } else {
-            resolve_value_for_type(&field_schema.r#type, value.clone(), resolved)?
-        };
-
-        if custom_fields.contains(key) {
-            custom.insert(key.clone(), encoded);
-        } else {
-            body.insert(key.clone(), encoded);
-        }
-    }
-
-    if !custom.is_empty() {
-        body.insert("custom_fields".to_string(), Value::Object(custom));
-    }
-
-    Ok(Value::Object(body))
+    common::build_request_body::<Nautobot>(
+        type_schema,
+        attrs,
+        resolved,
+        custom_fields,
+        None,
+        |_, _, _, _| None,
+    )
 }
 
-fn resolve_value_for_type(
-    field_type: &alembic_core::FieldType,
-    value: Value,
-    resolved: &BTreeMap<Uid, String>,
-) -> Result<Value> {
-    alembic_engine::resolve_value_for_type(field_type, value, resolved, |id| {
-        Value::String(id.clone())
-    })
-}
-
+#[cfg(test)]
 fn query_from_key(
     type_schema: &TypeSchema,
     key: &Key,
@@ -1240,147 +826,43 @@ fn query_from_key(
     Ok(query)
 }
 
-/// a type's own columns, and whether the backend named them at all.
-struct NativeFields {
-    names: BTreeSet<String>,
-    /// false when neither OPTIONS nor a sample answered: only the key is known.
-    known: bool,
-}
-
 async fn native_fields_for_type(
     adapter: &NautobotAdapter,
-    info: &super::registry::ObjectTypeInfo,
+    info: &ObjectTypeInfo,
     type_schema: &TypeSchema,
 ) -> Result<NativeFields> {
-    let mut native: BTreeSet<String> = type_schema.key.keys().cloned().collect();
-
-    // what a create accepts, from the endpoint's own metadata: this holds on
-    // an endpoint with no objects yet, where a sample below has nothing to show.
-    let options = adapter.client.create_accepts(&info.endpoint).await;
-    let answered_options = options.is_some();
-    if let Some(fields) = options {
-        native.extend(fields);
-    } else {
-        // an older server or a proxy can refuse OPTIONS; the sample still counts.
-        tracing::debug!(endpoint = %info.endpoint, "no OPTIONS metadata");
-    }
-
-    let resource: Resource<Value> = adapter.client.resource(info.endpoint.clone());
-    let page = resource
-        .list(Some(QueryBuilder::default().limit(1)))
-        .await?;
-    let sample = page.results.into_iter().next();
-    let answered_sample = matches!(sample, Some(Value::Object(_)));
-    if let Some(Value::Object(map)) = sample {
-        native.extend(map.into_iter().map(|(key, _)| key));
-    }
-
-    Ok(NativeFields {
-        names: native,
-        known: answered_options || answered_sample,
-    })
+    common::native_fields_for_type(&*adapter.client, &info.endpoint, type_schema).await
 }
 
-/// refuse to provision `unjudged`, the declared fields of a type whose columns
-/// nautobot did not name: each could be a native field or a custom field.
-fn refuse_unjudged_fields(
-    info: &super::registry::ObjectTypeInfo,
-    unjudged: &[&str],
-) -> anyhow::Error {
-    anyhow!(
-        "cannot tell which fields of {} are nautobot's: {} gave no OPTIONS create metadata (the server or a proxy refused OPTIONS, or the token cannot create there) and has no object to sample, so {} could be a native field or a custom field",
-        info.type_name,
-        info.endpoint,
-        unjudged.join(", "),
-    )
-}
-
-/// fail on a declared ref a type has neither as a field nor as a custom field:
-/// nautobot ignores unknown keys on write, so it would be dropped and diff
-/// forever. each endpoint's OPTIONS is read concurrently, and the custom fields
-/// once, only when some ref is missing from its endpoint. without OPTIONS
-/// metadata a type's fields are unknown and nothing is judged. plain fields are
-/// not checked here: `ensure_schema` provisions a missing one as a custom field
-/// on a type that takes them.
 async fn check_declared_refs(
     adapter: &NautobotAdapter,
-    types: &[(TypeName, super::registry::ObjectTypeInfo, &TypeSchema)],
+    types: &[(TypeName, ObjectTypeInfo, &TypeSchema)],
 ) -> Result<()> {
-    let unaccepted = futures::future::join_all(types.iter().map(
-        |(type_name, info, type_schema)| async move {
-            let declared_refs: Vec<&String> = type_schema
-                .fields
-                .iter()
-                .filter(|(_, field)| {
-                    matches!(
-                        field.r#type,
-                        FieldType::Ref { .. } | FieldType::ListRef { .. }
-                    )
-                })
-                .map(|(name, _)| name)
-                .collect();
-            if declared_refs.is_empty() {
-                return None;
-            }
-            let fields = adapter.client.create_accepts(&info.endpoint).await?;
-            let unknown: Vec<&String> = declared_refs
-                .into_iter()
-                .filter(|name| !fields.contains(*name))
-                .collect();
-            (!unknown.is_empty()).then_some((type_name, unknown, fields))
-        },
-    ))
-    .await;
-    let unaccepted: Vec<_> = unaccepted.into_iter().flatten().collect();
-    if unaccepted.is_empty() {
-        return Ok(());
-    }
-
-    let custom_fields = adapter.client.fetch_custom_fields().await?;
-    for (type_name, unknown, fields) in unaccepted {
-        let custom = custom_fields.get(type_name.as_str());
-        let missing: Vec<&str> = unknown
-            .into_iter()
-            .filter(|name| !custom.is_some_and(|custom| custom.contains(*name)))
-            .map(String::as_str)
-            .collect();
-        if missing.is_empty() {
-            continue;
-        }
-        return Err(anyhow!(
-            "{type_name} has no field {}: nautobot would drop it on write. its fields are {}",
-            missing.join(", "),
-            fields
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    }
-    Ok(())
+    let types: Vec<_> = types
+        .iter()
+        .map(|(type_name, info, type_schema)| {
+            (
+                type_name.clone(),
+                info.endpoint.clone(),
+                type_name.as_str().to_string(),
+                *type_schema,
+            )
+        })
+        .collect();
+    common::check_declared_refs(&*adapter.client, &types).await
 }
 
 fn is_404_error(err: &nautobot::Error) -> bool {
     matches!(err, nautobot::Error::ApiError { status: 404, .. })
 }
 
-fn is_conflict_error(err: &nautobot::Error) -> bool {
+pub(super) fn is_conflict_error(err: &nautobot::Error) -> bool {
     match err {
         nautobot::Error::ApiError {
             status,
             message,
             body,
-        } => {
-            if !matches!(status, 400 | 409) {
-                return false;
-            }
-            let message = message.to_lowercase();
-            let body = body.to_lowercase();
-            message.contains("already exists")
-                || message.contains("unique")
-                || body.contains("already exists")
-                || body.contains("unique")
-        }
+        } => common::is_conflict(*status, message, body),
         _ => false,
     }
 }

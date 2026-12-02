@@ -120,6 +120,16 @@ dependencies = [
 [[package]]
 name = "alembic-adapter-netbox-common"
 version = "0.14.0"
+dependencies = [
+ "alembic-adapter-sdk",
+ "alembic-core",
+ "alembic-engine",
+ "anyhow",
+ "async-trait",
+ "futures",
+ "serde_json",
+ "tracing",
+]
 
 [[package]]
 name = "alembic-adapter-peeringdb"

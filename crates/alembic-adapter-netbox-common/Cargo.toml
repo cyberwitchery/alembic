@@ -10,3 +10,11 @@ description = "Support shared by the NetBox and Nautobot adapters for Alembic."
 readme = "../../README.md"
 
 [dependencies]
+alembic-core.workspace = true
+alembic-engine.workspace = true
+alembic-adapter-sdk.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+serde_json.workspace = true
+tracing.workspace = true

@@ -1,15 +1,15 @@
+use alembic_adapter_netbox_common::{post_fields, RestClient, PAGE_SIZE};
 use anyhow::{anyhow, Result};
-use netbox::{Client, ClientConfig};
+use async_trait::async_trait;
+use netbox::{Client, ClientConfig, QueryBuilder};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::backend::NetBox;
 use super::mapping::ExistingCustomField;
-use super::registry::ObjectTypeRegistry;
-
-/// the page size a listing asks for. a server that caps it lower answers with
-/// shorter pages, and the listing follows them.
-const PAGE_SIZE: usize = 200;
+use super::ops::is_conflict_error;
+use super::registry::{NetBoxRegistry, ObjectTypeRegistry};
 
 #[derive(Debug, Clone)]
 pub(super) struct CustomObjectType {
@@ -82,25 +82,6 @@ impl NetBoxClient {
         }
         let resource = netbox::Resource::<T>::dynamic(self.client.clone(), path);
         Ok(resource.paginate(None)?.collect_all().await?)
-    }
-
-    /// the fields an endpoint's create accepts, from its OPTIONS metadata. this
-    /// holds on an endpoint with no objects; `None` when the server does not answer.
-    pub(super) async fn endpoint_fields(&self, endpoint: &str) -> Option<BTreeSet<String>> {
-        match self
-            .client
-            .request_raw(reqwest::Method::OPTIONS, endpoint, None)
-            .await
-        {
-            Ok(metadata) => metadata
-                .pointer("/actions/POST")
-                .and_then(Value::as_object)
-                .map(|post| post.keys().cloned().collect()),
-            Err(err) => {
-                tracing::debug!(endpoint, error = %err, "no OPTIONS metadata for endpoint");
-                None
-            }
-        }
     }
 
     pub(super) async fn fetch_custom_fields(&self) -> Result<BTreeMap<String, BTreeSet<String>>> {
@@ -202,6 +183,58 @@ impl NetBoxClient {
             fields.push(parse_custom_object_field(item)?);
         }
         Ok(Some(fields))
+    }
+}
+
+#[async_trait]
+impl RestClient for NetBoxClient {
+    type Backend = NetBox;
+    type Error = netbox::Error;
+
+    async fn list_page(
+        &self,
+        endpoint: &str,
+        filters: Vec<(String, String)>,
+        limit: Option<usize>,
+    ) -> Result<(usize, Vec<Value>), netbox::Error> {
+        let mut query = QueryBuilder::new();
+        for (field, value) in filters {
+            query = query.filter(field, value);
+        }
+        if let Some(limit) = limit {
+            query = query.limit(limit);
+        }
+        let page = self.client.resource(endpoint).list(Some(query)).await?;
+        Ok((page.count, page.results))
+    }
+
+    async fn create(&self, endpoint: &str, body: &Value) -> Result<Value, netbox::Error> {
+        self.client.resource(endpoint).create(body).await
+    }
+
+    async fn patch(&self, endpoint: &str, id: &u64, body: &Value) -> Result<Value, netbox::Error> {
+        self.client.resource(endpoint).patch(*id, body).await
+    }
+
+    async fn create_accepts(&self, endpoint: &str) -> Option<BTreeSet<String>> {
+        post_fields(
+            self.client
+                .request_raw(reqwest::Method::OPTIONS, endpoint, None)
+                .await,
+            endpoint,
+        )
+    }
+
+    async fn fetch_custom_fields(&self) -> Result<BTreeMap<String, BTreeSet<String>>> {
+        NetBoxClient::fetch_custom_fields(self).await
+    }
+
+    async fn fetch_tags(&self) -> Result<BTreeSet<String>> {
+        NetBoxClient::fetch_tags(self).await
+    }
+
+    fn is_conflict(err: &netbox::Error) -> bool {
+        is_conflict_error(err)
     }
 }
 
