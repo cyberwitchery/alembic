@@ -1,6 +1,6 @@
 //! data model types for alembic.
 
-use crate::ir::ParsedSchemaExpansionError::FieldNotFound;
+use crate::ir::ParsedSchemaExpansionError::{DuplicatedField, FieldNotFound};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -621,6 +621,10 @@ pub enum ParsedSchemaExpansionError {
         type_name: String,
         file_path: PathBuf,
     },
+    DuplicatedField {
+        field_name: String,
+        file_path: PathBuf,
+    },
 }
 
 impl fmt::Display for ParsedSchemaExpansionError {
@@ -634,6 +638,14 @@ impl fmt::Display for ParsedSchemaExpansionError {
                 "field `{}` not found for type {} in `{}`",
                 field_name,
                 type_name,
+                file_path.display()
+            )),
+            DuplicatedField {
+                field_name,
+                file_path,
+            } => f.write_str(&format!(
+                "duplicated field `{}` in `{}`",
+                field_name,
                 file_path.display()
             )),
         }
@@ -652,6 +664,12 @@ impl ParsedSchema {
                 TypeSchemaKey::List(shorthand_keys) => {
                     let mut expanded = BTreeMap::new();
                     for k in shorthand_keys.iter() {
+                        if shorthand_keys.into_iter().filter(|sk| *sk == k).count() > 1 {
+                            return Err(DuplicatedField {
+                                field_name: k.clone(),
+                                file_path: file_path.to_path_buf(),
+                            });
+                        }
                         if let Some(found_schema) = parsed_type_schema.fields.get(k) {
                             expanded.insert(k.clone(), found_schema.clone());
                         } else {
@@ -1544,6 +1562,26 @@ mod tests {
             .contains("field `name` not found"));
     }
 
+    #[test]
+    fn duplicated_shorthand_key() {
+        let schema_json = serde_json::json!({
+            "types": {
+                "dcim.site": {
+                    "key": ["name", "name"],
+                    "fields": { "name": {"type": "string"}, "unrelated": {"type": "bool"}, "version": {"type": "int"} },
+                }
+            }
+        });
+        let parsed_schema: ParsedSchema = serde_json::from_value(schema_json).unwrap();
+        let err = ParsedSchema::expanded(parsed_schema, &PathBuf::new());
+
+        assert!(err.is_err());
+        assert!(err
+            .unwrap_err()
+            .to_string()
+            .contains("duplicated field `name`"));
+    }
+
     // make sure that typos in the "old" explicit keys give good errors
     #[test]
     fn regular_key_typo() {
@@ -1558,7 +1596,6 @@ mod tests {
         let parsed_schema_err = serde_json::from_value::<ParsedSchema>(schema_json).unwrap_err();
 
         let err_str = parsed_schema_err.to_string();
-        println!("{}", err_str);
         assert!(err_str.contains("unknown field `requirred`"));
         assert!(err_str.contains(
             "expected one of `type`, `required`, `nullable`, `format`, `pattern`, `description`"

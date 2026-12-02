@@ -82,27 +82,21 @@ impl<'de> Deserialize<'de> for EmitUid {
 }
 
 /// a map specification: the target schema plus the transformation rules.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 pub struct MapSpec {
     /// target schema; the output inventory is validated against it.
-    #[serde(default)]
     pub schema: Schema,
-    #[serde(default)]
     pub rules: Vec<MapRule>,
     /// objects the target needs that no source object models, emitted once
     /// each; rules reference them through the uid they declare.
-    #[serde(default)]
     pub objects: Vec<MapEmit>,
     /// user-defined starlark transforms, consulted by `${var|name}` pipelines
     /// before the built-ins (requires the `starlark` feature).
-    #[serde(default)]
     pub transforms: Option<TransformsSpec>,
     /// directory of the spec file, captured by `load_map_spec` and used to
     /// resolve `transforms.file` and starlark `load()` paths. `None` for specs
     /// parsed from strings: a relative `transforms.file` then resolves against
     /// the process cwd and `load()` is an error.
-    #[serde(skip)]
     pub base_dir: Option<PathBuf>,
 }
 
@@ -1303,11 +1297,12 @@ mod tests {
     }
 
     fn spec(yaml: &str) -> MapSpec {
-        crate::yaml::from_str(yaml).unwrap()
+        let parsed_map_spec: ParsedMapSpec = crate::yaml::from_str(yaml).unwrap();
+        ParsedMapSpec::expanded(parsed_map_spec, Path::new("")).unwrap()
     }
 
     fn spec_err(yaml: &str) -> String {
-        crate::yaml::from_str::<MapSpec>(yaml)
+        crate::yaml::from_str::<ParsedMapSpec>(yaml)
             .unwrap_err()
             .to_string()
     }
