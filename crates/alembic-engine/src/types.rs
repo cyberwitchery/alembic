@@ -2,12 +2,14 @@
 
 use crate::state::BackendIdentity;
 use alembic_adapter_sdk::{ApplyReport, BackendId, Op, ProvisionReport};
+use alembic_core::ir::{ParsedSchema, ParsedSchemaExpansionError};
 use alembic_core::{key_string, JsonMap, Key, Schema, TypeName, Uid};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::Path;
 
 /// full plan document.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,6 +33,35 @@ pub struct Plan {
     /// `--no-adopt`), so apply's stale check re-diffs the same way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adopt_by_key: Option<bool>,
+}
+
+/// enables schema key shorthand by reading `ParsedSchema` instead of `Schema`.
+/// this representation is immediately transformed into a regular `Plan` after parsing.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParsedPlan {
+    pub schema: ParsedSchema,
+    pub ops: Vec<Op>,
+    pub summary: Option<PlanSummary>,
+    #[serde(default)]
+    pub schema_preview: Option<ProvisionReport>,
+    #[serde(default)]
+    pub effects: Option<Effects>,
+    #[serde(default)]
+    pub adopt_by_key: Option<bool>,
+}
+
+impl ParsedPlan {
+    pub fn expanded(self, path: &Path) -> Result<Plan, ParsedSchemaExpansionError> {
+        Ok(Plan {
+            schema: ParsedSchema::expanded(self.schema, path)?,
+            ops: self.ops,
+            summary: self.summary,
+            schema_preview: self.schema_preview,
+            effects: self.effects,
+            adopt_by_key: self.adopt_by_key,
+        })
+    }
 }
 
 /// the kind of effects applying a plan has on its backend.
@@ -388,7 +419,9 @@ impl BootstrapReport {
 
 #[cfg(test)]
 mod tests {
-    use crate::{MatchSummary, Plan, PlanSummary};
+    use crate::{MatchSummary, ParsedPlan, Plan, PlanSummary};
+    use serde_json::json;
+    use std::path::PathBuf;
 
     #[test]
     fn a_misspelled_schema_preview_key_is_rejected() {
@@ -434,5 +467,38 @@ mod tests {
             serde_json::from_str::<PlanSummary>(r#"{"create":1,"update":0,"delete":0,"dlete":3}"#)
                 .unwrap_err();
         assert!(err.to_string().contains("dlete"), "{err}");
+    }
+
+    #[test]
+    fn parse_plan_with_schema_key_shorthand() {
+        let parsed_plan: ParsedPlan = serde_json::from_str(
+            r#"{"schema":{
+            "types":{
+                "dcim.cable": {
+                    "key": ["label"],
+                    "fields": {
+                        "label": {
+                            "type": "string",
+                            "required": false,
+                            "nullable": false
+                        }
+                    }
+                }
+            }},
+            "ops":[],
+            "summary":{"create":0,"update":0,"delete":0}}"#,
+        )
+        .unwrap();
+        let plan = ParsedPlan::expanded(parsed_plan, &PathBuf::new()).unwrap();
+        assert_eq!(plan.schema.types.len(), 1);
+        assert_eq!(
+            plan.schema.types["dcim.cable"].key,
+            serde_json::from_value(json!({"label": {
+                "type": "string",
+                "required": false,
+                "nullable": false
+            }}))
+            .unwrap()
+        );
     }
 }

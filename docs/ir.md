@@ -112,6 +112,25 @@ a key field feeds uid derivation (see `docs/map.md`, uid), which constrains its 
 
 all but the `required` rule are schema-load errors, raised before any object is read.
 
+### key field shorthand
+
+instead of typing a full copy of each field definition as a
+dictionary, the key can also be defined using a list of field names,
+eg:
+
+```yaml
+schema:
+  types:
+    dcim.site:
+      key: [name, slug]
+      fields:
+        name: { type: string, required: true }
+        slug: { type: slug, required: true }
+```
+
+this will get expanded during parsing and any later use of the
+schema will see the full and explicit type dictionary instead.
+
 ## relationships
 
 references are expressed by uid strings in `attrs` and validated when the schema declares a `ref` or `list_ref` target.

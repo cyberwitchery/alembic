@@ -5,6 +5,7 @@ use crate::transform::resolve_ref_exprs;
 use crate::{
     explain_parse_error, report_to_result_with_sources, validate, DocumentKind, InputError,
 };
+use alembic_core::ir::ParsedSchema;
 use alembic_core::{Inventory, Schema, Scope, SourceLocation, Uid};
 use anyhow::{anyhow, Context, Result};
 use serde::de::{self, Deserializer, MapAccess, Visitor};
@@ -24,7 +25,7 @@ struct InventoryFile {
     #[serde(default)]
     imports: Vec<String>,
     #[serde(default)]
-    schema: Option<Schema>,
+    schema: Option<ParsedSchema>,
     #[serde(default)]
     scope: Option<Scope>,
     #[serde(default)]
@@ -169,7 +170,17 @@ fn load_recursive(
         load_recursive(&include_path, visited, objects, schema, scope)?;
     }
 
-    merge_schema(schema, inventory.schema)?;
+    let expanded_schema = if let Some(parsed_schema) = inventory.schema {
+        Some(
+            ParsedSchema::expanded(parsed_schema, &canonical).with_context(|| {
+                InputError::Invalid(format!("parse schema: {}", canonical.display()))
+            })?,
+        )
+    } else {
+        None
+    };
+
+    merge_schema(schema, expanded_schema)?;
     merge_scope(scope, inventory.scope)?;
 
     // set source location on each object from this file, with line numbers.
