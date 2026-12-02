@@ -56,12 +56,12 @@ schema:
 ## attrs mapping
 
 - attribute routing is schema-driven:
-    - string-like types (`string`, `text`, `uuid`, `date`, `datetime`, `time`, `ip_address`, `cidr`,
-      `prefix`, `mac`, `slug`, `enum`) map to `TextAttribute` inputs.
-    - `int`/`float` map to `NumberAttribute` inputs.
-    - `bool` maps to `CheckboxAttribute` inputs.
-    - `json`/`map` map to `JSONAttribute` inputs.
-    - `list` maps to `ListAttribute` inputs.
+  - string-like types (`string`, `text`, `uuid`, `date`, `datetime`, `time`, `ip_address`, `cidr`,
+    `prefix`, `mac`, `slug`, `enum`) map to `TextAttribute` inputs.
+  - `int`/`float` map to `NumberAttribute` inputs.
+  - `bool` maps to `CheckboxAttribute` inputs.
+  - `json`/`map` map to `JSONAttribute` inputs.
+  - `list` maps to `ListAttribute` inputs.
 - refs should be alembic uids (string UUIDs). the adapter resolves them to infrahub ids
   via state and sends `RelatedNodeInput { id }`.
 
