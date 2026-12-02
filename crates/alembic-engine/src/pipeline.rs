@@ -98,9 +98,8 @@ pub fn guard_observation(observed: &ObservedState, schema: &alembic_core::Schema
     crate::refs::refuse_backend_id_refs(observed, schema)
 }
 
-/// gate provisioning on the adapter's schema preview, for both `plan --provision`
-/// and `apply`. `None` is the adapter reporting it cannot preview, which refuses:
-/// an unpreviewable delete is the case the gate exists for.
+/// gate provisioning on the adapter's schema preview, for `apply`. `None` is the adapter reporting
+/// it cannot preview, which refuses: an unpreviewable delete is the case the gate exists for.
 pub fn guard_schema_provisioning(
     preview: Option<ProvisionReport>,
     allow_delete: bool,
@@ -118,8 +117,8 @@ pub fn guard_schema_provisioning(
 /// refuse destructive schema provisioning (deleting custom object types/fields
 /// the inventory no longer declares) unless `allow_delete` is set. these deletes
 /// cascade to their objects on the backend, so they are gated behind the same
-/// flag as object deletes. `preview` is the read-only schema preview both `plan`
-/// (before provisioning) and `apply` compute.
+/// flag as object deletes. `preview` is the read-only schema preview that `apply`
+/// computes.
 pub fn guard_schema_deletes(preview: &ProvisionReport, allow_delete: bool) -> Result<()> {
     if allow_delete {
         return Ok(());
