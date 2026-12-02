@@ -1,0 +1,12 @@
+[package]
+name = "alembic-adapter-netbox-common"
+version = "0.14.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/alembic-adapter-netbox-common"
+description = "Support shared by the NetBox and Nautobot adapters for Alembic."
+readme = "../../README.md"
+
+[dependencies]

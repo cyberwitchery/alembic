@@ -78,6 +78,7 @@ dependencies = [
 name = "alembic-adapter-nautobot"
 version = "0.14.0"
 dependencies = [
+ "alembic-adapter-netbox-common",
  "alembic-adapter-sdk",
  "alembic-core",
  "alembic-engine",
@@ -99,6 +100,7 @@ dependencies = [
 name = "alembic-adapter-netbox"
 version = "0.14.0"
 dependencies = [
+ "alembic-adapter-netbox-common",
  "alembic-adapter-sdk",
  "alembic-core",
  "alembic-engine",
@@ -114,6 +116,10 @@ dependencies = [
  "tracing",
  "uuid",
 ]
+
+[[package]]
+name = "alembic-adapter-netbox-common"
+version = "0.14.0"
 
 [[package]]
 name = "alembic-adapter-peeringdb"
