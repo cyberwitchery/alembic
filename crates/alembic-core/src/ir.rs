@@ -689,11 +689,46 @@ pub struct ParsedTypeSchema {
 /// - a list of field names, their types are copied from the fields in a later step
 ///
 /// the choice is made based on the data type (map or list) in the json/yaml schema
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum TypeSchemaKey {
     Map(BTreeMap<String, FieldSchema>),
     List(Vec<String>),
+}
+
+impl<'de> Deserialize<'de> for TypeSchemaKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct KeyVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for KeyVisitor {
+            type Value = TypeSchemaKey;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a map of field schemas, or a list of field names")
+            }
+
+            fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                Deserialize::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))
+                    .map(TypeSchemaKey::List)
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                Deserialize::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(TypeSchemaKey::Map)
+            }
+        }
+
+        deserializer.deserialize_any(KeyVisitor)
+    }
 }
 
 /// object envelope for the ir.
@@ -1507,5 +1542,26 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("field `name` not found"));
+    }
+
+    // make sure that typos in the "old" explicit keys give good errors
+    #[test]
+    fn regular_key_typo() {
+        let schema_json = serde_json::json!({
+            "types": {
+                "dcim.site": {
+                    "key": {"name": {"requirred": false, "type": "string"}},
+                    "fields": { "name": {"required": false, "type": "string"}, "unrelated": {"type": "bool"}, "version": {"type": "int"} },
+                }
+            }
+        });
+        let parsed_schema_err = serde_json::from_value::<ParsedSchema>(schema_json).unwrap_err();
+
+        let err_str = parsed_schema_err.to_string();
+        println!("{}", err_str);
+        assert!(err_str.contains("unknown field `requirred`"));
+        assert!(err_str.contains(
+            "expected one of `type`, `required`, `nullable`, `format`, `pattern`, `description`"
+        ));
     }
 }
