@@ -664,7 +664,7 @@ impl ParsedSchema {
                 TypeSchemaKey::List(shorthand_keys) => {
                     let mut expanded = BTreeMap::new();
                     for k in shorthand_keys.iter() {
-                        if shorthand_keys.into_iter().filter(|sk| *sk == k).count() > 1 {
+                        if shorthand_keys.iter().filter(|sk| *sk == k).count() > 1 {
                             return Err(DuplicatedField {
                                 field_name: k.clone(),
                                 file_path: file_path.to_path_buf(),
