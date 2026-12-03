@@ -147,34 +147,16 @@ pub fn run_apply_django(fixture: &str) {
 
 pub const SITE_UID: &str = "11111111-1111-1111-1111-111111111111";
 
-/// an external adapter answering `read` with the objects baked into it and
-/// erroring on writes; enough backend for plan and import.
-pub fn write_observer(dir: &Path, objects_json: &str) -> PathBuf {
-    let script = dir.join("observer.sh");
-    fs::write(
-        &script,
-        format!(
-            r#"#!/bin/bash
-input=$(cat)
-if [[ "$input" == *'"method":"capabilities"'* ]]; then
-  echo '{{"ok":true,"result":{{"role":"adapter"}}}}'
-elif [[ "$input" == *'"method":"read"'* ]]; then
-  echo '{{"ok":true,"result":{objects_json}}}'
-elif [[ "$input" == *'"method":"preview_schema"'* ]] || [[ "$input" == *'"method":"ensure_schema"'* ]]; then
-  echo '{{"ok":true,"result":{{}}}}'
-else
-  echo '{{"ok":false,"error":"unsupported"}}'
-fi
-"#
-        ),
+/// the backend config lines for an external backend observing `objects_json`
+/// through `observed_objects_adapter`, which refuses writes; enough for plan and import.
+pub fn observer_backend(dir: &Path, objects_json: &str) -> String {
+    let objects = dir.join("observer-objects.json");
+    fs::write(&objects, objects_json).unwrap();
+    format!(
+        "backend: external\ncommand: {}\nsetup:\n  objects: {}\n",
+        example_binary("observed_objects_adapter").display(),
+        objects.display()
     )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    script
 }
 
 /// a one-site inventory whose schema declares both `dcim.site` and `location.site`, so
