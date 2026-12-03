@@ -7,7 +7,7 @@ mod support;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use support::{bin_path, plan, stderr, write_observer, write_site_inventory};
+use support::{bin_path, observer_backend, plan, stderr, write_site_inventory};
 use tempfile::tempdir;
 
 /// two unmanaged ghosts sharing a key, plus the managed fra1.
@@ -18,14 +18,10 @@ const OBSERVED_WITH_GHOSTS: &str = r#"[
 ]"#;
 
 fn setup(dir: &Path, observed: &str) -> std::path::PathBuf {
-    let script = write_observer(dir, observed);
     let config = dir.join("backend.yaml");
     fs::write(
         &config,
-        format!(
-            "backend: external\ncommand: {}\ninstance: obs\n",
-            script.display()
-        ),
+        format!("{}instance: obs\n", observer_backend(dir, observed)),
     )
     .unwrap();
     config
