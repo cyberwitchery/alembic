@@ -21,6 +21,7 @@ mod stale;
 #[cfg(feature = "starlark")]
 mod starlark_transforms;
 mod state;
+mod state_location;
 #[cfg(test)]
 mod test_log;
 mod transform;
@@ -56,6 +57,7 @@ pub use planner::{plan, select_ops, sort_ops_for_apply};
 pub use pretty_printing::bullet_list;
 pub use stale::{guard_stale_plan, StalePlan};
 pub use state::{BackendIdentity, PostgresTlsMode, StateFile, StateLock, StateStore};
+pub use state_location::{load_state, StateLocation, StateSettings};
 pub use transform::{compile_map, eval_map_transform, load_map_spec, MapSpec, TransformsSpec};
 pub use types::{
     Adapter, Adoption, Backend, BootstrapReport, Effects, Emitter, MatchSummary, ObservedObject,

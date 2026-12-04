@@ -30,12 +30,8 @@ use alembic_core::{TypeName, Uid};
 use std::collections::BTreeSet;
 
 #[cfg(test)]
-use self::state::{journal_dir, resolve_state_backend_config, state_path, StateBackendConfig};
-#[cfg(test)]
 use alembic_adapter_django::emit::Runner;
 use alembic_adapter_sdk::{AdapterApplyError, ApplyReport, Op, StateData, Tense};
-#[cfg(test)]
-use alembic_engine::PostgresTlsMode;
 
 /// top-level cli definition.
 #[derive(Parser)]

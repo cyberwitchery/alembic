@@ -61,10 +61,10 @@ earns an entry. a test, refactor, cleanup or perf change gets none, however
 much code it moves; the pr description carries that work instead. nothing
 here settles whether a dependency bump earns one.
 
-mark `**breaking**` only when a command someone runs, or a file someone wrote,
-now behaves differently. a changed rust signature is not breaking: every
-reverse dependency of the engine crates is in this workspace, so no external
-caller exists to break. mention it in the bullet, do not mark it.
+mark `**breaking**` when a command someone runs, or a file someone wrote,
+now behaves differently, and when a public rust item changes or goes away:
+the engine crates are on crates.io with callers outside this workspace, so a
+changed public signature breaks them. a new public item is not breaking.
 
 ## prose
 
