@@ -7,6 +7,9 @@ are mapped to infrahub graphql object names (for example `infra.device` ->
 ## schema expectations
 
 - the adapter can provision missing types/fields when schema push is configured.
+- a read skips kinds and non-key fields infrahub has not loaded yet, so a fresh
+  backend can be planned and then provisioned by `apply --provision`. a declared
+  key field that the kind lacks will fail the read.
 - schema provisioning generates an infrahub schema file and applies it via either
   `infrahubctl schema load` or the repository processing hook.
 - types should be namespaced (for example `infra.device`), which maps to the

@@ -1,0 +1,1 @@
+- **breaking** plan, apply: schema is provisioned by `apply --provision` instead of `plan --provision`; a plain `apply` provisions no schema and refuses a plan whose schema preview lists changes; an infrahub read skips kinds and fields not loaded yet, so a fresh infrahub can be planned (#552)

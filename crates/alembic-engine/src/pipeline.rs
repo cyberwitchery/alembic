@@ -2,7 +2,7 @@ use crate::pretty_printing::bullet_list;
 use crate::sort_ops_for_apply;
 use crate::types::{Backend, Effects, ObservedState, Observer, Plan, CANNOT_OBSERVE};
 use crate::StateStore;
-use alembic_adapter_sdk::{ApplyReport, Op, ProvisionReport};
+use alembic_adapter_sdk::{ApplyReport, Op, ProvisionReport, Tense};
 use alembic_core::{Inventory, TypeName};
 use anyhow::{anyhow, Result};
 use std::collections::BTreeSet;
@@ -98,9 +98,8 @@ pub fn guard_observation(observed: &ObservedState, schema: &alembic_core::Schema
     crate::refs::refuse_backend_id_refs(observed, schema)
 }
 
-/// gate provisioning on the adapter's schema preview, for both `plan --provision`
-/// and `apply`. `None` is the adapter reporting it cannot preview, which refuses:
-/// an unpreviewable delete is the case the gate exists for.
+/// gate provisioning on the adapter's schema preview, for `apply`. `None` is the adapter reporting
+/// it cannot preview, which refuses: an unpreviewable delete is the case the gate exists for.
 pub fn guard_schema_provisioning(
     preview: Option<ProvisionReport>,
     allow_delete: bool,
@@ -118,8 +117,8 @@ pub fn guard_schema_provisioning(
 /// refuse destructive schema provisioning (deleting custom object types/fields
 /// the inventory no longer declares) unless `allow_delete` is set. these deletes
 /// cascade to their objects on the backend, so they are gated behind the same
-/// flag as object deletes. `preview` is the read-only schema preview both `plan`
-/// (before provisioning) and `apply` compute.
+/// flag as object deletes. `preview` is the read-only schema preview that `apply`
+/// computes.
 pub fn guard_schema_deletes(preview: &ProvisionReport, allow_delete: bool) -> Result<()> {
     if allow_delete {
         return Ok(());
@@ -159,6 +158,29 @@ pub fn guard_schema_deletes(preview: &ProvisionReport, allow_delete: bool) -> Re
         ));
     }
     Ok(())
+}
+
+/// refuse an apply without `--provision` when the backend's schema preview has
+/// changes, or cannot be given: its ops would be written against unchecked schema.
+pub fn guard_unprovisioned_schema(preview: Option<ProvisionReport>) -> Result<()> {
+    let Some(preview) = preview else {
+        return Err(anyhow!(
+            "this backend cannot preview schema, so apply cannot tell whether the plan \
+             needs provisioning; re-run with --provision --allow-delete to provision unpreviewed"
+        ));
+    };
+    if preview.is_empty() {
+        return Ok(());
+    }
+    let pending: Vec<String> = preview
+        .named_changes(Tense::Would)
+        .into_iter()
+        .map(|(label, name)| format!("{label} {name}"))
+        .collect();
+    Err(anyhow!(
+        "plan needs schema provisioning; re-run with --provision:\n{}",
+        bullet_list(&pending)
+    ))
 }
 
 /// refuse a plan made for the other kind of backend: an `emit` plan creates
@@ -242,6 +264,7 @@ pub(crate) async fn apply(
     plan: &Plan,
     state: &mut StateStore,
     allow_delete: bool,
+    provision: bool,
 ) -> Result<ApplyReport> {
     guard_effects(backend, plan)?;
     if !allow_delete {
@@ -252,47 +275,55 @@ pub(crate) async fn apply(
             ));
         }
     }
-    // schema provisioning can delete custom object types/fields the inventory no
-    // longer declares, cascading to their objects on the backend; gate it behind
-    // the same flag as object deletes. the plan's schema_preview is only a cheap
-    // early gate when a caller populated it: planner::plan hard-codes None and the
-    // interactive/library apply paths rebuild with None, so it cannot be the
-    // authoritative gate. the self-preview below is.
-    if let Some(preview) = &plan.schema_preview {
-        guard_schema_deletes(preview, allow_delete)?;
-    }
 
-    // errors for an observer; every backend that can write can also provision,
-    // so read+write and write-only take the same path from here.
     let emitter = backend.emitter()?;
-    // authoritative gate: self-preview at the chokepoint before ensure_schema, so
-    // no caller can forget (mirrors `plan --provision`). an Err fails closed
-    // rather than provision blind, and so does a `None` preview.
-    if !allow_delete {
-        guard_schema_provisioning(emitter.preview_schema(&plan.schema).await?, allow_delete)?;
-    }
-    let provision = emitter.ensure_schema(&plan.schema).await?;
+
+    let provision_report = if provision {
+        // schema provisioning can delete custom object types/fields the inventory no
+        // longer declares, cascading to their objects on the backend; gate it behind
+        // the same flag as object deletes. the plan's schema_preview is only a cheap
+        // early gate when a caller populated it: planner::plan hard-codes None and a
+        // library caller may apply with None, so it cannot be the authoritative
+        // gate. the self-preview below is.
+        if let Some(preview) = &plan.schema_preview {
+            guard_schema_deletes(preview, allow_delete)?;
+        }
+
+        // authoritative gate: self-preview at the chokepoint before ensure_schema, so
+        // no caller can forget. an Err fails closed rather than provision blind, and
+        // so does a `None` preview.
+        if !allow_delete {
+            guard_schema_provisioning(emitter.preview_schema(&plan.schema).await?, allow_delete)?;
+        }
+        Some(emitter.ensure_schema(&plan.schema).await?)
+    } else {
+        guard_unprovisioned_schema(emitter.preview_schema(&plan.schema).await?)?;
+        None
+    };
 
     let ordered = sort_ops_for_apply(&plan.ops, &plan.schema);
     // a plan without the field predates it and adopted.
     let adopt_by_key = plan.adopt_by_key.unwrap_or(true);
     state.set_adopt_by_key(adopt_by_key);
-    let mut report = emitter.write(&plan.schema, &ordered, state).await?;
-    guard_key_adoption(&report, &ordered, adopt_by_key)?;
-    // write provisions too: tags come from the plan's ops, so only the write pass
-    // knows them. merging keeps both passes instead of the schema pass winning.
-    report.provision.merge(provision);
+    let mut apply_report = emitter.write(&plan.schema, &ordered, state).await?;
+    guard_key_adoption(&apply_report, &ordered, adopt_by_key)?;
+
+    if let Some(provision_report) = provision_report {
+        // write provisions too: tags come from the plan's ops, so only the write pass
+        // knows them. merging keeps both passes instead of the schema pass winning.
+        apply_report.provision.merge(provision_report);
+    }
 
     // ops an interrupted run applied: their mappings exist nowhere else, since it
     // never reached a state save. only ever set one, never clear on a `None` -- a
     // journal written before ids were recorded has `None` throughout.
-    for applied in &report.resumed {
+    for applied in &apply_report.resumed {
         if let Some(backend_id) = &applied.backend_id {
             state.set_backend_id(applied.type_name.clone(), applied.uid, backend_id.clone());
         }
     }
 
-    for applied in &report.applied {
+    for applied in &apply_report.applied {
         if let Some(backend_id) = &applied.backend_id {
             state.set_backend_id(applied.type_name.clone(), applied.uid, backend_id.clone());
         } else {
@@ -300,5 +331,5 @@ pub(crate) async fn apply(
         }
     }
 
-    Ok(report)
+    Ok(apply_report)
 }
