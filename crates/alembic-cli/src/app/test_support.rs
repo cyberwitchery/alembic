@@ -149,11 +149,9 @@ pub(crate) fn cwd_lock() -> &'static tokio::sync::Mutex<()> {
 /// RAII guard that pins a set of environment variables for the lifetime of a
 /// test, restoring their prior values on drop.
 ///
-/// construction takes [`env_lock`], so env-mutating tests (the synchronous
-/// `resolve_state_backend_*` tests) and env-reading tests (the async full-path
-/// tests that resolve a state backend) serialize on the same lock and never
-/// race on the process environment. use [`EnvVarGuard::acquire`] from `#[test]`
-/// functions and [`EnvVarGuard::acquire_async`] from `#[tokio::test]` functions.
+/// construction takes [`env_lock`], so the async full-path tests that set and
+/// resolve a state backend serialize on one lock and never race on the process
+/// environment. acquire it with [`EnvVarGuard::acquire_async`].
 ///
 /// each override is `(name, value)`: `Some(v)` sets the variable to `v` and
 /// `None` removes it. the prior value of every named variable is restored when
@@ -164,23 +162,11 @@ pub(crate) struct EnvVarGuard {
 }
 
 impl EnvVarGuard {
-    /// acquire the env lock synchronously (for non-async tests) and apply
-    /// `overrides`.
-    pub(crate) fn acquire(overrides: &[(&str, Option<&str>)]) -> Self {
-        Self::with_lock(env_lock().blocking_lock(), overrides)
-    }
-
     /// acquire the env lock from an async context (for `#[tokio::test]` tests)
     /// and apply `overrides`. the async-aware guard is safe to hold across
     /// `.await`, unlike a `std::sync::MutexGuard`.
     pub(crate) async fn acquire_async(overrides: &[(&str, Option<&str>)]) -> Self {
-        Self::with_lock(env_lock().lock().await, overrides)
-    }
-
-    fn with_lock(
-        lock: tokio::sync::MutexGuard<'static, ()>,
-        overrides: &[(&str, Option<&str>)],
-    ) -> Self {
+        let lock = env_lock().lock().await;
         let mut saved = Vec::with_capacity(overrides.len());
         for (name, value) in overrides {
             saved.push(((*name).to_string(), std::env::var(name).ok()));

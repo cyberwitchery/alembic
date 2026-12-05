@@ -1,0 +1,1 @@
+- `alembic-engine`: `StateSettings`, `StateLocation` and `load_state` resolve and load a backend's state store the way the cli does (the per-backend local path, `ALEMBIC_STATE_*`, `ALEMBIC_JOURNAL_DIR` and the backend stamp), from the process environment or any lookup (#560)
