@@ -2,6 +2,7 @@ use crate::state::{BackendIdentity, PostgresTlsMode, StateLock, StateStore};
 use crate::types::StateContext;
 use alembic_adapter_sdk::journal::POSTGRES_URL_VAR;
 use anyhow::{anyhow, Result};
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 /// where state lives, as `ALEMBIC_STATE_*` and `ALEMBIC_JOURNAL_DIR` describe it.
@@ -26,7 +27,8 @@ enum Storage {
 }
 
 /// where one backend's state store is, resolved from `StateSettings`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StateLocation {
     Local {
         path: PathBuf,
@@ -36,6 +38,20 @@ pub enum StateLocation {
         key: String,
         tls_mode: PostgresTlsMode,
     },
+}
+
+// the url may carry credentials, so it is left out
+impl fmt::Debug for StateLocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Local { path } => f.debug_struct("Local").field("path", path).finish(),
+            Self::Postgres { key, tls_mode, .. } => f
+                .debug_struct("Postgres")
+                .field("key", key)
+                .field("tls_mode", tls_mode)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 impl StateSettings {
@@ -226,7 +242,7 @@ mod tests {
             key: format!("{key}/netbox-{}", test_identity().scope_hash()),
             tls_mode,
         };
-        // (env, Ok(location) or the variable the error must name)
+        // (env, Ok(location) or what the error must say)
         type Env<'a> = Vec<(&'a str, Option<&'a str>)>;
         let cases: Vec<(Env, Result<StateLocation, &str>)> = vec![
             (
@@ -246,6 +262,20 @@ mod tests {
                 Ok(StateLocation::Local {
                     path: PathBuf::from("/tmp/custom-state.json"),
                 }),
+            ),
+            (
+                // the postgres variables are not read for a local backend.
+                vec![
+                    ("ALEMBIC_STATE_BACKEND", Some("local")),
+                    ("ALEMBIC_STATE_POSTGRES_TLS", Some("weird")),
+                ],
+                Ok(StateLocation::Local {
+                    path: state_path(root, &test_identity()),
+                }),
+            ),
+            (
+                vec![("ALEMBIC_STATE_BACKEND", Some("sqlite"))],
+                Err("unsupported ALEMBIC_STATE_BACKEND 'sqlite'; expected local|file|postgres"),
             ),
             (
                 vec![
@@ -274,6 +304,15 @@ mod tests {
                 Ok(postgres("workspace-a", PostgresTlsMode::Require)),
             ),
             (
+                // nor is the local path for a postgres backend.
+                vec![
+                    ("ALEMBIC_STATE_BACKEND", Some("postgres")),
+                    ("ALEMBIC_STATE_POSTGRES_URL", Some(URL)),
+                    ("ALEMBIC_STATE_PATH", Some("/tmp/custom-state.json")),
+                ],
+                Ok(postgres("default", PostgresTlsMode::Disable)),
+            ),
+            (
                 vec![
                     ("ALEMBIC_STATE_BACKEND", Some("postgres")),
                     ("ALEMBIC_STATE_POSTGRES_URL", Some(URL)),
@@ -292,5 +331,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn postgres_location_debug_leaves_the_url_out() {
+        let location = StateLocation::Postgres {
+            url: "postgres://alembic:hunter2@db.example:5432/state".to_string(),
+            key: "default/netbox-d57a0367".to_string(),
+            tls_mode: PostgresTlsMode::Require,
+        };
+        let debug = format!("{location:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(!debug.contains("db.example"), "{debug}");
+        assert!(debug.contains("default/netbox-d57a0367"), "{debug}");
     }
 }

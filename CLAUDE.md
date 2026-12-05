@@ -47,19 +47,21 @@ files: <comma-separated paths>
 
 ## changelog
 
-`CHANGELOG.md` is read by users of the cli. an entry is one line: the subject,
-what changed, and the issue if there is one. the mechanism, what the old code
-did, the worked example and what to do about it go in the pr description.
+`CHANGELOG.md` is read by users of the cli and of the published crates' public
+api. an entry is one line: the subject, what changed, and the issue if there
+is one. the mechanism, what the old code did, the worked example and what to
+do about it go in the pr description.
 
 a pr never edits `CHANGELOG.md`. it adds its entry as its own file,
 `changelog.d/<issue or change>.md`, holding that one bullet line, so two prs
 never conflict over it. `scripts/changelog.sh release <version>` moves the
 fragments into `CHANGELOG.md` at release.
 
-what someone running the cli notices, or what changes in a file it reads,
-earns an entry. a test, refactor, cleanup or perf change gets none, however
-much code it moves; the pr description carries that work instead. nothing
-here settles whether a dependency bump earns one.
+what someone running the cli notices, what changes in a file it reads, or
+what changes in a published crate's public api earns an entry. a test,
+refactor, cleanup or perf change gets none, however much code it moves; the
+pr description carries that work instead. nothing here settles whether a
+dependency bump earns one.
 
 mark `**breaking**` when a command someone runs, or a file someone wrote,
 now behaves differently, and when a public rust item changes or goes away:
