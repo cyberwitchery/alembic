@@ -21,7 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// completeness over (`docs/inventory.md`): with one, delete candidates (and
 /// so the drift report's `extra`, which is defined off them) are the observed
 /// objects inside it; without one, every observed object of a declared type.
-pub fn plan(
+#[cfg(test)]
+pub(crate) fn plan(
     desired: &[Object],
     observed: &ObservedState,
     state: &StateStore,

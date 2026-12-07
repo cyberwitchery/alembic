@@ -1,0 +1,1 @@
+- **breaking** `alembic-engine`: `plan` and `backend_id_from_value` are no longer public, and neither is `alembic-adapter-sdk`'s `journal::JournalFileBackend`; plan with `build_plan`, or `plan_write_only` for a write-only backend, read a backend id by deserializing a `BackendId`, and keep a journal in a directory with `Journal::load_or_create_with_file` (#560)
