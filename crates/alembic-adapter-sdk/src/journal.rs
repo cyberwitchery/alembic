@@ -425,7 +425,7 @@ impl Journal {
 
 /// keeps each journal as an append-only file in `directory`, named by its key.
 #[derive(Debug)]
-pub struct JournalFileBackend {
+pub(crate) struct JournalFileBackend {
     directory: PathBuf,
     // the file `load` or `write_all` opened for appending, and its path
     open: Option<(File, PathBuf)>,
