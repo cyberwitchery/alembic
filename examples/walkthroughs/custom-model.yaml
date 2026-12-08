@@ -1,7 +1,7 @@
 # for docs/examples/02-custom-object-type.md: a native site and device (with the
 # manufacturer, device type and role netbox requires of a device) plus one type
 # netbox does not ship (`ops.maintenance_window`), which alembic provisions as a
-# netbox custom object type on apply.
+# netbox custom object type on `apply --provision`.
 schema:
   types:
     # native netbox types, applied to their normal endpoints.
@@ -27,7 +27,7 @@ schema:
         site: {type: ref, target: dcim.site}
         role: {type: ref, target: dcim.devicerole}
         device_type: {type: ref, target: dcim.devicetype}
-    # a type netbox core has no endpoint for: alembic provisions it as a custom
+    # a type netbox core has no endpoint for: `alembic --provision` provisions it as a custom
     # object type, with a field per key + field, and applies objects under
     # /api/plugins/custom-objects/. its `device` field references a native device.
     ops.maintenance_window:

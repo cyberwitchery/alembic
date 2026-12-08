@@ -727,7 +727,7 @@ impl InfrahubAdapter {
         bound_only: bool,
     ) -> Result<ObservedState> {
         let schema_info = self.load_schema_info().await?;
-        validate_schema(schema, &schema_info)?;
+        schema_missing(schema, &schema_info)?;
 
         let requested: Vec<TypeName> = if types.is_empty() {
             schema
@@ -747,6 +747,10 @@ impl InfrahubAdapter {
                 .types
                 .get(type_name.as_str())
                 .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
+            let Some(type_schema) = loaded_type_schema(&type_name, type_schema, &schema_info)?
+            else {
+                continue;
+            };
             // An unbound type cannot affect this run, so skip its query.
             let bound = bound_only
                 .then(|| bound_ids(state_store, &type_name))
@@ -755,7 +759,7 @@ impl InfrahubAdapter {
                 continue;
             }
             let nodes = self
-                .read_type_nodes(&schema_info, &type_name, type_schema, bound.as_deref())
+                .read_type_nodes(&schema_info, &type_name, &type_schema, bound.as_deref())
                 .await?;
             for (backend_id, attrs) in nodes {
                 raw.push(RawNode {
@@ -1296,6 +1300,33 @@ fn schema_missing(schema: &Schema, schema_info: &SchemaInfo) -> Result<SchemaMis
         }
     }
     Ok(missing)
+}
+
+/// the part of `type_schema` infrahub has loaded: `None` when its kind is not
+/// loaded, an error when a key field is missing.
+fn loaded_type_schema(
+    type_name: &TypeName,
+    type_schema: &alembic_core::TypeSchema,
+    schema_info: &SchemaInfo,
+) -> Result<Option<alembic_core::TypeSchema>> {
+    let gql_type = gql_type_name(type_name);
+    let Some(loaded) = schema_info.type_fields.get(&gql_type) else {
+        return Ok(None);
+    };
+    if let Some(field) = type_schema
+        .key
+        .keys()
+        .find(|field| !loaded.contains_key(*field))
+    {
+        return Err(anyhow!(
+            "infrahub schema missing key field {type_name}.{field}; declare it as an ordinary field and apply it first, then make it the key"
+        ));
+    }
+    let mut type_schema = type_schema.clone();
+    type_schema
+        .fields
+        .retain(|field, _| loaded.contains_key(field));
+    Ok(Some(type_schema))
 }
 
 fn validate_schema(schema: &Schema, schema_info: &SchemaInfo) -> Result<()> {
@@ -3477,6 +3508,96 @@ schema { query: Query }
             .unwrap()
             .unwrap();
         assert_eq!(object.attrs.get("name"), Some(&json!("Site One")));
+    }
+
+    fn mock_site_read(server: &MockServer) {
+        server.mock(|when, then| {
+            when.method(GET).path("/schema.graphql");
+            then.status(200).body(GRAPHQL_SCHEMA);
+        });
+        server.mock(|when, then| {
+            when.method(POST)
+                .path("/graphql")
+                .body_includes("DcimSite(");
+            then.status(200).json_body(json!({
+                "data": {
+                    "DcimSite": {
+                        "count": 1,
+                        "edges": [
+                            { "node": { "id": "site-1", "hfid": "site-1", "name": { "value": "Site One" } } }
+                        ]
+                    }
+                },
+                "errors": []
+            }));
+        });
+    }
+
+    #[tokio::test]
+    async fn read_skips_a_kind_infrahub_has_not_loaded() {
+        let server = MockServer::start();
+        mock_site_read(&server);
+        let rack_query = server.mock(|when, then| {
+            when.method(POST).path("/graphql").body_includes("DcimRack");
+            then.status(500);
+        });
+
+        let adapter = InfrahubAdapter::new(&server.base_url(), "token", None).unwrap();
+        let name = || vec![("name", field_schema(FieldType::String, true))];
+        let schema = schema_with(vec![
+            ("dcim.site", type_schema(name(), vec![])),
+            ("dcim.rack", type_schema(name(), vec![])),
+        ]);
+        let state = StateStore::new(None, StateData::default());
+        let observed = adapter.read(&schema, &[], &state).await.unwrap();
+        assert_eq!(observed.len(), 1);
+        rack_query.assert_calls(0);
+    }
+
+    #[tokio::test]
+    async fn read_leaves_out_a_field_infrahub_has_not_loaded() {
+        let server = MockServer::start();
+        let facility_query = server.mock(|when, then| {
+            when.method(POST).path("/graphql").body_includes("facility");
+            then.status(500);
+        });
+        mock_site_read(&server);
+
+        let adapter = InfrahubAdapter::new(&server.base_url(), "token", None).unwrap();
+        let schema = schema_with(vec![(
+            "dcim.site",
+            type_schema(
+                vec![("name", field_schema(FieldType::String, true))],
+                vec![("facility", field_schema(FieldType::String, false))],
+            ),
+        )]);
+        let state = StateStore::new(None, StateData::default());
+        let observed = adapter.read(&schema, &[], &state).await.unwrap();
+        facility_query.assert_calls(0);
+        let key = Key::from(BTreeMap::from([("name".to_string(), json!("Site One"))]));
+        let object = observed
+            .unique_by_key(&TypeName::new("dcim.site"), &key_string(&key))
+            .unwrap()
+            .unwrap();
+        assert_eq!(object.attrs.get("facility"), None);
+    }
+
+    #[tokio::test]
+    async fn read_refuses_a_key_field_infrahub_has_not_loaded() {
+        let server = MockServer::start();
+        mock_site_read(&server);
+
+        let adapter = InfrahubAdapter::new(&server.base_url(), "token", None).unwrap();
+        let schema = schema_with(vec![(
+            "dcim.site",
+            type_schema(
+                vec![("slug", field_schema(FieldType::String, true))],
+                vec![],
+            ),
+        )]);
+        let state = StateStore::new(None, StateData::default());
+        let err = adapter.read(&schema, &[], &state).await.unwrap_err();
+        assert!(err.to_string().contains("dcim.site.slug"), "{err:#}");
     }
 
     #[tokio::test]
