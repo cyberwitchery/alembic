@@ -14,6 +14,7 @@ async fn build_plan(
         .map(|(plan, _)| plan)
 }
 use crate::adapter_ops::state_mappings_from_state;
+use crate::pipeline::guard_schema_deletes;
 use crate::planner::plan;
 use alembic_adapter_sdk::{AppliedOp, ApplyReport, BackendId, Op, ProvisionReport, StateData};
 use alembic_core::{
@@ -3802,4 +3803,245 @@ fn a_no_adopt_apply_binds_nothing_from_a_report_with_an_adopted_op() {
         assert_eq!(state.backend_id(t("dcim.site"), uid(1)), None);
         assert_eq!(state.backend_id(t("ipam.prefix"), uid(2)), None);
     }
+}
+
+// --- run_plan and run_apply ---
+
+fn site_inventory() -> Inventory {
+    inv(vec![obj(
+        uid(1),
+        "dcim.site",
+        "slug=fra1",
+        json!({"name": "B"}),
+    )])
+}
+
+fn test_context(identity: &BackendIdentity) -> StateContext {
+    StateContext {
+        storage: "local".to_string(),
+        location: "state.json".to_string(),
+        present: false,
+        backend: identity.clone(),
+        bindings_loaded: 0,
+    }
+}
+
+fn stamped_state(identity: &BackendIdentity) -> StateStore {
+    let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
+    state.ensure_backend(identity).unwrap();
+    state
+}
+
+async fn plan_site(backend: &Backend, state: &mut StateStore, identity: &BackendIdentity) -> Plan {
+    let (plan, _) = run_plan(
+        backend,
+        &site_inventory(),
+        state,
+        test_context(identity),
+        false,
+        true,
+        |_| Ok(()),
+    )
+    .await
+    .unwrap();
+    plan
+}
+
+#[tokio::test]
+async fn run_plan_completes_the_plan_for_every_kind_of_backend() {
+    let identity = BackendIdentity::new("test", "one");
+    let preview = ProvisionReport {
+        created_fields: vec!["dcim.site.tier".to_string()],
+        ..Default::default()
+    };
+    let (emitter, _) = provisioning_emitter(ProvisionReport::default(), Some(preview.clone()));
+    let observer = Backend::Observer(Box::new(TestAdapter {
+        observed: observed_site("A"),
+        report: ApplyReport::default(),
+    }));
+    let adapter = Backend::Adapter(Box::new(PreviewAdapter {
+        preview: preview.clone(),
+    }));
+    for (backend, effects, previewed) in [
+        (emitter, Some(Effects::Emit), Some(preview.clone())),
+        (observer, None, None),
+        (adapter, Some(Effects::Drive), Some(preview.clone())),
+    ] {
+        let mut state = StateStore::new(None, StateData::default());
+        let mut handed = None;
+        let (plan, _) = run_plan(
+            &backend,
+            &site_inventory(),
+            &mut state,
+            test_context(&identity),
+            false,
+            true,
+            |answer| {
+                if let SchemaPreview::Report(report) = answer {
+                    handed = Some(report.clone());
+                }
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(plan.effects, effects);
+        assert_eq!(plan.schema_preview, previewed);
+        assert_eq!(handed, previewed);
+        assert_eq!(
+            plan.summary.and_then(|summary| summary.state),
+            Some(test_context(&identity))
+        );
+    }
+}
+
+/// a read+write backend whose observation fails.
+struct UnreadableAdapter;
+
+#[async_trait::async_trait]
+impl Observer for UnreadableAdapter {
+    async fn read(
+        &self,
+        _schema: &alembic_core::Schema,
+        _types: &[TypeName],
+        _state: &StateStore,
+    ) -> anyhow::Result<ObservedState> {
+        Err(anyhow::anyhow!("read refused"))
+    }
+}
+
+#[async_trait::async_trait]
+impl Emitter for UnreadableAdapter {
+    async fn write(
+        &self,
+        _schema: &alembic_core::Schema,
+        _ops: &[Op],
+        _state: &StateStore,
+    ) -> anyhow::Result<ApplyReport> {
+        Ok(ApplyReport::default())
+    }
+}
+
+impl Adapter for UnreadableAdapter {}
+
+#[tokio::test]
+async fn run_plan_hands_over_the_preview_before_it_observes() {
+    let identity = BackendIdentity::new("test", "one");
+    let backend = Backend::Adapter(Box::new(UnreadableAdapter));
+    let mut state = StateStore::new(None, StateData::default());
+    let mut previewed = false;
+    let result = run_plan(
+        &backend,
+        &site_inventory(),
+        &mut state,
+        test_context(&identity),
+        false,
+        true,
+        |_| {
+            previewed = true;
+            Ok(())
+        },
+    )
+    .await;
+    let msg = result.err().map(|err| format!("{err:#}"));
+    assert!(
+        msg.as_deref()
+            .is_some_and(|msg| msg.contains("read refused")),
+        "{msg:?}"
+    );
+    assert!(
+        previewed,
+        "the preview is handed over even when observing fails"
+    );
+}
+
+#[tokio::test]
+async fn run_apply_refuses_a_store_stamped_for_another_backend() {
+    let backend = Backend::Adapter(Box::new(mapping_adapter()));
+    let mut state = stamped_state(&BackendIdentity::new("test", "other"));
+    let result = run_apply(
+        &backend,
+        &BackendIdentity::new("test", "one"),
+        &empty_plan(),
+        &mut state,
+        false,
+        false,
+        true,
+    )
+    .await;
+    let msg = result.err().map(|err| format!("{err:#}"));
+    assert!(
+        msg.as_deref()
+            .is_some_and(|msg| msg.contains("this state belongs to test (other)")),
+        "{msg:?}"
+    );
+    assert_eq!(state.backend_id(t("dcim.site"), uid(1)), None);
+}
+
+#[tokio::test]
+async fn run_apply_refuses_a_stale_plan_unless_the_check_is_off() {
+    let identity = BackendIdentity::new("test", "one");
+    let mut state = stamped_state(&identity);
+    let plan = plan_site(&site_backend(observed_site("A")), &mut state, &identity).await;
+    let moved = site_backend(observed_site("C"));
+
+    let result = run_apply(&moved, &identity, &plan, &mut state, false, false, true).await;
+    let err = result.err();
+    assert!(
+        err.as_ref()
+            .is_some_and(|err| err.downcast_ref::<StalePlan>().is_some()),
+        "{err:?}"
+    );
+
+    run_apply(&moved, &identity, &plan, &mut state, false, false, false)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn run_apply_refuses_a_plan_made_for_the_other_kind_of_backend() {
+    let identity = BackendIdentity::new("test", "one");
+    let mut state = stamped_state(&identity);
+    let (emitter, _) =
+        provisioning_emitter(ProvisionReport::default(), Some(ProvisionReport::default()));
+    let plan = plan_site(&emitter, &mut state, &identity).await;
+    let backend = Backend::Adapter(Box::new(mapping_adapter()));
+
+    let result = run_apply(&backend, &identity, &plan, &mut state, false, false, true).await;
+    let msg = result.err().map(|err| format!("{err:#}"));
+    assert!(
+        msg.as_deref()
+            .is_some_and(|msg| msg.contains("re-run `alembic plan`")),
+        "{msg:?}"
+    );
+    assert_eq!(state.backend_id(t("dcim.site"), uid(1)), None);
+
+    // a plan written before `effects` existed applies as it did then.
+    let unmarked = Plan {
+        effects: None,
+        ..plan
+    };
+    run_apply(
+        &backend, &identity, &unmarked, &mut state, false, false, true,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn run_apply_applies_a_good_plan_and_stamps_a_fresh_store() {
+    let identity = BackendIdentity::new("test", "one");
+    let backend = Backend::Adapter(Box::new(mapping_adapter()));
+    let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
+    let plan = plan_site(&backend, &mut state, &identity).await;
+
+    let report = run_apply(&backend, &identity, &plan, &mut state, false, false, true)
+        .await
+        .unwrap();
+    assert_eq!(report.applied.len(), 1);
+    assert_eq!(
+        state.backend_id(t("dcim.site"), uid(1)),
+        Some(BackendId::Int(55))
+    );
+    assert_eq!(state.backend_identity(), Some(&identity));
 }

@@ -119,7 +119,7 @@ pub fn guard_schema_provisioning(
 /// cascade to their objects on the backend, so they are gated behind the same
 /// flag as object deletes. `preview` is the read-only schema preview that `apply`
 /// computes.
-pub fn guard_schema_deletes(preview: &ProvisionReport, allow_delete: bool) -> Result<()> {
+pub(crate) fn guard_schema_deletes(preview: &ProvisionReport, allow_delete: bool) -> Result<()> {
     if allow_delete {
         return Ok(());
     }

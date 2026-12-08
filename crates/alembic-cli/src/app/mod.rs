@@ -9,9 +9,9 @@ mod version;
 
 use alembic_adapter_registry::{create_backend, Plugin};
 use alembic_engine::{
-    apply_plan, build_plan, guard_drift_report, guard_stale_plan, guard_unprovisioned_schema,
-    load_inventory, load_inventory_unvalidated, plan_write_only, render_plan, select_ops, Backend,
-    DriftReport, InputError, Plan, StateLock, StateStore,
+    guard_drift_report, guard_unprovisioned_schema, load_inventory, load_inventory_unvalidated,
+    render_plan, run_apply, run_plan, select_ops, DriftReport, InputError, Plan, SchemaPreview,
+    StateLock, StateStore,
 };
 use anyhow::{anyhow, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
@@ -32,6 +32,8 @@ use std::collections::BTreeSet;
 #[cfg(test)]
 use alembic_adapter_django::emit::Runner;
 use alembic_adapter_sdk::{AdapterApplyError, ApplyReport, Op, StateData, Tense};
+#[cfg(test)]
+use alembic_engine::build_plan;
 
 /// top-level cli definition.
 #[derive(Parser)]
@@ -279,6 +281,27 @@ fn should_detect_deletes(allow_delete: bool, report: bool) -> bool {
     allow_delete || report
 }
 
+/// the plan's schema preview, on stderr so it never pollutes a --dry-run or
+/// --report stdout; the machine-readable copy rides in the plan's schema_preview.
+fn print_schema_preview(preview: SchemaPreview<'_>) -> Result<()> {
+    match preview {
+        SchemaPreview::Report(report) => {
+            if !report.is_empty() {
+                eprintln!("schema preview: {}", report.summary(Tense::Would));
+                for (label, name) in report.named_changes(Tense::Would) {
+                    eprintln!("  {label} {name}");
+                }
+            }
+            Ok(())
+        }
+        SchemaPreview::Unavailable => {
+            eprintln!("schema preview: unavailable for this backend");
+            Ok(())
+        }
+        SchemaPreview::Failed(err) => schema_preview_failure(err),
+    }
+}
+
 /// a preview the backend could not answer must not sink the read-only plan, so
 /// it is reported and planning goes on. a schema the backend says it will
 /// reject fails the plan here rather than the apply.
@@ -381,47 +404,16 @@ pub(crate) async fn run(cli: Cli, config: AppConfig) -> Result<ExitCode> {
             if report {
                 guard_drift_report(&backend)?;
             }
-            // read-only schema preview: what apply's ensure_schema would provision,
-            // writing nothing. skipped for a read-only backend, which cannot provision
-            // schema at all. all preview output goes to stderr so it never pollutes
-            // a --dry-run/--report stdout; the machine-readable copy rides in the plan's
-            // schema_preview.
-            let mut schema_preview = None;
-            if let Ok(emitter) = backend.emitter() {
-                match emitter.preview_schema(&inventory.schema).await {
-                    Ok(Some(report)) => {
-                        if !report.is_empty() {
-                            eprintln!("schema preview: {}", report.summary(Tense::Would));
-                            for (label, name) in report.named_changes(Tense::Would) {
-                                eprintln!("  {label} {name}");
-                            }
-                        }
-                        schema_preview = Some(report);
-                    }
-                    Ok(None) => eprintln!("schema preview: unavailable for this backend"),
-                    Err(err) => schema_preview_failure(err)?,
-                }
-            }
-
-            let (mut plan, bootstrap) = if matches!(&backend, Backend::Emitter(_)) {
-                // write-only backend: it cannot observe existing state, so plan
-                // every declared object as a create rather than failing to observe.
-                (plan_write_only(&inventory, &state)?, Default::default())
-            } else {
-                build_plan(
-                    backend.observer()?,
-                    &inventory,
-                    &mut state,
-                    should_detect_deletes(allow_delete, report),
-                    !no_adopt,
-                )
-                .await?
-            };
-            plan.schema_preview = schema_preview;
-            plan.effects = backend.effects();
-            if let Some(summary) = &mut plan.summary {
-                summary.state = Some(state_context);
-            }
+            let (plan, bootstrap) = run_plan(
+                &backend,
+                &inventory,
+                &mut state,
+                state_context,
+                should_detect_deletes(allow_delete, report),
+                !no_adopt,
+                print_schema_preview,
+            )
+            .await?;
             // identity memory changed: say so before anything persists it.
             print_bootstrap(&bootstrap);
             if report {
@@ -547,10 +539,16 @@ pub(crate) async fn run(cli: Cli, config: AppConfig) -> Result<ExitCode> {
             };
 
             // after any selection, so only what will be written is checked
-            if !no_stale_check {
-                guard_stale_plan(&backend, &plan, &state).await?;
-            }
-            let report = apply_plan(&backend, &plan, &mut state, allow_delete, provision).await?;
+            let report = run_apply(
+                &backend,
+                &backend_identity,
+                &plan,
+                &mut state,
+                allow_delete,
+                provision,
+                !no_stale_check,
+            )
+            .await?;
             state.save_async().await?;
             print_apply_report(&report, &plan);
             if !skipped.is_empty() {

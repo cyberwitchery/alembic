@@ -376,6 +376,18 @@ impl Backend {
     }
 }
 
+/// what a plan run's schema preview answered, handed to [`crate::run_plan`]'s
+/// caller before the backend is observed.
+#[derive(Debug)]
+pub enum SchemaPreview<'a> {
+    /// what apply's provisioning would do; the plan records it as `schema_preview`.
+    Report(&'a ProvisionReport),
+    /// the backend cannot preview schema.
+    Unavailable,
+    /// the preview failed, so the plan carries no `schema_preview`.
+    Failed(anyhow::Error),
+}
+
 /// one key-match adoption: the run bound a declared uid to an existing
 /// backend object because no state mapping answered for it. adoption writes
 /// identity memory, so every adoption is reported.
