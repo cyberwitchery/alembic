@@ -612,7 +612,7 @@ fn normalize_ref_value(value: Value, target: &str, mappings: &StateMappings) -> 
 
 /// read a backend id out of a raw json value: a number, a string, or an object
 /// with an `id` field (a nested brief).
-pub fn backend_id_from_value(value: &Value) -> Option<BackendId> {
+pub(crate) fn backend_id_from_value(value: &Value) -> Option<BackendId> {
     match value {
         Value::Number(n) => n.as_u64().map(BackendId::Int).or_else(|| {
             n.as_i64()

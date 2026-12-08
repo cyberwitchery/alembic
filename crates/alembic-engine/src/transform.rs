@@ -19,6 +19,7 @@ use crate::predicate::{parse_predicates, Predicate, PredicateOp};
 use crate::render::{
     render_attrs, render_key, render_template, RenderCtx, TransformRegistry, UidV5Spec,
 };
+use alembic_core::ir::{ParsedSchema, ParsedSchemaExpansionError};
 use alembic_core::{
     key_string, uid_v5, FieldType, Inventory, JsonMap, Key, Object, Schema, TypeName, Uid,
 };
@@ -81,28 +82,51 @@ impl<'de> Deserialize<'de> for EmitUid {
 }
 
 /// a map specification: the target schema plus the transformation rules.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 pub struct MapSpec {
     /// target schema; the output inventory is validated against it.
-    #[serde(default)]
     pub schema: Schema,
-    #[serde(default)]
     pub rules: Vec<MapRule>,
     /// objects the target needs that no source object models, emitted once
     /// each; rules reference them through the uid they declare.
-    #[serde(default)]
     pub objects: Vec<MapEmit>,
     /// user-defined starlark transforms, consulted by `${var|name}` pipelines
     /// before the built-ins (requires the `starlark` feature).
-    #[serde(default)]
     pub transforms: Option<TransformsSpec>,
     /// directory of the spec file, captured by `load_map_spec` and used to
     /// resolve `transforms.file` and starlark `load()` paths. `None` for specs
     /// parsed from strings: a relative `transforms.file` then resolves against
     /// the process cwd and `load()` is an error.
+    pub base_dir: Option<PathBuf>,
+}
+
+/// enables schema key shorthand by reading `ParsedMapSpec` instead of `MapSpec`.
+/// this representation is immediately transformed into a regular `MapSpec` after parsing.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParsedMapSpec {
+    #[serde(default)]
+    pub schema: ParsedSchema,
+    #[serde(default)]
+    pub rules: Vec<MapRule>,
+    #[serde(default)]
+    pub objects: Vec<MapEmit>,
+    #[serde(default)]
+    pub transforms: Option<TransformsSpec>,
     #[serde(skip)]
     pub base_dir: Option<PathBuf>,
+}
+
+impl ParsedMapSpec {
+    pub fn expanded(self, path: &Path) -> Result<MapSpec, ParsedSchemaExpansionError> {
+        Ok(MapSpec {
+            schema: ParsedSchema::expanded(self.schema, path)?,
+            rules: self.rules,
+            objects: self.objects,
+            transforms: self.transforms,
+            base_dir: self.base_dir,
+        })
+    }
 }
 
 /// the `transforms:` block of a map spec: starlark source from a file or
@@ -308,11 +332,15 @@ pub fn load_map_spec(path: impl AsRef<Path>) -> Result<MapSpec> {
     let path = path.as_ref();
     let raw = std::fs::read_to_string(path)
         .with_context(|| crate::InputError::Usage(format!("read map spec: {}", path.display())))?;
-    let mut spec: MapSpec = crate::yaml::from_str(&raw)
+    let parsed_spec: ParsedMapSpec = crate::yaml::from_str(&raw)
         .map_err(|err| crate::explain_parse_error(crate::DocumentKind::MapSpec, &raw, err.into()))
         .with_context(|| {
             crate::InputError::Invalid(format!("parse map spec: {}", path.display()))
         })?;
+    let mut spec = ParsedMapSpec::expanded(parsed_spec, path).context(
+        crate::InputError::Invalid(format!("expand map spec: {}", path.display())),
+    )?;
+
     spec.base_dir = path.parent().map(Path::to_path_buf);
     Ok(spec)
 }
@@ -1269,11 +1297,12 @@ mod tests {
     }
 
     fn spec(yaml: &str) -> MapSpec {
-        crate::yaml::from_str(yaml).unwrap()
+        let parsed_map_spec: ParsedMapSpec = crate::yaml::from_str(yaml).unwrap();
+        ParsedMapSpec::expanded(parsed_map_spec, Path::new("")).unwrap()
     }
 
     fn spec_err(yaml: &str) -> String {
-        crate::yaml::from_str::<MapSpec>(yaml)
+        crate::yaml::from_str::<ParsedMapSpec>(yaml)
             .unwrap_err()
             .to_string()
     }

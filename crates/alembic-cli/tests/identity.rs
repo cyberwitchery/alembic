@@ -1,116 +1,26 @@
 //! the identity law, end to end: adoption is visible, state answers to one
 //! backend instance, import assigns identity state-first, and a retype renders
-//! as one event. the backend is a scripted external adapter so every scenario
-//! controls exactly what the observation holds.
+//! as one event. the backend is an example adapter reading the objects each
+//! scenario writes, so every scenario controls exactly what the observation holds.
 
 mod support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use support::{bin_path, example_binary, fixture_path};
+use support::{
+    bin_path, example_binary, fixture_path, observer_backend, plan, stderr, stdout,
+    write_site_inventory, SITE_UID,
+};
 use tempfile::tempdir;
 
-const SITE_UID: &str = "11111111-1111-1111-1111-111111111111";
-
-/// an external adapter answering `read` with the objects baked into it and
-/// erroring on writes; enough backend for plan and import.
-fn write_observer(dir: &Path, objects_json: &str) -> std::path::PathBuf {
-    let script = dir.join("observer.sh");
-    fs::write(
-        &script,
-        format!(
-            r#"#!/bin/bash
-input=$(cat)
-if [[ "$input" == *'"method":"capabilities"'* ]]; then
-  echo '{{"ok":true,"result":{{"role":"adapter"}}}}'
-elif [[ "$input" == *'"method":"read"'* ]]; then
-  echo '{{"ok":true,"result":{objects_json}}}'
-elif [[ "$input" == *'"method":"preview_schema"'* ]] || [[ "$input" == *'"method":"ensure_schema"'* ]]; then
-  echo '{{"ok":true,"result":{{}}}}'
-else
-  echo '{{"ok":false,"error":"unsupported"}}'
-fi
-"#
-        ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    script
-}
-
-fn write_backend_config(dir: &Path, script: &Path, instance: &str) -> std::path::PathBuf {
+fn write_backend_config(dir: &Path, backend: &str, instance: &str) -> std::path::PathBuf {
     let config = dir.join(format!("backend-{instance}.yaml"));
-    fs::write(
-        &config,
-        format!(
-            "backend: external\ncommand: {}\ninstance: {instance}\n",
-            script.display()
-        ),
-    )
-    .unwrap();
+    fs::write(&config, format!("{backend}instance: {instance}\n")).unwrap();
     config
 }
 
-fn write_site_inventory(dir: &Path, type_name: &str, slug: &str) -> std::path::PathBuf {
-    let path = dir.join(format!("inventory-{type_name}-{slug}.yaml"));
-    fs::write(
-        &path,
-        format!(
-            r#"schema:
-  types:
-    dcim.site:
-      key: {{slug: {{type: slug}}}}
-      fields:
-        name: {{type: string}}
-        slug: {{type: slug}}
-    location.site:
-      key: {{slug: {{type: slug}}}}
-      fields:
-        name: {{type: string}}
-        slug: {{type: slug}}
-objects:
-  - uid: "{SITE_UID}"
-    type: {type_name}
-    key: {{slug: {slug}}}
-    attrs: {{name: Frankfurt, slug: {slug}}}
-"#
-        ),
-    )
-    .unwrap();
-    path
-}
-
 const OBSERVED_FRA1: &str = r#"[{"type_name":"dcim.site","key":{"slug":"fra1"},"attrs":{"name":"Frankfurt","slug":"fra1"},"backend_id":7}]"#;
-
-fn plan(dir: &Path, inventory: &Path, config: &Path, extra: &[&str]) -> std::process::Output {
-    let mut command = Command::new(bin_path());
-    command
-        .current_dir(dir)
-        .arg("plan")
-        .arg("-f")
-        .arg(inventory)
-        .arg("-o")
-        .arg(dir.join("plan.json"))
-        .arg("--backend-config")
-        .arg(config);
-    for arg in extra {
-        command.arg(arg);
-    }
-    command.output().unwrap()
-}
-
-fn stdout(output: &std::process::Output) -> String {
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
-fn stderr(output: &std::process::Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
-}
 
 /// a converged brownfield plan still says what it bound: adoption writes
 /// identity memory, so it is never silent, and the scoped state file holds
@@ -118,8 +28,8 @@ fn stderr(output: &std::process::Output) -> String {
 #[test]
 fn adoption_is_reported_and_persisted_to_scoped_state() {
     let dir = tempdir().unwrap();
-    let script = write_observer(dir.path(), OBSERVED_FRA1);
-    let config = write_backend_config(dir.path(), &script, "site-a");
+    let backend = observer_backend(dir.path(), OBSERVED_FRA1);
+    let config = write_backend_config(dir.path(), &backend, "site-a");
     let inventory = write_site_inventory(dir.path(), "dcim.site", "fra1");
 
     let output = plan(dir.path(), &inventory, &config, &[]);
@@ -185,8 +95,8 @@ fn adoption_is_reported_and_persisted_to_scoped_state() {
 #[test]
 fn no_adopt_binds_nothing_and_plans_a_create() {
     let dir = tempdir().unwrap();
-    let script = write_observer(dir.path(), OBSERVED_FRA1);
-    let config = write_backend_config(dir.path(), &script, "site-a");
+    let backend = observer_backend(dir.path(), OBSERVED_FRA1);
+    let config = write_backend_config(dir.path(), &backend, "site-a");
     let inventory = write_site_inventory(dir.path(), "dcim.site", "fra1");
 
     let output = plan(dir.path(), &inventory, &config, &["--no-adopt"]);
@@ -222,11 +132,11 @@ fn no_adopt_binds_nothing_and_plans_a_create() {
 #[test]
 fn a_state_file_refuses_another_backend_instance() {
     let dir = tempdir().unwrap();
-    let script = write_observer(dir.path(), OBSERVED_FRA1);
+    let backend = observer_backend(dir.path(), OBSERVED_FRA1);
     let inventory = write_site_inventory(dir.path(), "dcim.site", "fra1");
     let state_path = dir.path().join("state.json");
 
-    let config_a = write_backend_config(dir.path(), &script, "site-a");
+    let config_a = write_backend_config(dir.path(), &backend, "site-a");
     let mut command = Command::new(bin_path());
     command
         .current_dir(dir.path())
@@ -241,7 +151,7 @@ fn a_state_file_refuses_another_backend_instance() {
     let output = command.output().unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
 
-    let config_b = write_backend_config(dir.path(), &script, "site-b");
+    let config_b = write_backend_config(dir.path(), &backend, "site-b");
     let mut command = Command::new(bin_path());
     command
         .current_dir(dir.path())
@@ -265,8 +175,8 @@ fn a_state_file_refuses_another_backend_instance() {
 #[test]
 fn an_unstamped_state_file_with_mappings_is_refused() {
     let dir = tempdir().unwrap();
-    let script = write_observer(dir.path(), OBSERVED_FRA1);
-    let config = write_backend_config(dir.path(), &script, "site-a");
+    let backend = observer_backend(dir.path(), OBSERVED_FRA1);
+    let config = write_backend_config(dir.path(), &backend, "site-a");
     let inventory = write_site_inventory(dir.path(), "dcim.site", "fra1");
     let state_path = dir.path().join("state.json");
     fs::write(
@@ -301,8 +211,8 @@ fn seed_scoped_state(dir: &Path, instance: &str) {
     // the scoped file name embeds the identity hash the cli computes; easiest
     // to let the cli create it via one adopting plan, which the tests above
     // pin. here we just re-run that flow.
-    let script = write_observer(dir, OBSERVED_FRA1);
-    let config = write_backend_config(dir, &script, instance);
+    let backend = observer_backend(dir, OBSERVED_FRA1);
+    let config = write_backend_config(dir, &backend, instance);
     let inventory = write_site_inventory(dir, "dcim.site", "fra1");
     let output = plan(dir, &inventory, &config, &[]);
     assert!(output.status.success(), "{}", stderr(&output));
@@ -315,8 +225,8 @@ fn seed_scoped_state(dir: &Path, instance: &str) {
 fn a_same_uid_type_change_renders_as_a_retype() {
     let dir = tempdir().unwrap();
     seed_scoped_state(dir.path(), "site-a");
-    let script = write_observer(dir.path(), OBSERVED_FRA1);
-    let config = write_backend_config(dir.path(), &script, "site-a");
+    let backend = observer_backend(dir.path(), OBSERVED_FRA1);
+    let config = write_backend_config(dir.path(), &backend, "site-a");
     let retyped = write_site_inventory(dir.path(), "location.site", "fra1");
 
     let output = plan(dir.path(), &retyped, &config, &["--allow-delete"]);
@@ -339,8 +249,8 @@ fn import_keeps_state_known_identity_across_a_backend_rename() {
     seed_scoped_state(dir.path(), "site-a");
     // the backend renamed fra1 to fra9 behind alembic's back.
     let renamed = r#"[{"type_name":"dcim.site","key":{"slug":"fra9"},"attrs":{"name":"Frankfurt","slug":"fra9"},"backend_id":7}]"#;
-    let script = write_observer(dir.path(), renamed);
-    let config = write_backend_config(dir.path(), &script, "site-a");
+    let backend = observer_backend(dir.path(), renamed);
+    let config = write_backend_config(dir.path(), &backend, "site-a");
     let inventory = write_site_inventory(dir.path(), "dcim.site", "fra1");
 
     let observed = dir.path().join("observed.json");
@@ -385,8 +295,8 @@ fn import_keeps_state_known_identity_across_a_backend_rename() {
 #[test]
 fn report_carries_context_without_saving_identity() {
     let dir = tempdir().unwrap();
-    let script = write_observer(dir.path(), OBSERVED_FRA1);
-    let config = write_backend_config(dir.path(), &script, "site-a");
+    let backend = observer_backend(dir.path(), OBSERVED_FRA1);
+    let config = write_backend_config(dir.path(), &backend, "site-a");
     let inventory = write_site_inventory(dir.path(), "dcim.site", "fra1");
     let output = plan(dir.path(), &inventory, &config, &["--report"]);
     assert!(output.status.success(), "{}", stderr(&output));
@@ -417,8 +327,8 @@ fn report_carries_context_without_saving_identity() {
 #[test]
 fn dry_run_stdout_stays_json_when_the_run_adopts() {
     let dir = tempdir().unwrap();
-    let script = write_observer(dir.path(), OBSERVED_FRA1);
-    let config = write_backend_config(dir.path(), &script, "site-a");
+    let backend = observer_backend(dir.path(), OBSERVED_FRA1);
+    let config = write_backend_config(dir.path(), &backend, "site-a");
     let inventory = write_site_inventory(dir.path(), "dcim.site", "fra1");
 
     let mut command = Command::new(bin_path());

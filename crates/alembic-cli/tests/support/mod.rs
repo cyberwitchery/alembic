@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::tempdir;
 
+mod examples;
+#[allow(unused_imports)]
+pub use examples::example_binary;
+
 pub fn fixture_path(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -23,22 +27,6 @@ pub fn python_path() -> String {
 /// resolves at compile time. examples get no such variable, hence `example_binary`.
 pub fn bin_path() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_alembic"))
-}
-
-/// cargo exports `CARGO_BIN_EXE_<name>` for bins but nothing for examples, so the
-/// path comes from `CARGO_TARGET_DIR` instead (an absolute value replaces the root).
-pub fn example_binary(name: &str) -> PathBuf {
-    let target_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join(std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "target".to_string()));
-    let path = target_dir.join("debug").join("examples").join(name);
-    assert!(
-        path.exists(),
-        "example `{name}` is not built at {}: selecting a single test target does not build examples, so run `cargo test -p alembic-cli` or `cargo build --examples` first",
-        path.display()
-    );
-    path
 }
 
 pub fn run_command(command: Command, context: &str) {
@@ -155,4 +143,74 @@ pub fn run_apply_django(fixture: &str) {
         fixture_path(fixture).to_str().unwrap(),
     ]);
     run_command(cmd, &format!("apply django ({fixture})"));
+}
+
+pub const SITE_UID: &str = "11111111-1111-1111-1111-111111111111";
+
+/// the backend config lines for an external backend observing `objects_json`
+/// through `observed_objects_adapter`, which refuses writes; enough for plan and import.
+pub fn observer_backend(dir: &Path, objects_json: &str) -> String {
+    let objects = dir.join("observer-objects.json");
+    fs::write(&objects, objects_json).unwrap();
+    format!(
+        "backend: external\ncommand: {}\nsetup:\n  objects: {}\n",
+        example_binary("observed_objects_adapter").display(),
+        objects.display()
+    )
+}
+
+/// a one-site inventory whose schema declares both `dcim.site` and `location.site`, so
+/// a scenario can retype the site.
+pub fn write_site_inventory(dir: &Path, type_name: &str, slug: &str) -> PathBuf {
+    let path = dir.join(format!("inventory-{type_name}-{slug}.yaml"));
+    fs::write(
+        &path,
+        format!(
+            r#"schema:
+  types:
+    dcim.site:
+      key: {{slug: {{type: slug}}}}
+      fields:
+        name: {{type: string}}
+        slug: {{type: slug}}
+    location.site:
+      key: {{slug: {{type: slug}}}}
+      fields:
+        name: {{type: string}}
+        slug: {{type: slug}}
+objects:
+  - uid: "{SITE_UID}"
+    type: {type_name}
+    key: {{slug: {slug}}}
+    attrs: {{name: Frankfurt, slug: {slug}}}
+"#
+        ),
+    )
+    .unwrap();
+    path
+}
+
+pub fn plan(dir: &Path, inventory: &Path, config: &Path, extra: &[&str]) -> std::process::Output {
+    let mut command = Command::new(bin_path());
+    command
+        .current_dir(dir)
+        .arg("plan")
+        .arg("-f")
+        .arg(inventory)
+        .arg("-o")
+        .arg(dir.join("plan.json"))
+        .arg("--backend-config")
+        .arg(config);
+    for arg in extra {
+        command.arg(arg);
+    }
+    command.output().unwrap()
+}
+
+pub fn stdout(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+pub fn stderr(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
 }

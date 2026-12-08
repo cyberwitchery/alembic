@@ -7,36 +7,8 @@ mod support;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use support::bin_path;
+use support::{bin_path, observer_backend, plan, stderr, write_site_inventory};
 use tempfile::tempdir;
-
-fn write_observer(dir: &Path, objects_json: &str) -> std::path::PathBuf {
-    let script = dir.join("observer.sh");
-    fs::write(
-        &script,
-        format!(
-            r#"#!/bin/bash
-input=$(cat)
-if [[ "$input" == *'"method":"capabilities"'* ]]; then
-  echo '{{"ok":true,"result":{{"role":"adapter"}}}}'
-elif [[ "$input" == *'"method":"read"'* ]]; then
-  echo '{{"ok":true,"result":{objects_json}}}'
-elif [[ "$input" == *'"method":"preview_schema"'* ]] || [[ "$input" == *'"method":"ensure_schema"'* ]]; then
-  echo '{{"ok":true,"result":{{}}}}'
-else
-  echo '{{"ok":false,"error":"unsupported"}}'
-fi
-"#
-        ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    script
-}
 
 /// two unmanaged ghosts sharing a key, plus the managed fra1.
 const OBSERVED_WITH_GHOSTS: &str = r#"[
@@ -45,63 +17,14 @@ const OBSERVED_WITH_GHOSTS: &str = r#"[
  {"type_name":"dcim.site","key":{"slug":"dup"},"attrs":{"name":"Ghost B","slug":"dup"},"backend_id":9}
 ]"#;
 
-fn write_site_inventory(dir: &Path, slug: &str) -> std::path::PathBuf {
-    let path = dir.join(format!("inventory-{slug}.yaml"));
-    fs::write(
-        &path,
-        format!(
-            r#"schema:
-  types:
-    dcim.site:
-      key: {{slug: {{type: slug}}}}
-      fields:
-        name: {{type: string}}
-        slug: {{type: slug}}
-objects:
-  - uid: "11111111-1111-1111-1111-111111111111"
-    type: dcim.site
-    key: {{slug: {slug}}}
-    attrs: {{name: Frankfurt, slug: {slug}}}
-"#
-        ),
-    )
-    .unwrap();
-    path
-}
-
 fn setup(dir: &Path, observed: &str) -> std::path::PathBuf {
-    let script = write_observer(dir, observed);
     let config = dir.join("backend.yaml");
     fs::write(
         &config,
-        format!(
-            "backend: external\ncommand: {}\ninstance: obs\n",
-            script.display()
-        ),
+        format!("{}instance: obs\n", observer_backend(dir, observed)),
     )
     .unwrap();
     config
-}
-
-fn plan(dir: &Path, inventory: &Path, config: &Path, extra: &[&str]) -> std::process::Output {
-    let mut command = Command::new(bin_path());
-    command
-        .current_dir(dir)
-        .arg("plan")
-        .arg("-f")
-        .arg(inventory)
-        .arg("-o")
-        .arg(dir.join("plan.json"))
-        .arg("--backend-config")
-        .arg(config);
-    for arg in extra {
-        command.arg(arg);
-    }
-    command.output().unwrap()
-}
-
-fn stderr(output: &std::process::Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
 /// unmanaged backend objects sharing a key are the neighbors' data, not this
@@ -110,7 +33,7 @@ fn stderr(output: &std::process::Output) -> String {
 fn unmanaged_duplicate_keys_do_not_deny_an_unrelated_plan() {
     let dir = tempdir().unwrap();
     let config = setup(dir.path(), OBSERVED_WITH_GHOSTS);
-    let inventory = write_site_inventory(dir.path(), "fra1");
+    let inventory = write_site_inventory(dir.path(), "dcim.site", "fra1");
     let output = plan(dir.path(), &inventory, &config, &[]);
     assert!(output.status.success(), "{}", stderr(&output));
     let out = String::from_utf8_lossy(&output.stdout);
@@ -126,7 +49,7 @@ fn unmanaged_duplicate_keys_do_not_deny_an_unrelated_plan() {
 fn adopting_an_ambiguous_key_fails_naming_every_candidate() {
     let dir = tempdir().unwrap();
     let config = setup(dir.path(), OBSERVED_WITH_GHOSTS);
-    let inventory = write_site_inventory(dir.path(), "dup");
+    let inventory = write_site_inventory(dir.path(), "dcim.site", "dup");
     let output = plan(dir.path(), &inventory, &config, &[]);
     assert!(!output.status.success());
     let err = stderr(&output);
@@ -141,7 +64,7 @@ fn adopting_an_ambiguous_key_fails_naming_every_candidate() {
 fn unmanaged_twins_are_deletable_and_reportable() {
     let dir = tempdir().unwrap();
     let config = setup(dir.path(), OBSERVED_WITH_GHOSTS);
-    let inventory = write_site_inventory(dir.path(), "fra1");
+    let inventory = write_site_inventory(dir.path(), "dcim.site", "fra1");
 
     let output = plan(dir.path(), &inventory, &config, &["--allow-delete"]);
     assert!(output.status.success(), "{}", stderr(&output));
@@ -173,7 +96,7 @@ fn unmanaged_twins_are_deletable_and_reportable() {
 fn import_refuses_ambiguous_keys_naming_all_of_them() {
     let dir = tempdir().unwrap();
     let config = setup(dir.path(), OBSERVED_WITH_GHOSTS);
-    let inventory = write_site_inventory(dir.path(), "fra1");
+    let inventory = write_site_inventory(dir.path(), "dcim.site", "fra1");
     let mut command = Command::new(bin_path());
     command
         .current_dir(dir.path())

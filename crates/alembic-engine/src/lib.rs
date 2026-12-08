@@ -21,6 +21,7 @@ mod stale;
 #[cfg(feature = "starlark")]
 mod starlark_transforms;
 mod state;
+mod state_location;
 #[cfg(test)]
 mod test_log;
 mod transform;
@@ -34,10 +35,10 @@ use anyhow::{Context, Result};
 mod tests;
 
 pub use adapter_ops::{
-    backend_id_from_value, build_key_from_schema, build_request_body, collect_tag_names,
-    normalize_attrs_refs, query_filters_from_key, resolve_nested_ref_uid,
-    resolve_ref_keyed_identity, resolve_value_for_type, resolved_ids_from_state,
-    resolved_ids_identity, state_mappings_by_id, state_mappings_from_state, RawNode, RefMappings,
+    build_key_from_schema, build_request_body, collect_tag_names, normalize_attrs_refs,
+    query_filters_from_key, resolve_nested_ref_uid, resolve_ref_keyed_identity,
+    resolve_value_for_type, resolved_ids_from_state, resolved_ids_identity, state_mappings_by_id,
+    state_mappings_from_state, RawNode, RefMappings,
 };
 pub use alembic_adapter_sdk::journal::Journal;
 pub use apply_retry::apply_non_delete_journaled;
@@ -53,14 +54,15 @@ pub use pipeline::{
     guard_unprovisioned_schema,
 };
 pub use plan_view::render_plan;
-pub use planner::{plan, select_ops, sort_ops_for_apply};
+pub use planner::{select_ops, sort_ops_for_apply};
 pub use pretty_printing::bullet_list;
 pub use stale::{guard_stale_plan, StalePlan};
 pub use state::{BackendIdentity, PostgresTlsMode, StateFile, StateLock, StateStore};
+pub use state_location::{load_state, StateLocation, StateSettings};
 pub use transform::{compile_map, eval_map_transform, load_map_spec, MapSpec, TransformsSpec};
 pub use types::{
     Adapter, Adoption, Backend, BootstrapReport, Effects, Emitter, MatchSummary, ObservedObject,
-    ObservedState, Observer, Plan, PlanSummary, StateContext, SupersededBinding,
+    ObservedState, Observer, ParsedPlan, Plan, PlanSummary, StateContext, SupersededBinding,
 };
 
 /// validate an inventory and return the report.

@@ -455,13 +455,24 @@ impl StateBackend for LocalBackend {
     }
 }
 
-#[derive(Debug)]
 struct PostgresBackend {
     url: String,
     key: String,
     tls_mode: PostgresTlsMode,
     loaded_version: Option<i32>,
     table_ensured: bool,
+}
+
+// the url may carry credentials, so it is left out
+impl fmt::Debug for PostgresBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PostgresBackend")
+            .field("key", &self.key)
+            .field("tls_mode", &self.tls_mode)
+            .field("loaded_version", &self.loaded_version)
+            .field("table_ensured", &self.table_ensured)
+            .finish_non_exhaustive()
+    }
 }
 
 #[async_trait::async_trait]
@@ -1032,5 +1043,27 @@ mod tests {
         let other = BackendIdentity::new("netbox", "https://other.example.com");
         assert_ne!(identity.scope_hash(), other.scope_hash());
         assert_eq!(identity.scope_hash(), "3ee9bdfd");
+    }
+
+    #[test]
+    fn postgres_store_debug_leaves_the_url_out() {
+        const URL: &str = "postgres://alembic:hunter2@db.example:5432/state";
+        const KEY: &str = "default/netbox-d57a0367";
+        // built as load_postgres builds it, without a server to load from.
+        let backend: Arc<Mutex<dyn StateBackend>> = Arc::new(Mutex::new(PostgresBackend {
+            url: URL.to_string(),
+            key: KEY.to_string(),
+            tls_mode: PostgresTlsMode::Disable,
+            loaded_version: None,
+            table_ensured: false,
+        }));
+        let mut store = StateStore::new(Some(backend), StateData::default());
+        store.journal_storage = JournalStorageLocation::Backend(Arc::new(
+            PostgresJournalFactory::new(URL, KEY, PostgresTlsMode::Disable),
+        ));
+        let debug = format!("{store:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(!debug.contains("db.example"), "{debug}");
+        assert!(debug.contains(KEY), "{debug}");
     }
 }

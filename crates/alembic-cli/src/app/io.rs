@@ -1,6 +1,8 @@
 use alembic_adapter_sdk::{ApplyReport, Op};
 use alembic_core::{TypeName, Uid};
-use alembic_engine::{explain_parse_error, DocumentKind, DriftReport, InputError, Plan};
+use alembic_engine::{
+    explain_parse_error, DocumentKind, DriftReport, InputError, ParsedPlan, Plan,
+};
 use anyhow::{anyhow, Context, Result};
 use serde::Serialize;
 use std::fs;
@@ -237,13 +239,17 @@ pub(super) fn read_plan(path: &Path) -> Result<Plan> {
             .with_context(|| InputError::Usage(format!("read plan: {}", path.display())))?;
         (raw, output_kind(path), path.display().to_string())
     };
-    let parsed: Result<Plan> = match kind {
+    let parsed: Result<ParsedPlan> = match kind {
         OutputKind::Yaml => alembic_engine::yaml::from_str(&raw).map_err(Into::into),
         OutputKind::Json => serde_json::from_str(&raw).map_err(Into::into),
     };
     parsed
         .map_err(|err| explain_parse_error(DocumentKind::Plan, &raw, err))
         .with_context(|| InputError::Invalid(format!("parse plan: {source}")))
+        .and_then(|pp| {
+            pp.expanded(Path::new(&source))
+                .context(InputError::Invalid(format!("parse plan: {source}")))
+        })
 }
 
 #[cfg(test)]
