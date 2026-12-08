@@ -1319,7 +1319,7 @@ fn loaded_type_schema(
         .find(|field| !loaded.contains_key(*field))
     {
         return Err(anyhow!(
-            "infrahub schema missing key field {type_name}.{field}; it cannot be read until it is provisioned"
+            "infrahub schema missing key field {type_name}.{field}; declare it as an ordinary field and apply it first, then make it the key"
         ));
     }
     let mut type_schema = type_schema.clone();
