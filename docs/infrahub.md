@@ -71,7 +71,7 @@ schema:
 - to make a new field the key of a kind that already has nodes, declare it as an
   ordinary field with a value on every object and apply that with `--provision`,
   then move it into `key`. every node of the kind needs a value first, including
-  ones the inventory does not declare: a key field missing from a kind, or left
+  ones that the inventory doesn't declare. a key field missing from a kind, or left
   empty by a node, fails the read.
 - updates/deletes fall back to a full type scan to resolve backend ids when state
   is missing.
