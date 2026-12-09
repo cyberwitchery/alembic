@@ -299,6 +299,7 @@ fn print_schema_preview(preview: SchemaPreview<'_>) -> Result<()> {
             Ok(())
         }
         SchemaPreview::Failed(err) => schema_preview_failure(err),
+        _ => Ok(()),
     }
 }
 

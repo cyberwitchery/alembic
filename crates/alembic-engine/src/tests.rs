@@ -3956,6 +3956,41 @@ async fn run_plan_hands_over_the_preview_before_it_observes() {
 }
 
 #[tokio::test]
+async fn run_plan_refuses_a_store_stamped_for_another_backend() {
+    let identity = BackendIdentity::new("test", "one");
+    let backend = site_backend(observed_site("A"));
+    let mut state = stamped_state(&BackendIdentity::new("test", "other"));
+    let result = run_plan(
+        &backend,
+        &site_inventory(),
+        &mut state,
+        test_context(&identity),
+        false,
+        true,
+        |_| Ok(()),
+    )
+    .await;
+    let msg = result.err().map(|err| format!("{err:#}"));
+    assert!(
+        msg.as_deref()
+            .is_some_and(|msg| msg.contains("this state belongs to test (other)")),
+        "{msg:?}"
+    );
+    assert_eq!(state.backend_id(t("dcim.site"), uid(1)), None);
+}
+
+#[tokio::test]
+async fn run_plan_then_run_apply_on_a_fresh_store() {
+    let identity = BackendIdentity::new("test", "one");
+    let backend = site_backend(observed_site("A"));
+    let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
+    let plan = plan_site(&backend, &mut state, &identity).await;
+    run_apply(&backend, &identity, &plan, &mut state, false, false, true)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn run_apply_refuses_a_store_stamped_for_another_backend() {
     let backend = Backend::Adapter(Box::new(mapping_adapter()));
     let mut state = stamped_state(&BackendIdentity::new("test", "other"));
@@ -4032,8 +4067,8 @@ async fn run_apply_refuses_a_plan_made_for_the_other_kind_of_backend() {
 async fn run_apply_applies_a_good_plan_and_stamps_a_fresh_store() {
     let identity = BackendIdentity::new("test", "one");
     let backend = Backend::Adapter(Box::new(mapping_adapter()));
+    let plan = plan_site(&backend, &mut stamped_state(&identity), &identity).await;
     let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
-    let plan = plan_site(&backend, &mut state, &identity).await;
 
     let report = run_apply(&backend, &identity, &plan, &mut state, false, false, true)
         .await

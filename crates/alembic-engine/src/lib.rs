@@ -216,8 +216,9 @@ pub async fn apply_plan(
 }
 
 /// plan as `alembic plan` does, with `schema_preview`, `effects` and the summary's
-/// `state` set. `on_preview` gets the schema preview of a backend that can apply
-/// before the backend is observed; an error from it ends the run.
+/// `state` set. the store must answer to `context.backend`, as in [`run_apply`].
+/// `on_preview` gets the schema preview of a backend that can apply before the
+/// backend is observed; an error from it ends the run.
 pub async fn run_plan(
     backend: &Backend,
     inventory: &Inventory,
@@ -227,6 +228,7 @@ pub async fn run_plan(
     adopt_by_key: bool,
     on_preview: impl FnOnce(SchemaPreview<'_>) -> Result<()>,
 ) -> Result<(Plan, BootstrapReport)> {
+    state.ensure_backend(&context.backend)?;
     let mut schema_preview = None;
     if let Ok(emitter) = backend.emitter() {
         match emitter.preview_schema(&inventory.schema).await {

@@ -379,6 +379,7 @@ impl Backend {
 /// what a plan run's schema preview answered, handed to [`crate::run_plan`]'s
 /// caller before the backend is observed.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum SchemaPreview<'a> {
     /// what apply's provisioning would do; the plan records it as `schema_preview`.
     Report(&'a ProvisionReport),
