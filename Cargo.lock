@@ -1273,7 +1273,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2025,9 +2025,9 @@ dependencies = [
 
 [[package]]
 name = "infrahub"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "04ebedc0c6cd1df17c17346e1a969d54eb9bc050013e11cd113450385f5f9f52"
+checksum = "7649c306a590a1298b90664a125182fce6bfb75f6d06966627429117d99d9731"
 dependencies = [
  "graphql-parser",
  "reqwest 0.13.5",
@@ -2415,9 +2415,9 @@ dependencies = [
 
 [[package]]
 name = "nautobot"
-version = "0.11.0"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b49659ae8c3e334698223c4b6677869d0e44cb810e2262841af64fa453ae0274"
+checksum = "c93e863cfe96e81fd455d983ce14207ab02137d8c424433f93922a820c6e5ba0"
 dependencies = [
  "nautobot-openapi",
  "reqwest 0.13.5",
@@ -2431,9 +2431,9 @@ dependencies = [
 
 [[package]]
 name = "nautobot-openapi"
-version = "0.11.0"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc9a45ee40261b5845781e546f1d5681663bdba8b7c6bc9dba6c6a4af03eb4d6"
+checksum = "149f54af912c66d7a783def5c793ccb5ae2f1716a6138ecbf8ea8abf4c1e162f"
 dependencies = [
  "reqwest 0.13.5",
  "serde",
@@ -2446,9 +2446,9 @@ dependencies = [
 
 [[package]]
 name = "netbox"
-version = "0.12.2"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a4349414cfdcf4209bf5cd8b2eef7faf3121ee8c1f04ae5f3a18fc5a99a9a95"
+checksum = "de4bbf4a26c41331b76d60016315f486fa7a7e2e4f3474ed0050a019a56fa6c6"
 dependencies = [
  "netbox-openapi",
  "reqwest 0.13.5",
@@ -2462,9 +2462,9 @@ dependencies = [
 
 [[package]]
 name = "netbox-openapi"
-version = "0.12.2"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cde93326bf52d6146fb9e70a9de5c0a0708549d090c0ed7469ba4d3c3d52513d"
+checksum = "a953ed952bceff73e9e4ded3646a58b2093b44790c67fe83f8579199fd355b2b"
 dependencies = [
  "reqwest 0.13.5",
  "serde",
@@ -2819,11 +2819,11 @@ dependencies = [
 
 [[package]]
 name = "postgres-protocol"
-version = "0.6.12"
+version = "0.6.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08808e3c483c46e999108051c78334f473d5adb59d78bb80a1268c7e6aa6c514"
+checksum = "66fa7b6325c7a79f4910bff926c57c858fd5fcd64ce0d8e8da19ab0719466ce0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "byteorder",
  "bytes",
  "fallible-iterator",
@@ -2837,9 +2837,9 @@ dependencies = [
 
 [[package]]
 name = "postgres-types"
-version = "0.2.14"
+version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "851ca9db4932932d69f3ea811b1abe63087a0f740a47692619dd40d4899b68be"
+checksum = "3902ad2ac8331c9df9985aeeb2f8b194fbbdae9d9ad5f00c33e9cf6aa1536a08"
 dependencies = [
  "bytes",
  "fallible-iterator",
@@ -3258,7 +3258,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.60.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3317,7 +3317,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.60.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3514,7 +3514,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "969cde0349344dbbf58b5f9badbfb8f806db13969364eb8007c057ef687007d9"
 dependencies = [
  "annotate-snippets 0.12.16",
- "base64 0.22.1",
+ "base64 0.23.1",
  "encoding_rs_io",
  "figment",
  "granit-parser",
@@ -4031,7 +4031,7 @@ dependencies = [
  "getrandom 0.4.2",
  "once_cell",
  "rustix",
- "windows-sys 0.60.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4196,9 +4196,9 @@ dependencies = [
 
 [[package]]
 name = "tokio-postgres"
-version = "0.7.18"
+version = "0.7.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a528f7d280f6d5b9cd149635c8705b0dd049754bc67d81d31fa25169a93809d3"
+checksum = "fe2abe36f278f336bb3c4204c0e700afe15769872a68df39d4c1351e33a2cf69"
 dependencies = [
  "async-trait",
  "byteorder",
@@ -4727,7 +4727,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.60.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
