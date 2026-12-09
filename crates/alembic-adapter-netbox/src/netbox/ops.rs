@@ -507,7 +507,7 @@ impl Emitter for NetBoxAdapter {
         let custom_fields: Resource<Value> = self.client.resource("extras/custom-fields/");
         for update in &plan.updated_fields {
             if let Some(patch) = &update.patch {
-                custom_fields.patch(update.field_id, patch).await?;
+                custom_fields.patch(api_id(update.field_id)?, patch).await?;
             }
             updated_fields.extend(update.declarations.iter().cloned());
         }
@@ -576,7 +576,7 @@ impl Emitter for NetBoxAdapter {
             .resource("plugins/custom-objects/custom-object-type-fields/");
         for update in &plan.updated_object_fields {
             if let Some(patch) = &update.patch {
-                object_fields.patch(update.field_id, patch).await?;
+                object_fields.patch(api_id(update.field_id)?, patch).await?;
             }
             updated_object_fields.extend(update.declarations.iter().cloned());
         }
@@ -592,7 +592,7 @@ impl Emitter for NetBoxAdapter {
                 .client
                 .resource("plugins/custom-objects/custom-object-types/");
             for delete in &plan.deleted_object_fields {
-                match resource_fields.delete(delete.field_id).await {
+                match resource_fields.delete(api_id(delete.field_id)?).await {
                     Ok(_) => {}
                     Err(err) if is_404_error(&err) => {
                         tracing::warn!(
@@ -606,7 +606,7 @@ impl Emitter for NetBoxAdapter {
                 deleted_object_fields.push(format!("{}.{}", delete.type_name, delete.field_name));
             }
             for delete in &plan.deleted_object_types {
-                match resource_types.delete(delete.type_id).await {
+                match resource_types.delete(api_id(delete.type_id)?).await {
                     Ok(_) => {}
                     Err(err) if is_404_error(&err) => {
                         tracing::warn!(
@@ -891,7 +891,7 @@ impl NetBoxAdapter {
                 .with_context(|| format!("resolve backend id for {}", type_name))?
         };
         let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
-        let _response = resource.patch(id, &body).await?;
+        let _response = resource.patch(api_id(id)?, &body).await?;
         Ok(id)
     }
 
@@ -904,16 +904,19 @@ impl NetBoxAdapter {
     ) -> Result<()> {
         let ids = ops
             .iter()
-            .map(|op| match op {
-                Op::Delete {
-                    backend_id: Some(BackendId::Int(id)),
-                    ..
-                } => Some(BulkDelete::new(*id)),
-                Op::Delete { uid, .. } => resolved.get(uid).copied().map(BulkDelete::new),
-                _ => None,
+            .map(|op| {
+                let id = match op {
+                    Op::Delete {
+                        backend_id: Some(BackendId::Int(id)),
+                        ..
+                    } => Some(*id),
+                    Op::Delete { uid, .. } => resolved.get(uid).copied(),
+                    _ => None,
+                }
+                .ok_or_else(|| anyhow!("a delete in the batch has no known backend id"))?;
+                Ok(BulkDelete::new(api_id(id)?))
             })
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| anyhow!("a delete in the batch has no known backend id"))?;
+            .collect::<Result<Vec<_>>>()?;
         let type_name = ops[0].type_name();
         let info = registry
             .info_for(type_name)
@@ -965,7 +968,7 @@ impl NetBoxAdapter {
             .info_for(type_name)
             .ok_or_else(|| anyhow!("unsupported type {}", type_name))?;
         let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
-        match resource.bulk_delete(&[BulkDelete::new(id)]).await {
+        match resource.bulk_delete(&[BulkDelete::new(api_id(id)?)]).await {
             Ok(_) => {}
             Err(err) if is_404_error(&err) => {
                 tracing::warn!(type_name = %type_name, "object already deleted");
@@ -1159,7 +1162,7 @@ impl NetBoxAdapter {
                 let mut choices = existing.extra_choices.clone();
                 choices.extend(set.missing.iter().map(|value| choice_entry(value)));
                 resource
-                    .patch(existing.id, &json!({ "extra_choices": choices }))
+                    .patch(api_id(existing.id)?, &json!({ "extra_choices": choices }))
                     .await
                     .with_context(|| format!("adding choices to choice set {}", set.name))?;
             }
@@ -1763,6 +1766,11 @@ fn normalize_value(
         }
         other => other,
     }
+}
+
+/// netbox's client takes ids as `i64`; alembic keeps them as `u64`.
+fn api_id(id: u64) -> Result<i64> {
+    i64::try_from(id).map_err(|_| anyhow!("backend id {id} is out of netbox's range"))
 }
 
 fn as_u64(value: &Value) -> Option<u64> {

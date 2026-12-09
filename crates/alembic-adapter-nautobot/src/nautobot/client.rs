@@ -45,7 +45,7 @@ impl NautobotClient {
     }
 
     pub(super) fn resource<T: DeserializeOwned>(&self, endpoint: String) -> nautobot::Resource<T> {
-        nautobot::Resource::new(self.client.clone(), endpoint)
+        nautobot::Resource::dynamic(self.client.clone(), endpoint)
     }
 
     /// every object `resource` lists under `query`, following the `next` link
