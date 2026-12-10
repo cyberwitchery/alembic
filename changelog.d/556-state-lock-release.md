@@ -1,0 +1,1 @@
+- `alembic-engine`: a local state store frees its lock when it is dropped, even while a child process the caller spawned meanwhile has not started yet, so a load right after no longer fails with "another alembic run holds the state lock" (#556)
