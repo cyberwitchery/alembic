@@ -1,4 +1,7 @@
 //! engine orchestration: load, validate, plan, apply.
+//!
+//! [`run_plan`] and [`run_apply`] are the engine side of `alembic plan` and
+//! `alembic apply`: every plan field set, every apply guard run.
 
 mod adapter_ops;
 mod apply_retry;
@@ -50,8 +53,7 @@ pub use inflect::pluralize;
 pub use input_error::InputError;
 pub use loader::{load_inventory, load_inventory_unvalidated};
 pub use pipeline::{
-    guard_drift_report, guard_observation, guard_schema_deletes, guard_schema_provisioning,
-    guard_unprovisioned_schema,
+    guard_drift_report, guard_observation, guard_schema_provisioning, guard_unprovisioned_schema,
 };
 pub use plan_view::render_plan;
 pub use planner::{select_ops, sort_ops_for_apply};
@@ -62,7 +64,8 @@ pub use state_location::{load_state, StateLocation, StateSettings};
 pub use transform::{compile_map, eval_map_transform, load_map_spec, MapSpec, TransformsSpec};
 pub use types::{
     Adapter, Adoption, Backend, BootstrapReport, Effects, Emitter, MatchSummary, ObservedObject,
-    ObservedState, Observer, ParsedPlan, Plan, PlanSummary, StateContext, SupersededBinding,
+    ObservedState, Observer, ParsedPlan, Plan, PlanSummary, SchemaPreview, StateContext,
+    SupersededBinding,
 };
 
 /// validate an inventory and return the report.
@@ -209,5 +212,73 @@ pub async fn apply_plan(
     allow_delete: bool,
     provision: bool,
 ) -> Result<ApplyReport> {
+    pipeline::apply(backend, plan, state, allow_delete, provision).await
+}
+
+/// plan as `alembic plan` does, with `schema_preview`, `effects` and the summary's
+/// `state` set. the store must answer to `context.backend`, as in [`run_apply`].
+/// `on_preview` gets the schema preview of a backend that can apply before the
+/// backend is observed; an error from it ends the run.
+pub async fn run_plan(
+    backend: &Backend,
+    inventory: &Inventory,
+    state: &mut StateStore,
+    context: StateContext,
+    detect_deletes: bool,
+    adopt_by_key: bool,
+    on_preview: impl FnOnce(SchemaPreview<'_>) -> Result<()>,
+) -> Result<(Plan, BootstrapReport)> {
+    state.ensure_backend(&context.backend)?;
+    let mut schema_preview = None;
+    if let Ok(emitter) = backend.emitter() {
+        match emitter.preview_schema(&inventory.schema).await {
+            Ok(Some(report)) => {
+                on_preview(SchemaPreview::Report(&report))?;
+                schema_preview = Some(report);
+            }
+            Ok(None) => on_preview(SchemaPreview::Unavailable)?,
+            Err(err) => on_preview(SchemaPreview::Failed(err))?,
+        }
+    }
+    let (mut plan, bootstrap) = match backend {
+        Backend::Emitter(_) => (
+            plan_write_only(inventory, state)?,
+            BootstrapReport::default(),
+        ),
+        Backend::Observer(_) | Backend::Adapter(_) => {
+            build_plan(
+                backend.observer()?,
+                inventory,
+                state,
+                detect_deletes,
+                adopt_by_key,
+            )
+            .await?
+        }
+    };
+    plan.schema_preview = schema_preview;
+    plan.effects = backend.effects();
+    if let Some(summary) = &mut plan.summary {
+        summary.state = Some(context);
+    }
+    Ok((plan, bootstrap))
+}
+
+/// apply as `alembic apply` does: the store must answer to `identity` (an empty,
+/// unstamped one takes the stamp) and the stale check runs unless `stale_check`
+/// is off, before [`apply_plan`]'s gates.
+pub async fn run_apply(
+    backend: &Backend,
+    identity: &BackendIdentity,
+    plan: &Plan,
+    state: &mut StateStore,
+    allow_delete: bool,
+    provision: bool,
+    stale_check: bool,
+) -> Result<ApplyReport> {
+    state.ensure_backend(identity)?;
+    if stale_check {
+        guard_stale_plan(backend, plan, state).await?;
+    }
     pipeline::apply(backend, plan, state, allow_delete, provision).await
 }

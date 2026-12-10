@@ -1,0 +1,1 @@
+- `alembic-engine`: `run_plan` builds a plan the way `alembic plan` does (the schema preview, `schema_preview`, `effects` and the summary's `state` set), and `run_apply` applies one behind every guard `alembic apply` runs (the backend stamp, the stale check, then the effects, delete and provision gates) (#560)
