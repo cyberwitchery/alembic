@@ -4,8 +4,18 @@ use alembic_adapter_django::emit::{run_emit, DjangoConfig};
 use alembic_adapter_sdk::BackendId;
 use alembic_core::{Inventory, Schema};
 use alembic_engine::{Effects, StateLock, StateStore};
+use clap::Parser;
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use tempfile::tempdir;
+
+/// `args` parsed the way the binary parses its own, after the program name. an
+/// argv clap refuses panics with clap's message.
+fn argv(args: &[&dyn AsRef<OsStr>]) -> Cli {
+    let argv =
+        std::iter::once(OsStr::new("alembic")).chain(args.iter().map(|arg| OsStr::new(*arg)));
+    Cli::try_parse_from(argv).unwrap_or_else(|err| panic!("{err}"))
+}
 
 fn key_str(raw: &str) -> alembic_core::Key {
     let mut map = BTreeMap::new();
@@ -371,79 +381,32 @@ fn output_path_is_the_one_place_every_write_site_is_named() {
     // it goes unchecked.
     let out = PathBuf::from("out.json");
     assert_eq!(
-        output_path(&Command::Plan {
-            file: PathBuf::from("i.yaml"),
-            output: Some(out.clone()),
-            backend: None,
-            backend_config: None,
-            dry_run: false,
-            report: false,
-            allow_delete: false,
-            no_adopt: false,
-        }),
+        output_path(&argv(&[&"plan", &"-f", &"i.yaml", &"-o", &out]).command),
         Some(out.as_path())
     );
     assert_eq!(
-        output_path(&Command::Apply {
-            plan: PathBuf::from("p.json"),
-            output: Some(out.clone()),
-            backend: None,
-            backend_config: None,
-            allow_delete: false,
-            provision: false,
-            interactive: false,
-            only: vec![],
-            only_file: None,
-            no_stale_check: false,
-        }),
+        output_path(&argv(&[&"apply", &"-p", &"p.json", &"-o", &out]).command),
         Some(out.as_path())
     );
     assert_eq!(
-        output_path(&Command::Import {
-            output: out.clone(),
-            file: PathBuf::from("i.yaml"),
-            backend: None,
-            backend_config: None,
-            stateless: false,
-        }),
+        output_path(&argv(&[&"import", &"-f", &"i.yaml", &"-o", &out]).command),
         Some(out.as_path())
     );
     assert_eq!(
-        output_path(&Command::Map {
-            action: None,
-            file: None,
-            spec: None,
-            output: Some(out.clone()),
-        }),
+        output_path(&argv(&[&"map", &"-o", &out]).command),
         Some(out.as_path())
     );
     assert_eq!(
-        output_path(&Command::Validate {
-            file: PathBuf::from("i.yaml"),
-            output: Some(out.clone()),
-        }),
+        output_path(&argv(&[&"validate", &"-f", &"i.yaml", &"-o", &out]).command),
         Some(out.as_path())
     );
     // the commands that write no file
     assert_eq!(
-        output_path(&Command::Validate {
-            file: PathBuf::from("i.yaml"),
-            output: None,
-        }),
+        output_path(&argv(&[&"validate", &"-f", &"i.yaml"]).command),
         None
     );
     assert_eq!(
-        output_path(&Command::Map {
-            action: Some(MapAction::Transform {
-                spec: PathBuf::from("s.yaml"),
-                name: "t".into(),
-                value: "1".into(),
-                args: vec![],
-            }),
-            file: None,
-            spec: None,
-            output: None,
-        }),
+        output_path(&argv(&[&"map", &"transform", &"--spec", &"s.yaml", &"t", &"1"]).command),
         None
     );
 }
@@ -521,12 +484,7 @@ objects:
     )
     .unwrap();
 
-    let cli = Cli {
-        command: Command::Validate {
-            file: inventory,
-            output: None,
-        },
-    };
+    let cli = argv(&[&"validate", &"-f", &inventory]);
     assert_eq!(
         run(
             cli,
@@ -575,12 +533,13 @@ async fn run_validate_writes_an_empty_report_when_the_inventory_validates() {
     // absent file would be indistinguishable from a crash.
     let dir = tempdir().unwrap();
     let out = dir.path().join("nested/validation.json");
-    let cli = Cli {
-        command: Command::Validate {
-            file: validate_fixture(dir.path(), ""),
-            output: Some(out.clone()),
-        },
-    };
+    let cli = argv(&[
+        &"validate",
+        &"-f",
+        &validate_fixture(dir.path(), ""),
+        &"-o",
+        &out,
+    ]);
     assert_eq!(
         run(
             cli,
@@ -606,12 +565,13 @@ async fn run_validate_writes_an_empty_report_when_the_inventory_validates() {
 async fn run_validate_writes_the_located_errors_and_still_fails() {
     let dir = tempdir().unwrap();
     let out = dir.path().join("validation.json");
-    let cli = Cli {
-        command: Command::Validate {
-            file: validate_fixture(dir.path(), "      bogus: \"nope\"\n"),
-            output: Some(out.clone()),
-        },
-    };
+    let cli = argv(&[
+        &"validate",
+        &"-f",
+        &validate_fixture(dir.path(), "      bogus: \"nope\"\n"),
+        &"-o",
+        &out,
+    ]);
     let error = run(
         cli,
         config_in(dir.path()),
@@ -690,14 +650,7 @@ rules:
     )
     .unwrap();
 
-    let cli = Cli {
-        command: Command::Map {
-            action: None,
-            file: Some(input),
-            spec: Some(spec),
-            output: Some(out.clone()),
-        },
-    };
+    let cli = argv(&[&"map", &"-f", &input, &"--spec", &spec, &"-o", &out]);
     assert_eq!(
         run(
             cli,
@@ -724,19 +677,14 @@ async fn run_map_transform_evaluates_a_transform() {
         "transforms:\n  inline: |\n    def cidr_host(v):\n        return v.split(\"/\")[0]\n",
     )
     .unwrap();
-    let cli = Cli {
-        command: Command::Map {
-            action: Some(MapAction::Transform {
-                spec,
-                name: "cidr_host".to_string(),
-                value: "\"10.0.0.1/24\"".to_string(),
-                args: vec![],
-            }),
-            file: None,
-            spec: None,
-            output: None,
-        },
-    };
+    let cli = argv(&[
+        &"map",
+        &"transform",
+        &"--spec",
+        &spec,
+        &"cidr_host",
+        &"\"10.0.0.1/24\"",
+    ]);
     assert_eq!(
         run(
             cli,
@@ -759,19 +707,7 @@ async fn run_map_transform_surfaces_fail() {
         "transforms:\n  inline: |\n    def reject(v):\n        fail(\"bad: \" + v)\n",
     )
     .unwrap();
-    let cli = Cli {
-        command: Command::Map {
-            action: Some(MapAction::Transform {
-                spec,
-                name: "reject".to_string(),
-                value: "\"x\"".to_string(),
-                args: vec![],
-            }),
-            file: None,
-            spec: None,
-            output: None,
-        },
-    };
+    let cli = argv(&[&"map", &"transform", &"--spec", &spec, &"reject", &"\"x\""]);
     let err = run(
         cli,
         config_in(dir.path()),
@@ -795,19 +731,7 @@ async fn run_map_transform_rejects_invalid_json_value() {
         "transforms:\n  inline: |\n    def f(v):\n        return v\n",
     )
     .unwrap();
-    let cli = Cli {
-        command: Command::Map {
-            action: Some(MapAction::Transform {
-                spec,
-                name: "f".to_string(),
-                value: "not-json".to_string(),
-                args: vec![],
-            }),
-            file: None,
-            spec: None,
-            output: None,
-        },
-    };
+    let cli = argv(&[&"map", &"transform", &"--spec", &spec, &"f", &"not-json"]);
     let err = run(
         cli,
         config_in(dir.path()),
@@ -825,14 +749,7 @@ async fn run_map_transform_rejects_invalid_json_value() {
 #[tokio::test]
 async fn run_map_without_flat_args_errors() {
     let dir = tempdir().unwrap();
-    let cli = Cli {
-        command: Command::Map {
-            action: None,
-            file: None,
-            spec: None,
-            output: None,
-        },
-    };
+    let cli = argv(&[&"map"]);
     let err = run(
         cli,
         config_in(dir.path()),
@@ -881,38 +798,21 @@ objects:
     let plan_path = dir.path().join("plan.json");
     std::fs::write(&plan_path, r#"{ "ops": [] }"#).unwrap();
 
-    for command in [
-        Command::Plan {
-            file: inventory,
-            output: Some(dir.path().join("out.json")),
-            backend: Some("netbox".to_string()),
-            backend_config: None,
-            dry_run: false,
-            report: false,
-            allow_delete: false,
-            no_adopt: false,
-        },
-        Command::Apply {
-            plan: plan_path,
-            output: None,
-            backend: Some("netbox".to_string()),
-            backend_config: None,
-            allow_delete: false,
-            provision: false,
-            interactive: false,
-            only: vec![],
-            only_file: None,
-            no_stale_check: false,
-        },
+    for cli in [
+        argv(&[
+            &"plan",
+            &"-f",
+            &inventory,
+            &"-o",
+            &dir.path().join("out.json"),
+            &"--backend",
+            &"netbox",
+        ]),
+        argv(&[&"apply", &"-p", &plan_path, &"--backend", &"netbox"]),
     ] {
-        let err = run(
-            Cli { command },
-            config_in(dir.path()),
-            &settings,
-            dir.path(),
-        )
-        .await
-        .unwrap_err();
+        let err = run(cli, config_in(dir.path()), &settings, dir.path())
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("missing NETBOX_URL"), "{err:#}");
     }
 }
@@ -943,20 +843,14 @@ async fn run_apply_interactive_delete_requires_allow_delete() {
 
     // django is write-only, so it passes the capability gate and reaches the
     // delete gate; a read-only backend fails earlier
-    let cli = Cli {
-        command: Command::Apply {
-            plan: plan_path,
-            output: None,
-            backend: Some("django".to_string()),
-            backend_config: None,
-            allow_delete: false,
-            provision: false,
-            interactive: true,
-            only: vec![],
-            only_file: None,
-            no_stale_check: false,
-        },
-    };
+    let cli = argv(&[
+        &"apply",
+        &"-p",
+        &plan_path,
+        &"--backend",
+        &"django",
+        &"--interactive",
+    ]);
     let err = run(cli, config_in(dir.path()), &settings, dir.path())
         .await
         .unwrap_err();
@@ -976,20 +870,12 @@ async fn run_apply_read_only_backend_fails_before_prompting() {
     let missing_plan = dir.path().join("does-not-exist.json");
 
     for interactive in [true, false] {
-        let cli = Cli {
-            command: Command::Apply {
-                plan: missing_plan.clone(),
-                output: None,
-                backend: Some("peeringdb".to_string()),
-                backend_config: None,
-                allow_delete: false,
-                provision: false,
-                interactive,
-                only: vec![],
-                only_file: None,
-                no_stale_check: false,
-            },
-        };
+        let mut args: Vec<&dyn AsRef<OsStr>> =
+            vec![&"apply", &"-p", &missing_plan, &"--backend", &"peeringdb"];
+        if interactive {
+            args.push(&"--interactive");
+        }
+        let cli = argv(&args);
         let err = run(cli, config_in(dir.path()), &settings, dir.path())
             .await
             .unwrap_err();
@@ -1110,19 +996,18 @@ async fn run_apply_refuses_a_plan_the_backend_moved_away_from() {
         ),
     )
     .unwrap();
-    let apply = |no_stale_check: bool| Cli {
-        command: Command::Apply {
-            plan: plan_path.clone(),
-            output: None,
-            backend: None,
-            backend_config: Some(config_path.clone()),
-            allow_delete: false,
-            provision: false,
-            interactive: false,
-            no_stale_check,
-            only: vec![],
-            only_file: None,
-        },
+    let apply = |no_stale_check: bool| {
+        let mut args: Vec<&dyn AsRef<OsStr>> = vec![
+            &"apply",
+            &"-p",
+            &plan_path,
+            &"--backend-config",
+            &config_path,
+        ];
+        if no_stale_check {
+            args.push(&"--no-stale-check");
+        }
+        argv(&args)
     };
 
     let err = run(apply(false), config_in(dir.path()), &settings, dir.path())
@@ -1174,20 +1059,15 @@ async fn run_apply_writes_the_report_to_output() {
     let (plan_path, config_path) = generic_apply_fixture(dir.path(), &server.base_url());
     let report_path = dir.path().join("nested/report.json");
 
-    let cli = Cli {
-        command: Command::Apply {
-            plan: plan_path,
-            output: Some(report_path.clone()),
-            backend: None,
-            backend_config: Some(config_path),
-            allow_delete: false,
-            provision: false,
-            interactive: false,
-            only: vec![],
-            only_file: None,
-            no_stale_check: false,
-        },
-    };
+    let cli = argv(&[
+        &"apply",
+        &"-p",
+        &plan_path,
+        &"-o",
+        &report_path,
+        &"--backend-config",
+        &config_path,
+    ]);
     let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
     assert_eq!(result.unwrap(), ExitCode::SUCCESS);
 
@@ -1220,20 +1100,13 @@ async fn run_apply_against_an_unreachable_backend_exits_unavailable() {
     // port 1 refuses the connection; nothing was applied, so nothing resumes
     let (plan_path, config_path) = generic_apply_fixture(dir.path(), "http://127.0.0.1:1");
 
-    let cli = Cli {
-        command: Command::Apply {
-            plan: plan_path,
-            output: None,
-            backend: None,
-            backend_config: Some(config_path),
-            allow_delete: false,
-            provision: false,
-            interactive: false,
-            only: vec![],
-            only_file: None,
-            no_stale_check: false,
-        },
-    };
+    let cli = argv(&[
+        &"apply",
+        &"-p",
+        &plan_path,
+        &"--backend-config",
+        &config_path,
+    ]);
     let err = run(cli, config_in(dir.path()), &settings, dir.path())
         .await
         .unwrap_err();
@@ -1340,24 +1213,23 @@ async fn run_apply_only_applies_the_named_uids_and_reports_the_rest() {
     });
     let (plan_path, config_path) = generic_resume_fixture(dir.path(), &server.base_url());
     let report_path = dir.path().join("report.json");
-    let apply = |only: Vec<uuid::Uuid>| Cli {
-        command: Command::Apply {
-            plan: plan_path.clone(),
-            output: Some(report_path.clone()),
-            backend: None,
-            backend_config: Some(config_path.clone()),
-            allow_delete: false,
-            provision: false,
-            interactive: false,
-            only,
-            only_file: None,
-            no_stale_check: false,
-        },
+    let apply = |only: uuid::Uuid| {
+        argv(&[
+            &"apply",
+            &"-p",
+            &plan_path,
+            &"-o",
+            &report_path,
+            &"--backend-config",
+            &config_path,
+            &"--only",
+            &only.to_string(),
+        ])
     };
 
     // the device references the site the plan creates: refused before any write
     let err = run(
-        apply(vec![uuid::Uuid::from_u128(2)]),
+        apply(uuid::Uuid::from_u128(2)),
         config_in(dir.path()),
         &settings,
         dir.path(),
@@ -1373,7 +1245,7 @@ async fn run_apply_only_applies_the_named_uids_and_reports_the_rest() {
 
     assert_eq!(
         run(
-            apply(vec![uuid::Uuid::from_u128(1)]),
+            apply(uuid::Uuid::from_u128(1)),
             config_in(dir.path()),
             &settings,
             dir.path(),
@@ -1445,20 +1317,15 @@ async fn run_apply_resumes_with_the_ids_the_interrupted_run_created() {
     });
     let (plan_path, config_path) = generic_resume_fixture(dir.path(), &first.base_url());
     let result = run(
-        Cli {
-            command: Command::Apply {
-                plan: plan_path.clone(),
-                output: Some(report_path.clone()),
-                backend: None,
-                backend_config: Some(config_path),
-                allow_delete: false,
-                provision: false,
-                interactive: false,
-                only: vec![],
-                only_file: None,
-                no_stale_check: false,
-            },
-        },
+        argv(&[
+            &"apply",
+            &"-p",
+            &plan_path,
+            &"-o",
+            &report_path,
+            &"--backend-config",
+            &config_path,
+        ]),
         config_in(dir.path()),
         &settings,
         dir.path(),
@@ -1484,20 +1351,15 @@ async fn run_apply_resumes_with_the_ids_the_interrupted_run_created() {
     });
     let (plan_path, config_path) = generic_resume_fixture(dir.path(), &second.base_url());
     let result = run(
-        Cli {
-            command: Command::Apply {
-                plan: plan_path,
-                output: Some(report_path.clone()),
-                backend: None,
-                backend_config: Some(config_path),
-                allow_delete: false,
-                provision: false,
-                interactive: false,
-                only: vec![],
-                only_file: None,
-                no_stale_check: false,
-            },
-        },
+        argv(&[
+            &"apply",
+            &"-p",
+            &plan_path,
+            &"-o",
+            &report_path,
+            &"--backend-config",
+            &config_path,
+        ]),
         config_in(dir.path()),
         &settings,
         dir.path(),
@@ -1555,20 +1417,15 @@ async fn run_apply_rejects_a_bad_output_path_before_touching_the_backend() {
     let blocker = dir.path().join("blocker");
     std::fs::write(&blocker, "").unwrap();
 
-    let cli = Cli {
-        command: Command::Apply {
-            plan: plan_path,
-            output: Some(blocker.join("report.json")),
-            backend: None,
-            backend_config: Some(config_path),
-            allow_delete: false,
-            provision: false,
-            interactive: false,
-            only: vec![],
-            only_file: None,
-            no_stale_check: false,
-        },
-    };
+    let cli = argv(&[
+        &"apply",
+        &"-p",
+        &plan_path,
+        &"-o",
+        &blocker.join("report.json"),
+        &"--backend-config",
+        &config_path,
+    ]);
     let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
 
     result.expect_err("a bad -o must fail the run");
@@ -1596,20 +1453,15 @@ async fn run_apply_writes_no_report_when_the_apply_fails() {
     let (plan_path, config_path) = generic_apply_fixture(dir.path(), &server.base_url());
     let report_path = dir.path().join("report.json");
 
-    let cli = Cli {
-        command: Command::Apply {
-            plan: plan_path,
-            output: Some(report_path.clone()),
-            backend: None,
-            backend_config: Some(config_path),
-            allow_delete: false,
-            provision: false,
-            interactive: false,
-            only: vec![],
-            only_file: None,
-            no_stale_check: false,
-        },
-    };
+    let cli = argv(&[
+        &"apply",
+        &"-p",
+        &plan_path,
+        &"-o",
+        &report_path,
+        &"--backend-config",
+        &config_path,
+    ]);
     let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
 
     result.expect_err("a failing apply must not report success");
@@ -1728,18 +1580,15 @@ objects:
     )
     .unwrap();
 
-    let cli = Cli {
-        command: Command::Plan {
-            file: inventory,
-            output: Some(out.clone()),
-            backend: None,
-            backend_config: Some(config),
-            dry_run: false,
-            report: false,
-            allow_delete: false,
-            no_adopt: false,
-        },
-    };
+    let cli = argv(&[
+        &"plan",
+        &"-f",
+        &inventory,
+        &"-o",
+        &out,
+        &"--backend-config",
+        &config,
+    ]);
     assert_eq!(
         run(cli, config_in(dir.path()), &settings, dir.path())
             .await
@@ -1792,13 +1641,13 @@ async fn two_concurrent_report_runs_both_succeed() {
     let reader = StateStore::load_with(&state_path, StateLock::Shared).unwrap();
     let (first, second) = tokio::join!(
         run(
-            report_cli(inventory.clone(), config.clone()),
+            report_cli(&inventory, &config),
             config_in(dir.path()),
             &settings,
             dir.path()
         ),
         run(
-            report_cli(inventory, config),
+            report_cli(&inventory, &config),
             config_in(dir.path()),
             &settings,
             dir.path()
@@ -1835,18 +1684,15 @@ async fn a_saving_plan_run_is_refused_while_a_report_runs() {
 
     // the reader stands in for a running drift report.
     let reader = StateStore::load_with(&state_path, StateLock::Shared).unwrap();
-    let saving = Cli {
-        command: Command::Plan {
-            file: inventory.clone(),
-            output: Some(dir.path().join("plan.json")),
-            backend: None,
-            backend_config: Some(config.clone()),
-            dry_run: false,
-            report: false,
-            allow_delete: false,
-            no_adopt: false,
-        },
-    };
+    let saving = argv(&[
+        &"plan",
+        &"-f",
+        &inventory,
+        &"-o",
+        &dir.path().join("plan.json"),
+        &"--backend-config",
+        &config,
+    ]);
     let refused = run(saving, config_in(dir.path()), &settings, dir.path()).await;
     drop(reader);
 
@@ -1882,19 +1728,15 @@ objects:
     .unwrap();
 }
 
-fn report_cli(file: PathBuf, config: PathBuf) -> Cli {
-    Cli {
-        command: Command::Plan {
-            file,
-            output: None,
-            backend: None,
-            backend_config: Some(config),
-            dry_run: false,
-            report: true,
-            allow_delete: false,
-            no_adopt: false,
-        },
-    }
+fn report_cli(file: &Path, config: &Path) -> Cli {
+    argv(&[
+        &"plan",
+        &"-f",
+        &file,
+        &"--backend-config",
+        &config,
+        &"--report",
+    ])
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1940,18 +1782,16 @@ objects:
     )
     .unwrap();
 
-    let cli = Cli {
-        command: Command::Plan {
-            file: inventory,
-            output: Some(out.clone()),
-            backend: None,
-            backend_config: Some(config),
-            dry_run: false,
-            report: true,
-            allow_delete: false,
-            no_adopt: false,
-        },
-    };
+    let cli = argv(&[
+        &"plan",
+        &"-f",
+        &inventory,
+        &"-o",
+        &out,
+        &"--backend-config",
+        &config,
+        &"--report",
+    ]);
     let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
     assert_eq!(result.unwrap(), ExitCode::from(2));
 
@@ -2035,18 +1875,16 @@ objects:
     )
     .unwrap();
 
-    let cli = Cli {
-        command: Command::Plan {
-            file: inventory,
-            output: Some(out.clone()),
-            backend: None,
-            backend_config: Some(config),
-            dry_run: false,
-            report: true,
-            allow_delete: false,
-            no_adopt: false,
-        },
-    };
+    let cli = argv(&[
+        &"plan",
+        &"-f",
+        &inventory,
+        &"-o",
+        &out,
+        &"--backend-config",
+        &config,
+        &"--report",
+    ]);
     let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
     assert_eq!(result.unwrap(), ExitCode::from(2));
 
@@ -2082,18 +1920,18 @@ async fn run_plan_report_carries_an_empty_schema_preview_for_a_backend_that_prov
     )
     .unwrap();
 
-    let cli = Cli {
-        command: Command::Plan {
-            file: inventory,
-            output: Some(out.clone()),
-            backend: Some("external".to_string()),
-            backend_config: Some(config),
-            dry_run: false,
-            report: true,
-            allow_delete: false,
-            no_adopt: false,
-        },
-    };
+    let cli = argv(&[
+        &"plan",
+        &"-f",
+        &inventory,
+        &"-o",
+        &out,
+        &"--backend",
+        &"external",
+        &"--backend-config",
+        &config,
+        &"--report",
+    ]);
     let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
     assert_eq!(result.unwrap(), ExitCode::SUCCESS);
 
@@ -2142,18 +1980,16 @@ async fn run_plan_report_rejects_a_bad_output_path_before_observing() {
     let blocker = dir.path().join("blocker");
     std::fs::write(&blocker, "").unwrap();
 
-    let cli = Cli {
-        command: Command::Plan {
-            file: inventory,
-            output: Some(blocker.join("drift.json")),
-            backend: None,
-            backend_config: Some(config),
-            dry_run: false,
-            report: true,
-            allow_delete: false,
-            no_adopt: false,
-        },
-    };
+    let cli = argv(&[
+        &"plan",
+        &"-f",
+        &inventory,
+        &"-o",
+        &blocker.join("drift.json"),
+        &"--backend-config",
+        &config,
+        &"--report",
+    ]);
     let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
 
     let err = result.expect_err("a bad -o must fail the run");
@@ -2202,18 +2038,15 @@ async fn run_plan_rejects_an_unwritable_existing_output_file_before_observing() 
     std::fs::set_permissions(&sentinel, std::fs::Permissions::from_mode(0o444)).unwrap();
     let denied = std::fs::write(&sentinel, b"y").is_err();
 
-    let cli = Cli {
-        command: Command::Plan {
-            file: inventory,
-            output: Some(target.clone()),
-            backend: None,
-            backend_config: Some(config),
-            dry_run: false,
-            report: false,
-            allow_delete: false,
-            no_adopt: false,
-        },
-    };
+    let cli = argv(&[
+        &"plan",
+        &"-f",
+        &inventory,
+        &"-o",
+        &target,
+        &"--backend-config",
+        &config,
+    ]);
     let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
     std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
 
@@ -2266,18 +2099,15 @@ async fn run_plan_rejects_an_output_path_that_is_a_directory_before_observing() 
     let target = dir.path().join("outdir");
     std::fs::create_dir(&target).unwrap();
 
-    let cli = Cli {
-        command: Command::Plan {
-            file: inventory,
-            output: Some(target),
-            backend: None,
-            backend_config: Some(config),
-            dry_run: false,
-            report: false,
-            allow_delete: false,
-            no_adopt: false,
-        },
-    };
+    let cli = argv(&[
+        &"plan",
+        &"-f",
+        &inventory,
+        &"-o",
+        &target,
+        &"--backend-config",
+        &config,
+    ]);
     let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
 
     let err = result.expect_err("a bad -o must fail the run");
@@ -2315,18 +2145,15 @@ async fn run_plan_leaves_no_output_directory_when_observing_fails() {
     .unwrap();
     let out_dir = dir.path().join("brand_new_dir");
 
-    let cli = Cli {
-        command: Command::Plan {
-            file: inventory,
-            output: Some(out_dir.join("plan.json")),
-            backend: None,
-            backend_config: Some(config),
-            dry_run: false,
-            report: false,
-            allow_delete: false,
-            no_adopt: false,
-        },
-    };
+    let cli = argv(&[
+        &"plan",
+        &"-f",
+        &inventory,
+        &"-o",
+        &out_dir.join("plan.json"),
+        &"--backend-config",
+        &config,
+    ]);
     let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
 
     result.expect_err("observing a 500 backend must fail the run");
@@ -2348,18 +2175,16 @@ async fn run_plan_report_refuses_a_write_only_backend() {
     // do first: the refusal below is the guard's, not the preflight's.
     let out = dir.path().join("nested/drift.json");
 
-    let cli = Cli {
-        command: Command::Plan {
-            file: inventory,
-            output: Some(out.clone()),
-            backend: Some("django".to_string()),
-            backend_config: None,
-            dry_run: false,
-            report: true,
-            allow_delete: false,
-            no_adopt: false,
-        },
-    };
+    let cli = argv(&[
+        &"plan",
+        &"-f",
+        &inventory,
+        &"-o",
+        &out,
+        &"--backend",
+        &"django",
+        &"--report",
+    ]);
     let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
 
     let err = result.expect_err("a write-only backend has no drift to report");
@@ -2397,18 +2222,16 @@ async fn run_plan_report_reports_an_unwritable_output_ahead_of_the_refusal() {
         return;
     }
 
-    let cli = Cli {
-        command: Command::Plan {
-            file: inventory,
-            output: Some(out.clone()),
-            backend: Some("django".to_string()),
-            backend_config: None,
-            dry_run: false,
-            report: true,
-            allow_delete: false,
-            no_adopt: false,
-        },
-    };
+    let cli = argv(&[
+        &"plan",
+        &"-f",
+        &inventory,
+        &"-o",
+        &out,
+        &"--backend",
+        &"django",
+        &"--report",
+    ]);
     let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
 
     let err = format!("{:#}", result.expect_err("an unwritable -o must fail"));
@@ -2439,18 +2262,16 @@ async fn run_plan_report_refuses_an_external_adapter_declaring_emitter() {
     )
     .unwrap();
 
-    let cli = Cli {
-        command: Command::Plan {
-            file: inventory,
-            output: None,
-            backend: Some("external".to_string()),
-            backend_config: Some(config),
-            dry_run: false,
-            report: true,
-            allow_delete: false,
-            no_adopt: false,
-        },
-    };
+    let cli = argv(&[
+        &"plan",
+        &"-f",
+        &inventory,
+        &"--backend",
+        &"external",
+        &"--backend-config",
+        &config,
+        &"--report",
+    ]);
     let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
 
     let err = result.expect_err("a declared emitter has no drift to report");
@@ -2506,38 +2327,32 @@ async fn run_refuses_to_write_an_external_adapter_declaring_observer() {
     let plan_path = dir.path().join("does-not-exist.json");
 
     let _result = run(
-        Cli {
-            command: Command::Plan {
-                file: inventory,
-                output: Some(dir.path().join("provisioned.json")),
-                backend: Some("external".to_string()),
-                backend_config: Some(config.clone()),
-                dry_run: false,
-                report: false,
-                allow_delete: false,
-                no_adopt: false,
-            },
-        },
+        argv(&[
+            &"plan",
+            &"-f",
+            &inventory,
+            &"-o",
+            &dir.path().join("provisioned.json"),
+            &"--backend",
+            &"external",
+            &"--backend-config",
+            &config,
+        ]),
         config_in(dir.path()),
         &settings,
         dir.path(),
     )
     .await;
     let applied = run(
-        Cli {
-            command: Command::Apply {
-                plan: plan_path,
-                output: None,
-                backend: Some("external".to_string()),
-                backend_config: Some(config),
-                allow_delete: false,
-                provision: false,
-                interactive: false,
-                only: vec![],
-                only_file: None,
-                no_stale_check: false,
-            },
-        },
+        argv(&[
+            &"apply",
+            &"-p",
+            &plan_path,
+            &"--backend",
+            &"external",
+            &"--backend-config",
+            &config,
+        ]),
         config_in(dir.path()),
         &settings,
         dir.path(),
@@ -2566,33 +2381,34 @@ async fn run_plan_and_import_an_external_adapter_declaring_observer() {
     let (inventory, config, log) = observer_role_fixture(dir.path());
 
     let planned = run(
-        Cli {
-            command: Command::Plan {
-                file: inventory.clone(),
-                output: Some(dir.path().join("plan.json")),
-                backend: Some("external".to_string()),
-                backend_config: Some(config.clone()),
-                dry_run: false,
-                report: false,
-                allow_delete: false,
-                no_adopt: false,
-            },
-        },
+        argv(&[
+            &"plan",
+            &"-f",
+            &inventory,
+            &"-o",
+            &dir.path().join("plan.json"),
+            &"--backend",
+            &"external",
+            &"--backend-config",
+            &config,
+        ]),
         config_in(dir.path()),
         &settings,
         dir.path(),
     )
     .await;
     let imported = run(
-        Cli {
-            command: Command::Import {
-                output: dir.path().join("observed.json"),
-                file: inventory,
-                backend: Some("external".to_string()),
-                backend_config: Some(config),
-                stateless: false,
-            },
-        },
+        argv(&[
+            &"import",
+            &"-f",
+            &inventory,
+            &"-o",
+            &dir.path().join("observed.json"),
+            &"--backend",
+            &"external",
+            &"--backend-config",
+            &config,
+        ]),
         config_in(dir.path()),
         &settings,
         dir.path(),
@@ -2707,18 +2523,17 @@ async fn run_plan_adopts_a_backend_whose_keys_hold_refs() {
     let out = dir.path().join("plan.json");
 
     let planned = run(
-        Cli {
-            command: Command::Plan {
-                file: inventory,
-                output: Some(out.clone()),
-                backend: Some("external".to_string()),
-                backend_config: Some(config),
-                dry_run: false,
-                report: false,
-                allow_delete: false,
-                no_adopt: false,
-            },
-        },
+        argv(&[
+            &"plan",
+            &"-f",
+            &inventory,
+            &"-o",
+            &out,
+            &"--backend",
+            &"external",
+            &"--backend-config",
+            &config,
+        ]),
         config_in(dir.path()),
         &settings,
         dir.path(),
@@ -2757,18 +2572,17 @@ async fn run_plan_refuses_an_adapter_that_reports_refs_as_backend_ids() {
     let out = dir.path().join("plan.json");
 
     let planned = run(
-        Cli {
-            command: Command::Plan {
-                file: inventory,
-                output: Some(out.clone()),
-                backend: Some("external".to_string()),
-                backend_config: Some(config),
-                dry_run: false,
-                report: false,
-                allow_delete: false,
-                no_adopt: false,
-            },
-        },
+        argv(&[
+            &"plan",
+            &"-f",
+            &inventory,
+            &"-o",
+            &out,
+            &"--backend",
+            &"external",
+            &"--backend-config",
+            &config,
+        ]),
         config_in(dir.path()),
         &settings,
         dir.path(),
@@ -2815,18 +2629,19 @@ async fn planned(
     let state_path = dir.join(".alembic").join("state.json");
     let settings = local_state(&state_path);
     let out = dir.join("plan.json");
-    let cli = Cli {
-        command: Command::Plan {
-            file: inventory,
-            output: Some(out.clone()),
-            backend: Some(backend.to_string()),
-            backend_config,
-            dry_run: false,
-            report: false,
-            allow_delete: false,
-            no_adopt: false,
-        },
-    };
+    let mut args: Vec<&dyn AsRef<OsStr>> = vec![
+        &"plan",
+        &"-f",
+        &inventory,
+        &"-o",
+        &out,
+        &"--backend",
+        &backend,
+    ];
+    if let Some(config) = &backend_config {
+        args.extend([&"--backend-config" as &dyn AsRef<OsStr>, config]);
+    }
+    let cli = argv(&args);
     assert_eq!(
         run(cli, config_in(dir), &settings, dir).await.unwrap(),
         ExitCode::SUCCESS
@@ -3170,20 +2985,16 @@ async fn run_apply_provision_fails_closed_on_preview_error() {
     )
     .unwrap();
 
-    let cli = Cli {
-        command: Command::Apply {
-            plan: plan_path,
-            output: None,
-            backend: Some("external".to_string()),
-            backend_config: Some(config_path),
-            allow_delete: false,
-            provision: true,
-            interactive: false,
-            only: vec![],
-            only_file: None,
-            no_stale_check: false,
-        },
-    };
+    let cli = argv(&[
+        &"apply",
+        &"-p",
+        &plan_path,
+        &"--backend",
+        &"external",
+        &"--backend-config",
+        &config_path,
+        &"--provision",
+    ]);
     let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
 
     let err = result.expect_err("a preview error must abort provisioning, not fall through");
@@ -3213,18 +3024,17 @@ async fn run_apply_interactive_refuses_unprovisioned_schema_before_prompting() {
     )
     .unwrap();
 
-    let plan = Cli {
-        command: Command::Plan {
-            file: inventory,
-            output: Some(plan_path.clone()),
-            backend: Some("external".to_string()),
-            backend_config: Some(config_path.clone()),
-            dry_run: false,
-            report: false,
-            allow_delete: false,
-            no_adopt: false,
-        },
-    };
+    let plan = argv(&[
+        &"plan",
+        &"-f",
+        &inventory,
+        &"-o",
+        &plan_path,
+        &"--backend",
+        &"external",
+        &"--backend-config",
+        &config_path,
+    ]);
     assert_eq!(
         run(plan, config_in(dir.path()), &settings, dir.path())
             .await
@@ -3232,20 +3042,16 @@ async fn run_apply_interactive_refuses_unprovisioned_schema_before_prompting() {
         ExitCode::SUCCESS
     );
 
-    let apply = Cli {
-        command: Command::Apply {
-            plan: plan_path,
-            output: None,
-            backend: Some("external".to_string()),
-            backend_config: Some(config_path),
-            allow_delete: false,
-            provision: false,
-            interactive: true,
-            only: vec![],
-            only_file: None,
-            no_stale_check: false,
-        },
-    };
+    let apply = argv(&[
+        &"apply",
+        &"-p",
+        &plan_path,
+        &"--backend",
+        &"external",
+        &"--backend-config",
+        &config_path,
+        &"--interactive",
+    ]);
     let err = run(apply, config_in(dir.path()), &settings, dir.path())
         .await
         .unwrap_err();
@@ -3277,18 +3083,17 @@ async fn run_plan_previews_schema_over_a_write_only_backend() {
     )
     .unwrap();
 
-    let cli = Cli {
-        command: Command::Plan {
-            file: inventory,
-            output: Some(out_path.clone()),
-            backend: Some("external".to_string()),
-            backend_config: Some(config_path),
-            dry_run: false,
-            report: false,
-            allow_delete: false,
-            no_adopt: false,
-        },
-    };
+    let cli = argv(&[
+        &"plan",
+        &"-f",
+        &inventory,
+        &"-o",
+        &out_path,
+        &"--backend",
+        &"external",
+        &"--backend-config",
+        &config_path,
+    ]);
     let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
     assert_eq!(
         result.expect("plan over a write-only backend still plans"),
@@ -3372,38 +3177,32 @@ async fn run_applies_a_converged_hand_written_adapter_that_omits_applied() {
         for round in 0..2 {
             let plan_path = dir.path().join(format!("plan-{round}.json"));
             let planned = run(
-                Cli {
-                    command: Command::Plan {
-                        file: inventory.clone(),
-                        output: Some(plan_path.clone()),
-                        backend: Some("external".to_string()),
-                        backend_config: Some(config.clone()),
-                        dry_run: false,
-                        report: false,
-                        allow_delete: false,
-                        no_adopt: false,
-                    },
-                },
+                argv(&[
+                    &"plan",
+                    &"-f",
+                    &inventory,
+                    &"-o",
+                    &plan_path,
+                    &"--backend",
+                    &"external",
+                    &"--backend-config",
+                    &config,
+                ]),
                 config_in(dir.path()),
                 &settings,
                 dir.path(),
             )
             .await;
             let applied = run(
-                Cli {
-                    command: Command::Apply {
-                        plan: plan_path.clone(),
-                        output: None,
-                        backend: Some("external".to_string()),
-                        backend_config: Some(config.clone()),
-                        allow_delete: false,
-                        provision: false,
-                        interactive: false,
-                        only: vec![],
-                        only_file: None,
-                        no_stale_check: false,
-                    },
-                },
+                argv(&[
+                    &"apply",
+                    &"-p",
+                    &plan_path,
+                    &"--backend",
+                    &"external",
+                    &"--backend-config",
+                    &config,
+                ]),
                 config_in(dir.path()),
                 &settings,
                 dir.path(),
@@ -3466,15 +3265,7 @@ async fn run_skill_install_writes_the_skill_under_the_given_root() {
     let dir = tempdir().unwrap();
     let root = dir.path().join("skills");
 
-    let cli = Cli {
-        command: Command::Skill {
-            action: SkillAction::Install {
-                name: Some("alembic".to_string()),
-                dir: root.clone(),
-                force: false,
-            },
-        },
-    };
+    let cli = argv(&[&"skill", &"install", &"alembic", &"--dir", &root]);
     assert_eq!(
         run(
             cli,
@@ -3507,15 +3298,13 @@ async fn run_skill_install_touches_no_state() {
     let state_path = dir.path().join(".alembic").join("state.json");
     let settings = local_state(&state_path);
 
-    let cli = Cli {
-        command: Command::Skill {
-            action: SkillAction::Install {
-                name: Some("alembic".to_string()),
-                dir: dir.path().join("skills"),
-                force: false,
-            },
-        },
-    };
+    let cli = argv(&[
+        &"skill",
+        &"install",
+        &"alembic",
+        &"--dir",
+        &dir.path().join("skills"),
+    ]);
     assert_eq!(
         run(cli, config_in(dir.path()), &settings, dir.path())
             .await
@@ -3535,17 +3324,13 @@ async fn run_skill_show_and_list_write_no_files() {
     let _cwd = CwdGuard::acquire_async().await;
     std::env::set_current_dir(dir.path()).unwrap();
 
-    for action in [
-        SkillAction::List,
-        SkillAction::Show {
-            name: Some("alembic".to_string()),
-        },
+    for cli in [
+        argv(&[&"skill", &"list"]),
+        argv(&[&"skill", &"show", &"alembic"]),
     ] {
         assert_eq!(
             run(
-                Cli {
-                    command: Command::Skill { action },
-                },
+                cli,
                 config_in(dir.path()),
                 &StateSettings::default(),
                 dir.path(),
@@ -3626,9 +3411,7 @@ async fn run_completion_writes_no_files() {
 
     assert_eq!(
         run(
-            Cli {
-                command: Command::Completion { shell: Shell::Zsh },
-            },
+            argv(&[&"completion", &"zsh"]),
             config_in(dir.path()),
             &StateSettings::default(),
             dir.path(),
