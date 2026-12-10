@@ -1,4 +1,6 @@
+use super::config::AppConfig;
 use super::Runner;
+use alembic_engine::StateSettings;
 use anyhow::Result;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -132,64 +134,27 @@ objects:
     inventory
 }
 
-/// serializes tests that read or mutate the process environment. it is a
-/// `tokio::sync::Mutex` (acquired through [`EnvVarGuard`]) so the async
-/// full-path tests can hold the guard across `.await` without tripping
-/// `clippy::await_holding_lock`.
-pub(crate) fn env_lock() -> &'static tokio::sync::Mutex<()> {
-    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+/// what `ALEMBIC_STATE_BACKEND=local` and `ALEMBIC_STATE_PATH=<path>` give, read
+/// without the process environment.
+pub(crate) fn local_state(path: &Path) -> StateSettings {
+    StateSettings::from_lookup(|name| match name {
+        "ALEMBIC_STATE_BACKEND" => Some("local".to_string()),
+        "ALEMBIC_STATE_PATH" => Some(path.to_str().unwrap().to_string()),
+        _ => None,
+    })
+}
+
+/// a config with its plugins dir inside `dir`, so a test reads no `alembic.yaml`
+/// from the cwd and no `ALEMBIC_PLUGINS_DIR`.
+pub(crate) fn config_in(dir: &Path) -> AppConfig {
+    AppConfig {
+        plugins_dir: dir.join("plugins"),
+    }
 }
 
 pub(crate) fn cwd_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
-}
-
-/// RAII guard that pins a set of environment variables for the lifetime of a
-/// test, restoring their prior values on drop.
-///
-/// construction takes [`env_lock`], so the async full-path tests that set and
-/// resolve a state backend serialize on one lock and never race on the process
-/// environment. acquire it with [`EnvVarGuard::acquire_async`].
-///
-/// each override is `(name, value)`: `Some(v)` sets the variable to `v` and
-/// `None` removes it. the prior value of every named variable is restored when
-/// the guard drops, even on panic.
-pub(crate) struct EnvVarGuard {
-    _lock: tokio::sync::MutexGuard<'static, ()>,
-    saved: Vec<(String, Option<String>)>,
-}
-
-impl EnvVarGuard {
-    /// acquire the env lock from an async context (for `#[tokio::test]` tests)
-    /// and apply `overrides`. the async-aware guard is safe to hold across
-    /// `.await`, unlike a `std::sync::MutexGuard`.
-    pub(crate) async fn acquire_async(overrides: &[(&str, Option<&str>)]) -> Self {
-        let lock = env_lock().lock().await;
-        let mut saved = Vec::with_capacity(overrides.len());
-        for (name, value) in overrides {
-            saved.push(((*name).to_string(), std::env::var(name).ok()));
-            match value {
-                Some(value) => std::env::set_var(name, value),
-                None => std::env::remove_var(name),
-            }
-        }
-        Self { _lock: lock, saved }
-    }
-}
-
-impl Drop for EnvVarGuard {
-    fn drop(&mut self) {
-        // restore in reverse insertion order so a name listed twice still ends
-        // up with its original value.
-        for (name, value) in self.saved.iter().rev() {
-            match value {
-                Some(value) => std::env::set_var(name, value),
-                None => std::env::remove_var(name),
-            }
-        }
-    }
 }
 
 /// RAII guard that pins the process working directory for the lifetime of a

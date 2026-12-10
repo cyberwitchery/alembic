@@ -11,7 +11,7 @@ use alembic_adapter_registry::{create_backend, Plugin};
 use alembic_engine::{
     guard_drift_report, guard_unprovisioned_schema, load_inventory, load_inventory_unvalidated,
     render_plan, run_apply, run_plan, select_ops, DriftReport, InputError, Plan, SchemaPreview,
-    StateLock, StateStore,
+    StateLock, StateSettings, StateStore,
 };
 use anyhow::{anyhow, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
@@ -353,7 +353,14 @@ fn output_path(command: &Command) -> Option<&Path> {
     }
 }
 
-pub(crate) async fn run(cli: Cli, config: AppConfig) -> Result<ExitCode> {
+/// run one command. state is wherever `settings` puts it, with `.alembic/` under
+/// `root`.
+pub(crate) async fn run(
+    cli: Cli,
+    config: AppConfig,
+    settings: &StateSettings,
+    root: &Path,
+) -> Result<ExitCode> {
     // before anything expensive: a command that writes an output file pays for a
     // load, a backend observation or an apply first, so a bad -o must not surface
     // at the write. the write path recreates what the probe removed.
@@ -395,9 +402,13 @@ pub(crate) async fn run(cli: Cli, config: AppConfig) -> Result<ExitCode> {
             let plugins = search_for_plugins(&config)?;
             let (backend, backend_identity) =
                 create_backend(&plugins, backend.as_deref(), backend_config)?;
-            let (mut state, state_context) =
-                load_state_with_context(state_lock_for_plan(report, dry_run), &backend_identity)
-                    .await?;
+            let (mut state, state_context) = load_state_with_context(
+                settings,
+                root,
+                state_lock_for_plan(report, dry_run),
+                &backend_identity,
+            )
+            .await?;
             print_state_context(&state_context);
             // a drift report asserts what the backend holds; one that observes
             // nothing would report every declared object absent, so refuse it
@@ -472,7 +483,8 @@ pub(crate) async fn run(cli: Cli, config: AppConfig) -> Result<ExitCode> {
             let (backend, backend_identity) =
                 create_backend(&plugins, backend.as_deref(), backend_config)?;
             let (mut state, state_context) =
-                load_state_with_context(StateLock::Exclusive, &backend_identity).await?;
+                load_state_with_context(settings, root, StateLock::Exclusive, &backend_identity)
+                    .await?;
             print_state_context(&state_context);
             // reject a backend that cannot apply before reading the plan or prompting
             backend.emitter()?;
@@ -627,7 +639,7 @@ pub(crate) async fn run(cli: Cli, config: AppConfig) -> Result<ExitCode> {
             let state = if stateless {
                 StateStore::new(None, StateData::default())
             } else {
-                load_state(StateLock::Shared, &backend_identity).await?
+                load_state(settings, root, StateLock::Shared, &backend_identity).await?
             };
             let types: Vec<TypeName> = inventory.schema.types.keys().map(TypeName::new).collect();
             let report = alembic_engine::import_inventory(
