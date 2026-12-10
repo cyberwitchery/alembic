@@ -102,7 +102,20 @@ pub struct StateStore {
     // run that will not save, exclusive otherwise. released when the last clone of
     // the store drops. `None` for the postgres backend (it has its own optimistic
     // lock) and for in-memory stores.
-    lock: Option<Arc<File>>,
+    lock: Option<Arc<LockFile>>,
+}
+
+// the open state lock file. dropping it unlocks rather than leaving that to the
+// close: a child process spawned meanwhile shares the open file until it execs,
+// and the lock holds until every handle on that file is closed.
+#[derive(Debug)]
+struct LockFile(File);
+
+impl Drop for LockFile {
+    fn drop(&mut self) {
+        // on error the close that follows still frees the lock once no child shares it.
+        let _ = self.0.unlock();
+    }
 }
 
 impl StateStore {
@@ -373,7 +386,7 @@ impl StateStore {
 /// `<path>.lock` file (created if missing) and is released when the returned
 /// handle, and every clone of the owning store, is dropped or the process exits.
 /// errors if another run holds an incompatible lock.
-fn acquire_state_lock(path: &Path, mode: StateLock) -> Result<Arc<File>> {
+fn acquire_state_lock(path: &Path, mode: StateLock) -> Result<Arc<LockFile>> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
@@ -396,7 +409,7 @@ fn acquire_state_lock(path: &Path, mode: StateLock) -> Result<Arc<File>> {
         StateLock::Shared => file.try_lock_shared(),
     };
     match taken {
-        Ok(()) => Ok(Arc::new(file)),
+        Ok(()) => Ok(Arc::new(LockFile(file))),
         Err(TryLockError::WouldBlock) => Err(anyhow!(
             "another alembic run holds the state lock at {}; wait for it to finish",
             lock_path.display()
@@ -849,6 +862,26 @@ mod tests {
         // once the first store drops, the lock releases and a later run can load.
         drop(first);
         StateStore::load(&path).expect("lock should be free after the holder drops");
+    }
+
+    #[test]
+    fn state_lock_releases_on_drop_while_a_spawned_child_shares_the_lock_file() {
+        // a child process spawned while the store is alive shares its open lock file
+        // until it execs. a duplicate handle stands in for that child.
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("state.json");
+
+        let first = StateStore::load(&path).expect("first load acquires the lock");
+        let child = first
+            .lock
+            .as_ref()
+            .expect("a local store holds its lock")
+            .0
+            .try_clone()
+            .unwrap();
+        drop(first);
+        StateStore::load(&path).expect("lock should be free once the store drops");
+        drop(child);
     }
 
     #[test]

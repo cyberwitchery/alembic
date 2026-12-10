@@ -528,7 +528,14 @@ objects:
         },
     };
     assert_eq!(
-        run(cli, AppConfig::load().unwrap()).await.unwrap(),
+        run(
+            cli,
+            config_in(dir.path()),
+            &StateSettings::default(),
+            dir.path()
+        )
+        .await
+        .unwrap(),
         ExitCode::SUCCESS
     );
 }
@@ -575,7 +582,14 @@ async fn run_validate_writes_an_empty_report_when_the_inventory_validates() {
         },
     };
     assert_eq!(
-        run(cli, AppConfig::load().unwrap()).await.unwrap(),
+        run(
+            cli,
+            config_in(dir.path()),
+            &StateSettings::default(),
+            dir.path()
+        )
+        .await
+        .unwrap(),
         ExitCode::SUCCESS
     );
 
@@ -598,7 +612,14 @@ async fn run_validate_writes_the_located_errors_and_still_fails() {
             output: Some(out.clone()),
         },
     };
-    let error = run(cli, AppConfig::load().unwrap()).await.unwrap_err();
+    let error = run(
+        cli,
+        config_in(dir.path()),
+        &StateSettings::default(),
+        dir.path(),
+    )
+    .await
+    .unwrap_err();
     assert!(
         error.to_string().contains("validation failed"),
         "-o must not turn a failing validation into a success: {error}"
@@ -622,7 +643,6 @@ async fn run_validate_writes_the_located_errors_and_still_fails() {
 
 #[tokio::test]
 async fn run_map_ir() {
-    let _cwd = CwdGuard::acquire_async().await;
     let dir = tempdir().unwrap();
     let input = dir.path().join("in.json");
     let spec = dir.path().join("map.yaml");
@@ -669,7 +689,6 @@ rules:
 "#,
     )
     .unwrap();
-    std::env::set_current_dir(dir.path()).unwrap();
 
     let cli = Cli {
         command: Command::Map {
@@ -680,7 +699,14 @@ rules:
         },
     };
     assert_eq!(
-        run(cli, AppConfig::load().unwrap()).await.unwrap(),
+        run(
+            cli,
+            config_in(dir.path()),
+            &StateSettings::default(),
+            dir.path()
+        )
+        .await
+        .unwrap(),
         ExitCode::SUCCESS
     );
     let raw = std::fs::read_to_string(out).unwrap();
@@ -712,7 +738,14 @@ async fn run_map_transform_evaluates_a_transform() {
         },
     };
     assert_eq!(
-        run(cli, AppConfig::load().unwrap()).await.unwrap(),
+        run(
+            cli,
+            config_in(dir.path()),
+            &StateSettings::default(),
+            dir.path()
+        )
+        .await
+        .unwrap(),
         ExitCode::SUCCESS
     );
 }
@@ -739,7 +772,14 @@ async fn run_map_transform_surfaces_fail() {
             output: None,
         },
     };
-    let err = run(cli, AppConfig::load().unwrap()).await.unwrap_err();
+    let err = run(
+        cli,
+        config_in(dir.path()),
+        &StateSettings::default(),
+        dir.path(),
+    )
+    .await
+    .unwrap_err();
     assert!(
         err.to_string().contains("transform reject failed"),
         "{err:#}"
@@ -768,7 +808,14 @@ async fn run_map_transform_rejects_invalid_json_value() {
             output: None,
         },
     };
-    let err = run(cli, AppConfig::load().unwrap()).await.unwrap_err();
+    let err = run(
+        cli,
+        config_in(dir.path()),
+        &StateSettings::default(),
+        dir.path(),
+    )
+    .await
+    .unwrap_err();
     assert!(
         err.to_string().contains("value is not valid json"),
         "{err:#}"
@@ -777,6 +824,7 @@ async fn run_map_transform_rejects_invalid_json_value() {
 
 #[tokio::test]
 async fn run_map_without_flat_args_errors() {
+    let dir = tempdir().unwrap();
     let cli = Cli {
         command: Command::Map {
             action: None,
@@ -785,7 +833,14 @@ async fn run_map_without_flat_args_errors() {
             output: None,
         },
     };
-    let err = run(cli, AppConfig::load().unwrap()).await.unwrap_err();
+    let err = run(
+        cli,
+        config_in(dir.path()),
+        &StateSettings::default(),
+        dir.path(),
+    )
+    .await
+    .unwrap_err();
     assert!(
         err.to_string()
             .contains("alembic map requires -f, --spec, and -o"),
@@ -795,14 +850,9 @@ async fn run_map_without_flat_args_errors() {
 
 #[tokio::test]
 async fn run_plan_and_apply_missing_credentials_errors() {
-    let _cwd = CwdGuard::acquire_async().await;
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
     let inventory = dir.path().join("inventory.yaml");
     std::fs::write(
         &inventory,
@@ -830,7 +880,6 @@ objects:
     .unwrap();
     let plan_path = dir.path().join("plan.json");
     std::fs::write(&plan_path, r#"{ "ops": [] }"#).unwrap();
-    std::env::set_current_dir(dir.path()).unwrap();
 
     for command in [
         Command::Plan {
@@ -856,23 +905,23 @@ objects:
             no_stale_check: false,
         },
     ] {
-        let err = run(Cli { command }, AppConfig::load().unwrap())
-            .await
-            .unwrap_err();
+        let err = run(
+            Cli { command },
+            config_in(dir.path()),
+            &settings,
+            dir.path(),
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("missing NETBOX_URL"), "{err:#}");
     }
 }
 
 #[tokio::test]
 async fn run_apply_interactive_delete_requires_allow_delete() {
-    let _cwd = CwdGuard::acquire_async().await;
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
     let plan_path = dir.path().join("plan.json");
     let plan = Plan {
         schema: alembic_core::Schema {
@@ -891,7 +940,6 @@ async fn run_apply_interactive_delete_requires_allow_delete() {
         adopt_by_key: None,
     };
     write_plan(&plan_path, &plan).unwrap();
-    std::env::set_current_dir(dir.path()).unwrap();
 
     // django is write-only, so it passes the capability gate and reaches the
     // delete gate; a read-only backend fails earlier
@@ -909,7 +957,9 @@ async fn run_apply_interactive_delete_requires_allow_delete() {
             no_stale_check: false,
         },
     };
-    let err = run(cli, AppConfig::load().unwrap()).await.unwrap_err();
+    let err = run(cli, config_in(dir.path()), &settings, dir.path())
+        .await
+        .unwrap_err();
     assert!(err
         .to_string()
         .contains("plan contains delete operations; re-run with --allow-delete"));
@@ -920,16 +970,10 @@ async fn run_apply_read_only_backend_fails_before_prompting() {
     // the plan path is missing on purpose: the read-only error must fire before
     // read_plan (hence before the post-read_plan prompt loop) on both paths.
     // absence-of-prompt is checked out-of-process in tests/apply_capability.rs.
-    let _cwd = CwdGuard::acquire_async().await;
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
     let missing_plan = dir.path().join("does-not-exist.json");
-    std::env::set_current_dir(dir.path()).unwrap();
 
     for interactive in [true, false] {
         let cli = Cli {
@@ -946,7 +990,9 @@ async fn run_apply_read_only_backend_fails_before_prompting() {
                 no_stale_check: false,
             },
         };
-        let err = run(cli, AppConfig::load().unwrap()).await.unwrap_err();
+        let err = run(cli, config_in(dir.path()), &settings, dir.path())
+            .await
+            .unwrap_err();
         assert!(
             err.to_string()
                 .contains("backend is read-only; it cannot apply changes"),
@@ -1011,14 +1057,9 @@ types:
 async fn run_apply_refuses_a_plan_the_backend_moved_away_from() {
     use httpmock::Method::{GET, POST};
 
-    let _cwd = CwdGuard::acquire_async().await;
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
     // planned as a create of an absent site; someone made one by hand since
     let server = httpmock::MockServer::start();
     server.mock(|when, then| {
@@ -1069,7 +1110,6 @@ async fn run_apply_refuses_a_plan_the_backend_moved_away_from() {
         ),
     )
     .unwrap();
-    std::env::set_current_dir(dir.path()).unwrap();
     let apply = |no_stale_check: bool| Cli {
         command: Command::Apply {
             plan: plan_path.clone(),
@@ -1085,7 +1125,7 @@ async fn run_apply_refuses_a_plan_the_backend_moved_away_from() {
         },
     };
 
-    let err = run(apply(false), AppConfig::load().unwrap())
+    let err = run(apply(false), config_in(dir.path()), &settings, dir.path())
         .await
         .unwrap_err();
     let msg = format!("{err:#}");
@@ -1101,7 +1141,9 @@ async fn run_apply_refuses_a_plan_the_backend_moved_away_from() {
     assert_eq!(creates.calls(), 0, "nothing is written");
 
     assert_eq!(
-        run(apply(true), AppConfig::load().unwrap()).await.unwrap(),
+        run(apply(true), config_in(dir.path()), &settings, dir.path())
+            .await
+            .unwrap(),
         ExitCode::SUCCESS
     );
     assert_eq!(creates.calls(), 1);
@@ -1119,7 +1161,6 @@ fn serve_empty_listings(server: &httpmock::MockServer) {
 async fn run_apply_writes_the_report_to_output() {
     use httpmock::Method::POST;
 
-    let _cwd = CwdGuard::acquire_async().await;
     let server = httpmock::MockServer::start();
     serve_empty_listings(&server);
     server.mock(|when, then| {
@@ -1129,15 +1170,10 @@ async fn run_apply_writes_the_report_to_output() {
 
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
     let (plan_path, config_path) = generic_apply_fixture(dir.path(), &server.base_url());
     let report_path = dir.path().join("nested/report.json");
 
-    std::env::set_current_dir(dir.path()).unwrap();
     let cli = Cli {
         command: Command::Apply {
             plan: plan_path,
@@ -1152,7 +1188,7 @@ async fn run_apply_writes_the_report_to_output() {
             no_stale_check: false,
         },
     };
-    let result = run(cli, AppConfig::load().unwrap()).await;
+    let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
     assert_eq!(result.unwrap(), ExitCode::SUCCESS);
 
     let raw = std::fs::read_to_string(&report_path).unwrap();
@@ -1178,18 +1214,12 @@ async fn run_apply_writes_the_report_to_output() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn run_apply_against_an_unreachable_backend_exits_unavailable() {
-    let _cwd = CwdGuard::acquire_async().await;
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
     // port 1 refuses the connection; nothing was applied, so nothing resumes
     let (plan_path, config_path) = generic_apply_fixture(dir.path(), "http://127.0.0.1:1");
 
-    std::env::set_current_dir(dir.path()).unwrap();
     let cli = Cli {
         command: Command::Apply {
             plan: plan_path,
@@ -1204,7 +1234,9 @@ async fn run_apply_against_an_unreachable_backend_exits_unavailable() {
             no_stale_check: false,
         },
     };
-    let err = run(cli, AppConfig::load().unwrap()).await.unwrap_err();
+    let err = run(cli, config_in(dir.path()), &settings, dir.path())
+        .await
+        .unwrap_err();
     assert_eq!(exit::code_for(&err), exit::UNAVAILABLE, "{err:#}");
 }
 
@@ -1293,14 +1325,9 @@ types:
 async fn run_apply_only_applies_the_named_uids_and_reports_the_rest() {
     use httpmock::Method::POST;
 
-    let _cwd = CwdGuard::acquire_async().await;
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
     let server = httpmock::MockServer::start();
     serve_empty_listings(&server);
     let sites = server.mock(|when, then| {
@@ -1313,7 +1340,6 @@ async fn run_apply_only_applies_the_named_uids_and_reports_the_rest() {
     });
     let (plan_path, config_path) = generic_resume_fixture(dir.path(), &server.base_url());
     let report_path = dir.path().join("report.json");
-    std::env::set_current_dir(dir.path()).unwrap();
     let apply = |only: Vec<uuid::Uuid>| Cli {
         command: Command::Apply {
             plan: plan_path.clone(),
@@ -1332,7 +1358,9 @@ async fn run_apply_only_applies_the_named_uids_and_reports_the_rest() {
     // the device references the site the plan creates: refused before any write
     let err = run(
         apply(vec![uuid::Uuid::from_u128(2)]),
-        AppConfig::load().unwrap(),
+        config_in(dir.path()),
+        &settings,
+        dir.path(),
     )
     .await
     .unwrap_err();
@@ -1346,7 +1374,9 @@ async fn run_apply_only_applies_the_named_uids_and_reports_the_rest() {
     assert_eq!(
         run(
             apply(vec![uuid::Uuid::from_u128(1)]),
-            AppConfig::load().unwrap(),
+            config_in(dir.path()),
+            &settings,
+            dir.path(),
         )
         .await
         .unwrap(),
@@ -1396,14 +1426,9 @@ fn apply_only_conflicts_with_interactive() {
 async fn run_apply_resumes_with_the_ids_the_interrupted_run_created() {
     use httpmock::Method::POST;
 
-    let _cwd = CwdGuard::acquire_async().await;
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
     let report_path = dir.path().join("report.json");
 
     // run 1 creates the site and dies on the device. no state is saved: apply only
@@ -1419,7 +1444,6 @@ async fn run_apply_resumes_with_the_ids_the_interrupted_run_created() {
         then.status(500);
     });
     let (plan_path, config_path) = generic_resume_fixture(dir.path(), &first.base_url());
-    std::env::set_current_dir(dir.path()).unwrap();
     let result = run(
         Cli {
             command: Command::Apply {
@@ -1435,7 +1459,9 @@ async fn run_apply_resumes_with_the_ids_the_interrupted_run_created() {
                 no_stale_check: false,
             },
         },
-        AppConfig::load().unwrap(),
+        config_in(dir.path()),
+        &settings,
+        dir.path(),
     )
     .await;
     let err = result.expect_err("the device create fails");
@@ -1457,7 +1483,6 @@ async fn run_apply_resumes_with_the_ids_the_interrupted_run_created() {
         then.status(201).json_body(serde_json::json!({"id": 9}));
     });
     let (plan_path, config_path) = generic_resume_fixture(dir.path(), &second.base_url());
-    std::env::set_current_dir(dir.path()).unwrap();
     let result = run(
         Cli {
             command: Command::Apply {
@@ -1473,7 +1498,9 @@ async fn run_apply_resumes_with_the_ids_the_interrupted_run_created() {
                 no_stale_check: false,
             },
         },
-        AppConfig::load().unwrap(),
+        config_in(dir.path()),
+        &settings,
+        dir.path(),
     )
     .await;
     assert_eq!(result.unwrap(), ExitCode::SUCCESS);
@@ -1514,7 +1541,6 @@ async fn run_apply_resumes_with_the_ids_the_interrupted_run_created() {
 async fn run_apply_rejects_a_bad_output_path_before_touching_the_backend() {
     use httpmock::Method::POST;
 
-    let _cwd = CwdGuard::acquire_async().await;
     let server = httpmock::MockServer::start();
     let mock = server.mock(|when, then| {
         when.method(POST).path("/sites/");
@@ -1523,17 +1549,12 @@ async fn run_apply_rejects_a_bad_output_path_before_touching_the_backend() {
 
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
     let (plan_path, config_path) = generic_apply_fixture(dir.path(), &server.base_url());
     // the report path's parent is a file, so it can never be created
     let blocker = dir.path().join("blocker");
     std::fs::write(&blocker, "").unwrap();
 
-    std::env::set_current_dir(dir.path()).unwrap();
     let cli = Cli {
         command: Command::Apply {
             plan: plan_path,
@@ -1548,7 +1569,7 @@ async fn run_apply_rejects_a_bad_output_path_before_touching_the_backend() {
             no_stale_check: false,
         },
     };
-    let result = run(cli, AppConfig::load().unwrap()).await;
+    let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
 
     result.expect_err("a bad -o must fail the run");
     assert_eq!(
@@ -1563,7 +1584,6 @@ async fn run_apply_rejects_a_bad_output_path_before_touching_the_backend() {
 async fn run_apply_writes_no_report_when_the_apply_fails() {
     use httpmock::Method::POST;
 
-    let _cwd = CwdGuard::acquire_async().await;
     let server = httpmock::MockServer::start();
     server.mock(|when, then| {
         when.method(POST).path("/sites/");
@@ -1572,15 +1592,10 @@ async fn run_apply_writes_no_report_when_the_apply_fails() {
 
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
     let (plan_path, config_path) = generic_apply_fixture(dir.path(), &server.base_url());
     let report_path = dir.path().join("report.json");
 
-    std::env::set_current_dir(dir.path()).unwrap();
     let cli = Cli {
         command: Command::Apply {
             plan: plan_path,
@@ -1595,7 +1610,7 @@ async fn run_apply_writes_no_report_when_the_apply_fails() {
             no_stale_check: false,
         },
     };
-    let result = run(cli, AppConfig::load().unwrap()).await;
+    let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
 
     result.expect_err("a failing apply must not report success");
     assert!(
@@ -1675,15 +1690,10 @@ fn nautobot_plan_server(device_results: serde_json::Value) -> httpmock::MockServ
 async fn run_plan_nautobot_backend() {
     use serde_json::json;
 
-    let _cwd = CwdGuard::acquire_async().await;
     let server = nautobot_plan_server(json!([]));
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
     let inventory = dir.path().join("inventory.yaml");
     let out = dir.path().join("plan.json");
     let config = dir.path().join("adapter.yaml");
@@ -1718,8 +1728,6 @@ objects:
     )
     .unwrap();
 
-    std::env::set_current_dir(dir.path()).unwrap();
-
     let cli = Cli {
         command: Command::Plan {
             file: inventory,
@@ -1733,7 +1741,9 @@ objects:
         },
     };
     assert_eq!(
-        run(cli, AppConfig::load().unwrap()).await.unwrap(),
+        run(cli, config_in(dir.path()), &settings, dir.path())
+            .await
+            .unwrap(),
         ExitCode::SUCCESS
     );
 
@@ -1761,15 +1771,10 @@ fn plan_takes_a_shared_lock_only_when_it_saves_nothing() {
 async fn two_concurrent_report_runs_both_succeed() {
     use serde_json::json;
 
-    let _cwd = CwdGuard::acquire_async().await;
     let server = nautobot_plan_server(json!([]));
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
     let inventory = dir.path().join("inventory.yaml");
     let config = dir.path().join("adapter.yaml");
     write_device_inventory(&inventory);
@@ -1782,17 +1787,22 @@ async fn two_concurrent_report_runs_both_succeed() {
     )
     .unwrap();
 
-    std::env::set_current_dir(dir.path()).unwrap();
-
     // a reader of the test's own, so the two runs overlap by construction rather
     // than by scheduling luck.
     let reader = StateStore::load_with(&state_path, StateLock::Shared).unwrap();
     let (first, second) = tokio::join!(
         run(
             report_cli(inventory.clone(), config.clone()),
-            AppConfig::load().unwrap()
+            config_in(dir.path()),
+            &settings,
+            dir.path()
         ),
-        run(report_cli(inventory, config), AppConfig::load().unwrap()),
+        run(
+            report_cli(inventory, config),
+            config_in(dir.path()),
+            &settings,
+            dir.path()
+        ),
     );
     drop(reader);
 
@@ -1807,15 +1817,10 @@ async fn two_concurrent_report_runs_both_succeed() {
 async fn a_saving_plan_run_is_refused_while_a_report_runs() {
     use serde_json::json;
 
-    let _cwd = CwdGuard::acquire_async().await;
     let server = nautobot_plan_server(json!([]));
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
     let inventory = dir.path().join("inventory.yaml");
     let config = dir.path().join("adapter.yaml");
     write_device_inventory(&inventory);
@@ -1827,8 +1832,6 @@ async fn a_saving_plan_run_is_refused_while_a_report_runs() {
         ),
     )
     .unwrap();
-
-    std::env::set_current_dir(dir.path()).unwrap();
 
     // the reader stands in for a running drift report.
     let reader = StateStore::load_with(&state_path, StateLock::Shared).unwrap();
@@ -1844,7 +1847,7 @@ async fn a_saving_plan_run_is_refused_while_a_report_runs() {
             no_adopt: false,
         },
     };
-    let refused = run(saving, AppConfig::load().unwrap()).await;
+    let refused = run(saving, config_in(dir.path()), &settings, dir.path()).await;
     drop(reader);
 
     let err = refused.expect_err("a saving run must not start under a reader");
@@ -1898,16 +1901,11 @@ fn report_cli(file: PathBuf, config: PathBuf) -> Cli {
 async fn run_plan_report_writes_the_drift_report_to_output() {
     use serde_json::json;
 
-    let _cwd = CwdGuard::acquire_async().await;
     // the backend holds leaf01, intent declares leaf02: one extra, one missing.
     let server = nautobot_plan_server(json!([{ "id": "uuid-leaf01", "name": "leaf01" }]));
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
     let inventory = dir.path().join("inventory.yaml");
     let out = dir.path().join("nested/drift.json");
     let config = dir.path().join("adapter.yaml");
@@ -1942,8 +1940,6 @@ objects:
     )
     .unwrap();
 
-    std::env::set_current_dir(dir.path()).unwrap();
-
     let cli = Cli {
         command: Command::Plan {
             file: inventory,
@@ -1956,7 +1952,7 @@ objects:
             no_adopt: false,
         },
     };
-    let result = run(cli, AppConfig::load().unwrap()).await;
+    let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
     assert_eq!(result.unwrap(), ExitCode::from(2));
 
     let drift: DriftReport = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
@@ -1977,7 +1973,6 @@ objects:
 async fn run_plan_report_carries_the_schema_preview_into_the_drift_report() {
     use serde_json::json;
 
-    let _cwd = CwdGuard::acquire_async().await;
     let server = nautobot_plan_server(json!([{ "id": "uuid-leaf01", "name": "leaf01" }]));
     // the native-field probe preview issues before deciding a declared field is
     // custom; without it the preview errors and never reaches the report.
@@ -2000,11 +1995,7 @@ async fn run_plan_report_carries_the_schema_preview_into_the_drift_report() {
     });
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
     let inventory = dir.path().join("inventory.yaml");
     let out = dir.path().join("drift.json");
     let config = dir.path().join("adapter.yaml");
@@ -2044,7 +2035,6 @@ objects:
     )
     .unwrap();
 
-    std::env::set_current_dir(dir.path()).unwrap();
     let cli = Cli {
         command: Command::Plan {
             file: inventory,
@@ -2057,7 +2047,7 @@ objects:
             no_adopt: false,
         },
     };
-    let result = run(cli, AppConfig::load().unwrap()).await;
+    let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
     assert_eq!(result.unwrap(), ExitCode::from(2));
 
     let raw = std::fs::read_to_string(&out).unwrap();
@@ -2075,14 +2065,9 @@ objects:
 async fn run_plan_report_carries_an_empty_schema_preview_for_a_backend_that_provisions_nothing() {
     // an adapter overriding neither provisioning method reports nothing to
     // provision, the same document the generic backend writes.
-    let _cwd = CwdGuard::acquire_async().await;
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
 
     let adapter = example_binary("minimal_external_adapter");
     let inventory = write_minimal_inventory(dir.path());
@@ -2097,7 +2082,6 @@ async fn run_plan_report_carries_an_empty_schema_preview_for_a_backend_that_prov
     )
     .unwrap();
 
-    std::env::set_current_dir(dir.path()).unwrap();
     let cli = Cli {
         command: Command::Plan {
             file: inventory,
@@ -2110,7 +2094,7 @@ async fn run_plan_report_carries_an_empty_schema_preview_for_a_backend_that_prov
             no_adopt: false,
         },
     };
-    let result = run(cli, AppConfig::load().unwrap()).await;
+    let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
     assert_eq!(result.unwrap(), ExitCode::SUCCESS);
 
     let raw = std::fs::read_to_string(&out).unwrap();
@@ -2134,7 +2118,6 @@ async fn run_plan_report_carries_an_empty_schema_preview_for_a_backend_that_prov
 
 #[tokio::test(flavor = "multi_thread")]
 async fn run_plan_report_rejects_a_bad_output_path_before_observing() {
-    let _cwd = CwdGuard::acquire_async().await;
     let server = httpmock::MockServer::start();
     let mock = server.mock(|when, then| {
         when.any_request();
@@ -2143,11 +2126,7 @@ async fn run_plan_report_rejects_a_bad_output_path_before_observing() {
 
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
     // a declared type, so observing would issue requests if it were reached
     let inventory = write_site_inventory(dir.path());
     let config = dir.path().join("adapter.yaml");
@@ -2163,7 +2142,6 @@ async fn run_plan_report_rejects_a_bad_output_path_before_observing() {
     let blocker = dir.path().join("blocker");
     std::fs::write(&blocker, "").unwrap();
 
-    std::env::set_current_dir(dir.path()).unwrap();
     let cli = Cli {
         command: Command::Plan {
             file: inventory,
@@ -2176,7 +2154,7 @@ async fn run_plan_report_rejects_a_bad_output_path_before_observing() {
             no_adopt: false,
         },
     };
-    let result = run(cli, AppConfig::load().unwrap()).await;
+    let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
 
     let err = result.expect_err("a bad -o must fail the run");
     assert!(
@@ -2194,7 +2172,6 @@ async fn run_plan_report_rejects_a_bad_output_path_before_observing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn run_plan_rejects_an_unwritable_existing_output_file_before_observing() {
     use std::os::unix::fs::PermissionsExt;
-    let _cwd = CwdGuard::acquire_async().await;
     let server = httpmock::MockServer::start();
     let mock = server.mock(|when, then| {
         when.any_request();
@@ -2203,11 +2180,7 @@ async fn run_plan_rejects_an_unwritable_existing_output_file_before_observing() 
 
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
     let inventory = write_site_inventory(dir.path());
     let config = dir.path().join("adapter.yaml");
     std::fs::write(
@@ -2229,7 +2202,6 @@ async fn run_plan_rejects_an_unwritable_existing_output_file_before_observing() 
     std::fs::set_permissions(&sentinel, std::fs::Permissions::from_mode(0o444)).unwrap();
     let denied = std::fs::write(&sentinel, b"y").is_err();
 
-    std::env::set_current_dir(dir.path()).unwrap();
     let cli = Cli {
         command: Command::Plan {
             file: inventory,
@@ -2242,7 +2214,7 @@ async fn run_plan_rejects_an_unwritable_existing_output_file_before_observing() 
             no_adopt: false,
         },
     };
-    let result = run(cli, AppConfig::load().unwrap()).await;
+    let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
     std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
 
     if denied {
@@ -2270,7 +2242,6 @@ async fn run_plan_rejects_an_unwritable_existing_output_file_before_observing() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn run_plan_rejects_an_output_path_that_is_a_directory_before_observing() {
-    let _cwd = CwdGuard::acquire_async().await;
     let server = httpmock::MockServer::start();
     let mock = server.mock(|when, then| {
         when.any_request();
@@ -2279,11 +2250,7 @@ async fn run_plan_rejects_an_output_path_that_is_a_directory_before_observing() 
 
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
     let inventory = write_site_inventory(dir.path());
     let config = dir.path().join("adapter.yaml");
     std::fs::write(
@@ -2299,7 +2266,6 @@ async fn run_plan_rejects_an_output_path_that_is_a_directory_before_observing() 
     let target = dir.path().join("outdir");
     std::fs::create_dir(&target).unwrap();
 
-    std::env::set_current_dir(dir.path()).unwrap();
     let cli = Cli {
         command: Command::Plan {
             file: inventory,
@@ -2312,7 +2278,7 @@ async fn run_plan_rejects_an_output_path_that_is_a_directory_before_observing() 
             no_adopt: false,
         },
     };
-    let result = run(cli, AppConfig::load().unwrap()).await;
+    let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
 
     let err = result.expect_err("a bad -o must fail the run");
     assert!(
@@ -2328,7 +2294,6 @@ async fn run_plan_rejects_an_output_path_that_is_a_directory_before_observing() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn run_plan_leaves_no_output_directory_when_observing_fails() {
-    let _cwd = CwdGuard::acquire_async().await;
     let server = httpmock::MockServer::start();
     let _mock = server.mock(|when, then| {
         when.any_request();
@@ -2337,11 +2302,7 @@ async fn run_plan_leaves_no_output_directory_when_observing_fails() {
 
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
     let inventory = write_site_inventory(dir.path());
     let config = dir.path().join("adapter.yaml");
     std::fs::write(
@@ -2354,7 +2315,6 @@ async fn run_plan_leaves_no_output_directory_when_observing_fails() {
     .unwrap();
     let out_dir = dir.path().join("brand_new_dir");
 
-    std::env::set_current_dir(dir.path()).unwrap();
     let cli = Cli {
         command: Command::Plan {
             file: inventory,
@@ -2367,7 +2327,7 @@ async fn run_plan_leaves_no_output_directory_when_observing_fails() {
             no_adopt: false,
         },
     };
-    let result = run(cli, AppConfig::load().unwrap()).await;
+    let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
 
     result.expect_err("observing a 500 backend must fail the run");
     assert!(
@@ -2378,14 +2338,9 @@ async fn run_plan_leaves_no_output_directory_when_observing_fails() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn run_plan_report_refuses_a_write_only_backend() {
-    let _cwd = CwdGuard::acquire_async().await;
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
     // one declared object: the run this refuses used to report it `missing`,
     // having observed nothing.
     let inventory = write_site_inventory(dir.path());
@@ -2393,7 +2348,6 @@ async fn run_plan_report_refuses_a_write_only_backend() {
     // do first: the refusal below is the guard's, not the preflight's.
     let out = dir.path().join("nested/drift.json");
 
-    std::env::set_current_dir(dir.path()).unwrap();
     let cli = Cli {
         command: Command::Plan {
             file: inventory,
@@ -2406,7 +2360,7 @@ async fn run_plan_report_refuses_a_write_only_backend() {
             no_adopt: false,
         },
     };
-    let result = run(cli, AppConfig::load().unwrap()).await;
+    let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
 
     let err = result.expect_err("a write-only backend has no drift to report");
     let err = format!("{err:#}");
@@ -2427,14 +2381,9 @@ async fn run_plan_report_reports_an_unwritable_output_ahead_of_the_refusal() {
     // both are wrong at once. the output preflight (#325) runs for every command
     // before a backend is built, so it answers first, and the refusal below never
     // gets to speak. docs/cli.md says so; this is what keeps that true.
-    let _cwd = CwdGuard::acquire_async().await;
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
     let inventory = write_site_inventory(dir.path());
     // an existing target that denies writes, under a parent that allows them
     let out = dir.path().join("drift.json");
@@ -2448,7 +2397,6 @@ async fn run_plan_report_reports_an_unwritable_output_ahead_of_the_refusal() {
         return;
     }
 
-    std::env::set_current_dir(dir.path()).unwrap();
     let cli = Cli {
         command: Command::Plan {
             file: inventory,
@@ -2461,7 +2409,7 @@ async fn run_plan_report_reports_an_unwritable_output_ahead_of_the_refusal() {
             no_adopt: false,
         },
     };
-    let result = run(cli, AppConfig::load().unwrap()).await;
+    let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
 
     let err = format!("{:#}", result.expect_err("an unwritable -o must fail"));
     assert!(err.contains("write output:"), "{err}");
@@ -2474,14 +2422,9 @@ async fn run_plan_report_reports_an_unwritable_output_ahead_of_the_refusal() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn run_plan_report_refuses_an_external_adapter_declaring_emitter() {
-    let _cwd = CwdGuard::acquire_async().await;
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
     // the example stubs a successful empty `read`, so only the declared role
     // stands between the report and an observation of nothing.
     let adapter = example_binary("emitter_role_adapter");
@@ -2496,7 +2439,6 @@ async fn run_plan_report_refuses_an_external_adapter_declaring_emitter() {
     )
     .unwrap();
 
-    std::env::set_current_dir(dir.path()).unwrap();
     let cli = Cli {
         command: Command::Plan {
             file: inventory,
@@ -2509,7 +2451,7 @@ async fn run_plan_report_refuses_an_external_adapter_declaring_emitter() {
             no_adopt: false,
         },
     };
-    let result = run(cli, AppConfig::load().unwrap()).await;
+    let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
 
     let err = result.expect_err("a declared emitter has no drift to report");
     assert!(
@@ -2553,14 +2495,9 @@ fn methods_without_provisioning(log: &Path) -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn run_refuses_to_write_an_external_adapter_declaring_observer() {
-    let _cwd = CwdGuard::acquire_async().await;
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
     // the example stubs a successful `write`, so only the declared role stands
     // between the plan and a write.
     let (inventory, config, log) = observer_role_fixture(dir.path());
@@ -2568,7 +2505,6 @@ async fn run_refuses_to_write_an_external_adapter_declaring_observer() {
     // as run_apply_read_only_backend_fails_before_prompting pins for a built-in
     let plan_path = dir.path().join("does-not-exist.json");
 
-    std::env::set_current_dir(dir.path()).unwrap();
     let _result = run(
         Cli {
             command: Command::Plan {
@@ -2582,7 +2518,9 @@ async fn run_refuses_to_write_an_external_adapter_declaring_observer() {
                 no_adopt: false,
             },
         },
-        AppConfig::load().unwrap(),
+        config_in(dir.path()),
+        &settings,
+        dir.path(),
     )
     .await;
     let applied = run(
@@ -2600,7 +2538,9 @@ async fn run_refuses_to_write_an_external_adapter_declaring_observer() {
                 no_stale_check: false,
             },
         },
-        AppConfig::load().unwrap(),
+        config_in(dir.path()),
+        &settings,
+        dir.path(),
     )
     .await;
 
@@ -2620,17 +2560,11 @@ async fn run_refuses_to_write_an_external_adapter_declaring_observer() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn run_plan_and_import_an_external_adapter_declaring_observer() {
-    let _cwd = CwdGuard::acquire_async().await;
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
     let (inventory, config, log) = observer_role_fixture(dir.path());
 
-    std::env::set_current_dir(dir.path()).unwrap();
     let planned = run(
         Cli {
             command: Command::Plan {
@@ -2644,7 +2578,9 @@ async fn run_plan_and_import_an_external_adapter_declaring_observer() {
                 no_adopt: false,
             },
         },
-        AppConfig::load().unwrap(),
+        config_in(dir.path()),
+        &settings,
+        dir.path(),
     )
     .await;
     let imported = run(
@@ -2657,7 +2593,9 @@ async fn run_plan_and_import_an_external_adapter_declaring_observer() {
                 stateless: false,
             },
         },
-        AppConfig::load().unwrap(),
+        config_in(dir.path()),
+        &settings,
+        dir.path(),
     )
     .await;
 
@@ -2749,14 +2687,9 @@ objects:
 
 #[tokio::test(flavor = "multi_thread")]
 async fn run_plan_adopts_a_backend_whose_keys_hold_refs() {
-    let _cwd = CwdGuard::acquire_async().await;
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
 
     let adapter = example_binary("ref_chain_adapter");
     let log = dir.path().join("reads.log");
@@ -2773,7 +2706,6 @@ async fn run_plan_adopts_a_backend_whose_keys_hold_refs() {
     let inventory = write_ref_chain_inventory(dir.path());
     let out = dir.path().join("plan.json");
 
-    std::env::set_current_dir(dir.path()).unwrap();
     let planned = run(
         Cli {
             command: Command::Plan {
@@ -2787,7 +2719,9 @@ async fn run_plan_adopts_a_backend_whose_keys_hold_refs() {
                 no_adopt: false,
             },
         },
-        AppConfig::load().unwrap(),
+        config_in(dir.path()),
+        &settings,
+        dir.path(),
     )
     .await;
     assert_eq!(planned.expect("the chain plans"), ExitCode::SUCCESS);
@@ -2806,14 +2740,9 @@ async fn run_plan_adopts_a_backend_whose_keys_hold_refs() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn run_plan_refuses_an_adapter_that_reports_refs_as_backend_ids() {
-    let _cwd = CwdGuard::acquire_async().await;
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
 
     let config = dir.path().join("backend.yaml");
     std::fs::write(
@@ -2827,7 +2756,6 @@ async fn run_plan_refuses_an_adapter_that_reports_refs_as_backend_ids() {
     let inventory = write_ref_chain_inventory(dir.path());
     let out = dir.path().join("plan.json");
 
-    std::env::set_current_dir(dir.path()).unwrap();
     let planned = run(
         Cli {
             command: Command::Plan {
@@ -2841,7 +2769,9 @@ async fn run_plan_refuses_an_adapter_that_reports_refs_as_backend_ids() {
                 no_adopt: false,
             },
         },
-        AppConfig::load().unwrap(),
+        config_in(dir.path()),
+        &settings,
+        dir.path(),
     )
     .await;
 
@@ -2883,13 +2813,8 @@ async fn planned(
     backend_config: Option<PathBuf>,
 ) -> Plan {
     let state_path = dir.join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
     let out = dir.join("plan.json");
-    std::env::set_current_dir(dir).unwrap();
     let cli = Cli {
         command: Command::Plan {
             file: inventory,
@@ -2903,7 +2828,7 @@ async fn planned(
         },
     };
     assert_eq!(
-        run(cli, AppConfig::load().unwrap()).await.unwrap(),
+        run(cli, config_in(dir), &settings, dir).await.unwrap(),
         ExitCode::SUCCESS
     );
     read_plan(&out).unwrap()
@@ -2911,8 +2836,6 @@ async fn planned(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn run_plan_records_the_effects_of_the_backend_role() {
-    let _cwd = CwdGuard::acquire_async().await;
-
     // write-only: the all-creates plan is what apply will emit, so it stays; only
     // the report, which claims to have observed, is refused.
     let dir = tempdir().unwrap();
@@ -3147,15 +3070,10 @@ async fn run_plan_report_surfaces_extra() {
     // under --report even without --allow-delete.
     use serde_json::json;
 
-    let _cwd = CwdGuard::acquire_async().await;
     let server = nautobot_plan_server(json!([{ "id": "uuid-leaf01", "name": "leaf01" }]));
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
     let inventory = dir.path().join("inventory.yaml");
     let config = dir.path().join("adapter.yaml");
     // intent declares the schema but no objects; the backend holds an unmanaged
@@ -3185,11 +3103,11 @@ objects: []
     )
     .unwrap();
 
-    std::env::set_current_dir(dir.path()).unwrap();
-
     let inventory = load_inventory(&inventory).unwrap();
     let (backend, identity) = create_backend(&[], None, Some(config)).unwrap();
-    let mut state = load_state(StateLock::Exclusive, &identity).await.unwrap();
+    let mut state = load_state(&settings, dir.path(), StateLock::Exclusive, &identity)
+        .await
+        .unwrap();
 
     // without report-forced delete-detection, allow_delete=false emits no
     // deletes and the `extra` category stays empty.
@@ -3235,14 +3153,9 @@ objects: []
 
 #[tokio::test(flavor = "multi_thread")]
 async fn run_apply_provision_fails_closed_on_preview_error() {
-    let _cwd = CwdGuard::acquire_async().await;
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
 
     let adapter = example_binary("preview_error_adapter");
     let plan_path = dir.path().join("plan.json");
@@ -3257,7 +3170,6 @@ async fn run_apply_provision_fails_closed_on_preview_error() {
     )
     .unwrap();
 
-    std::env::set_current_dir(dir.path()).unwrap();
     let cli = Cli {
         command: Command::Apply {
             plan: plan_path,
@@ -3272,7 +3184,7 @@ async fn run_apply_provision_fails_closed_on_preview_error() {
             no_stale_check: false,
         },
     };
-    let result = run(cli, AppConfig::load().unwrap()).await;
+    let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
 
     let err = result.expect_err("a preview error must abort provisioning, not fall through");
     assert!(
@@ -3284,14 +3196,9 @@ async fn run_apply_provision_fails_closed_on_preview_error() {
 // unprovisioned schema refuses an interactive apply before the first prompt.
 #[tokio::test(flavor = "multi_thread")]
 async fn run_apply_interactive_refuses_unprovisioned_schema_before_prompting() {
-    let _cwd = CwdGuard::acquire_async().await;
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
 
     let adapter = example_binary("provisioning_emitter_adapter");
     let inventory = write_site_inventory(dir.path());
@@ -3306,7 +3213,6 @@ async fn run_apply_interactive_refuses_unprovisioned_schema_before_prompting() {
     )
     .unwrap();
 
-    std::env::set_current_dir(dir.path()).unwrap();
     let plan = Cli {
         command: Command::Plan {
             file: inventory,
@@ -3320,7 +3226,9 @@ async fn run_apply_interactive_refuses_unprovisioned_schema_before_prompting() {
         },
     };
     assert_eq!(
-        run(plan, AppConfig::load().unwrap()).await.unwrap(),
+        run(plan, config_in(dir.path()), &settings, dir.path())
+            .await
+            .unwrap(),
         ExitCode::SUCCESS
     );
 
@@ -3338,7 +3246,9 @@ async fn run_apply_interactive_refuses_unprovisioned_schema_before_prompting() {
             no_stale_check: false,
         },
     };
-    let err = run(apply, AppConfig::load().unwrap()).await.unwrap_err();
+    let err = run(apply, config_in(dir.path()), &settings, dir.path())
+        .await
+        .unwrap_err();
     assert!(
         err.to_string().contains("plan needs schema provisioning"),
         "{err:#}"
@@ -3350,14 +3260,9 @@ async fn run_apply_interactive_refuses_unprovisioned_schema_before_prompting() {
 // can preview must fill it in.
 #[tokio::test(flavor = "multi_thread")]
 async fn run_plan_previews_schema_over_a_write_only_backend() {
-    let _cwd = CwdGuard::acquire_async().await;
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
+    let settings = local_state(&state_path);
 
     let adapter = example_binary("provisioning_emitter_adapter");
     let inventory = write_site_inventory(dir.path());
@@ -3372,7 +3277,6 @@ async fn run_plan_previews_schema_over_a_write_only_backend() {
     )
     .unwrap();
 
-    std::env::set_current_dir(dir.path()).unwrap();
     let cli = Cli {
         command: Command::Plan {
             file: inventory,
@@ -3385,7 +3289,7 @@ async fn run_plan_previews_schema_over_a_write_only_backend() {
             no_adopt: false,
         },
     };
-    let result = run(cli, AppConfig::load().unwrap()).await;
+    let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
     assert_eq!(
         result.expect("plan over a write-only backend still plans"),
         ExitCode::SUCCESS
@@ -3454,21 +3358,15 @@ esac
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn run_applies_a_converged_hand_written_adapter_that_omits_applied() {
-    let _cwd = CwdGuard::acquire_async().await;
     for (case, converged) in [
         ("omitted", r#"{"ok":true,"result":{}}"#),
         ("spelled out", r#"{"ok":true,"result":{"applied":[]}}"#),
     ] {
         let dir = tempdir().unwrap();
         let state_path = dir.path().join(".alembic").join("state.json");
-        let _env = EnvVarGuard::acquire_async(&[
-            ("ALEMBIC_STATE_BACKEND", Some("local")),
-            ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-        ])
-        .await;
+        let settings = local_state(&state_path);
         let (inventory, config) = hand_written_adapter_fixture(dir.path(), converged);
 
-        std::env::set_current_dir(dir.path()).unwrap();
         // two full cycles: the first creates the site, the second finds it there
         let mut rounds = Vec::new();
         for round in 0..2 {
@@ -3486,7 +3384,9 @@ async fn run_applies_a_converged_hand_written_adapter_that_omits_applied() {
                         no_adopt: false,
                     },
                 },
-                AppConfig::load().unwrap(),
+                config_in(dir.path()),
+                &settings,
+                dir.path(),
             )
             .await;
             let applied = run(
@@ -3504,7 +3404,9 @@ async fn run_applies_a_converged_hand_written_adapter_that_omits_applied() {
                         no_stale_check: false,
                     },
                 },
-                AppConfig::load().unwrap(),
+                config_in(dir.path()),
+                &settings,
+                dir.path(),
             )
             .await;
             rounds.push((planned, applied, plan_path));
@@ -3574,7 +3476,14 @@ async fn run_skill_install_writes_the_skill_under_the_given_root() {
         },
     };
     assert_eq!(
-        run(cli, AppConfig::load().unwrap()).await.unwrap(),
+        run(
+            cli,
+            config_in(dir.path()),
+            &StateSettings::default(),
+            dir.path()
+        )
+        .await
+        .unwrap(),
         ExitCode::SUCCESS
     );
 
@@ -3595,14 +3504,8 @@ async fn run_skill_install_writes_the_skill_under_the_given_root() {
 #[tokio::test]
 async fn run_skill_install_touches_no_state() {
     let dir = tempdir().unwrap();
-    let _cwd = CwdGuard::acquire_async().await;
     let state_path = dir.path().join(".alembic").join("state.json");
-    let _env = EnvVarGuard::acquire_async(&[
-        ("ALEMBIC_STATE_BACKEND", Some("local")),
-        ("ALEMBIC_STATE_PATH", Some(state_path.to_str().unwrap())),
-    ])
-    .await;
-    std::env::set_current_dir(dir.path()).unwrap();
+    let settings = local_state(&state_path);
 
     let cli = Cli {
         command: Command::Skill {
@@ -3614,7 +3517,9 @@ async fn run_skill_install_touches_no_state() {
         },
     };
     assert_eq!(
-        run(cli, AppConfig::load().unwrap()).await.unwrap(),
+        run(cli, config_in(dir.path()), &settings, dir.path())
+            .await
+            .unwrap(),
         ExitCode::SUCCESS
     );
 
@@ -3641,7 +3546,9 @@ async fn run_skill_show_and_list_write_no_files() {
                 Cli {
                     command: Command::Skill { action },
                 },
-                AppConfig::load().unwrap(),
+                config_in(dir.path()),
+                &StateSettings::default(),
+                dir.path(),
             )
             .await
             .unwrap(),
@@ -3678,15 +3585,21 @@ fn skill_install_defaults_to_the_documented_skills_root() {
 /// `install` reaches the command and is refused there, with the list.
 #[tokio::test]
 async fn run_skill_without_a_name_lists_what_this_binary_carries() {
+    let dir = tempdir().unwrap();
     use clap::Parser;
     for args in [
         ["alembic", "skill", "show"].as_slice(),
         ["alembic", "skill", "install"].as_slice(),
     ] {
         let cli = Cli::try_parse_from(args).expect("a bare skill command parses");
-        let err = run(cli, AppConfig::load().unwrap())
-            .await
-            .expect_err("a missing name is an error");
+        let err = run(
+            cli,
+            config_in(dir.path()),
+            &StateSettings::default(),
+            dir.path(),
+        )
+        .await
+        .expect_err("a missing name is an error");
         assert!(
             format!("{err:#}").contains("this binary carries: alembic"),
             "{err:#}"
@@ -3716,7 +3629,9 @@ async fn run_completion_writes_no_files() {
             Cli {
                 command: Command::Completion { shell: Shell::Zsh },
             },
-            AppConfig::load().unwrap(),
+            config_in(dir.path()),
+            &StateSettings::default(),
+            dir.path(),
         )
         .await
         .unwrap(),

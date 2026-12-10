@@ -3,10 +3,12 @@
 mod app;
 mod telemetry;
 
+use alembic_engine::StateSettings;
 use app::config::AppConfig;
 use app::exit;
 use app::Cli;
 use clap::Parser;
+use std::path::Path;
 use std::process::ExitCode;
 
 #[tokio::main]
@@ -17,7 +19,7 @@ async fn main() -> ExitCode {
         Err(err) => return exit::parse_failure(&err),
     };
     let result = match AppConfig::load() {
-        Ok(config) => app::run(cli, config).await,
+        Ok(config) => app::run(cli, config, &StateSettings::from_env(), Path::new(".")).await,
         Err(err) => Err(anyhow::anyhow!("{}", err)),
     };
     result.unwrap_or_else(|err| {

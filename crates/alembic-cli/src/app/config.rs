@@ -19,7 +19,7 @@ pub struct AppConfig {
 
 impl AppConfig {
     fn figment() -> Figment {
-        // `app::state` shares the prefix and reads its variables directly, so taking
+        // the state settings share the prefix and are read on their own, so taking
         // only this struct's keys keeps `deny_unknown_fields` off `ALEMBIC_STATE_*`.
         Figment::from(Serialized::defaults(Self::default()))
             .merge(Yaml::file("alembic.yaml"))
