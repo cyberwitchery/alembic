@@ -223,8 +223,25 @@ fn preflight_output_path_rejects_a_directory() {
     std::fs::create_dir(&target).unwrap();
     let err = io::preflight_output_path(&target).expect_err("a directory is not a writable output");
     assert!(
-        format!("{err:#}").contains("is a directory"),
-        "the error must name the reason: {err:#}"
+        format!("{err:#}").contains(&format!(
+            "write output: {}: is a directory",
+            target.display()
+        )),
+        "the error must name the path and the reason: {err:#}"
+    );
+}
+
+#[test]
+fn preflight_output_path_rejects_a_parent_it_cannot_create() {
+    // a file where the output's parent would go: create_dir_all cannot pass it.
+    let dir = tempdir().unwrap();
+    let blocker = dir.path().join("blocker");
+    std::fs::write(&blocker, "").unwrap();
+    let err = io::preflight_output_path(&blocker.join("sub").join("drift.json"))
+        .expect_err("a parent that cannot be created is not a writable output");
+    assert!(
+        format!("{err:#}").contains("create output directory"),
+        "the error must name the directory it could not create: {err:#}"
     );
 }
 
@@ -863,7 +880,6 @@ async fn run_apply_interactive_delete_requires_allow_delete() {
 async fn run_apply_read_only_backend_fails_before_prompting() {
     // the plan path is missing on purpose: the read-only error must fire before
     // read_plan (hence before the post-read_plan prompt loop) on both paths.
-    // absence-of-prompt is checked out-of-process in tests/apply_capability.rs.
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
     let settings = local_state(&state_path);
@@ -1400,44 +1416,6 @@ async fn run_apply_resumes_with_the_ids_the_interrupted_run_created() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn run_apply_rejects_a_bad_output_path_before_touching_the_backend() {
-    use httpmock::Method::POST;
-
-    let server = httpmock::MockServer::start();
-    let mock = server.mock(|when, then| {
-        when.method(POST).path("/sites/");
-        then.status(201).json_body(serde_json::json!({"id": 7}));
-    });
-
-    let dir = tempdir().unwrap();
-    let state_path = dir.path().join(".alembic").join("state.json");
-    let settings = local_state(&state_path);
-    let (plan_path, config_path) = generic_apply_fixture(dir.path(), &server.base_url());
-    // the report path's parent is a file, so it can never be created
-    let blocker = dir.path().join("blocker");
-    std::fs::write(&blocker, "").unwrap();
-
-    let cli = argv(&[
-        &"apply",
-        &"-p",
-        &plan_path,
-        &"-o",
-        &blocker.join("report.json"),
-        &"--backend-config",
-        &config_path,
-    ]);
-    let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
-
-    result.expect_err("a bad -o must fail the run");
-    assert_eq!(
-        mock.calls(),
-        0,
-        "the output path must be rejected before anything is written to the backend"
-    );
-    assert!(!state_path.exists(), "no state must be saved either");
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn run_apply_writes_no_report_when_the_apply_fails() {
     use httpmock::Method::POST;
 
@@ -1955,125 +1933,6 @@ async fn run_plan_report_carries_an_empty_schema_preview_for_a_backend_that_prov
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn run_plan_report_rejects_a_bad_output_path_before_observing() {
-    let server = httpmock::MockServer::start();
-    let mock = server.mock(|when, then| {
-        when.any_request();
-        then.status(500);
-    });
-
-    let dir = tempdir().unwrap();
-    let state_path = dir.path().join(".alembic").join("state.json");
-    let settings = local_state(&state_path);
-    // a declared type, so observing would issue requests if it were reached
-    let inventory = write_site_inventory(dir.path());
-    let config = dir.path().join("adapter.yaml");
-    std::fs::write(
-        &config,
-        format!(
-            "backend: nautobot\nurl: {}\ntoken: token\n",
-            server.base_url()
-        ),
-    )
-    .unwrap();
-    // the report path's parent is a file, so it can never be created
-    let blocker = dir.path().join("blocker");
-    std::fs::write(&blocker, "").unwrap();
-
-    let cli = argv(&[
-        &"plan",
-        &"-f",
-        &inventory,
-        &"-o",
-        &blocker.join("drift.json"),
-        &"--backend-config",
-        &config,
-        &"--report",
-    ]);
-    let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
-
-    let err = result.expect_err("a bad -o must fail the run");
-    assert!(
-        format!("{err:#}").contains("create output directory"),
-        "the run must fail on the output path: {err:#}"
-    );
-    assert_eq!(
-        mock.calls(),
-        0,
-        "the output path must be rejected before the backend is observed"
-    );
-}
-
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
-async fn run_plan_rejects_an_unwritable_existing_output_file_before_observing() {
-    use std::os::unix::fs::PermissionsExt;
-    let server = httpmock::MockServer::start();
-    let mock = server.mock(|when, then| {
-        when.any_request();
-        then.status(500);
-    });
-
-    let dir = tempdir().unwrap();
-    let state_path = dir.path().join(".alembic").join("state.json");
-    let settings = local_state(&state_path);
-    let inventory = write_site_inventory(dir.path());
-    let config = dir.path().join("adapter.yaml");
-    std::fs::write(
-        &config,
-        format!(
-            "backend: nautobot\nurl: {}\ntoken: token\n",
-            server.base_url()
-        ),
-    )
-    .unwrap();
-    // an existing target that denies writes: the parent accepts them, so only a
-    // probe of the target itself catches it before the observation is paid for
-    let target = dir.path().join("plan.json");
-    std::fs::write(&target, "previous").unwrap();
-    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o444)).unwrap();
-    // root ignores the mode bits, so ask the os rather than skipping
-    let sentinel = dir.path().join("sentinel");
-    std::fs::write(&sentinel, b"x").unwrap();
-    std::fs::set_permissions(&sentinel, std::fs::Permissions::from_mode(0o444)).unwrap();
-    let denied = std::fs::write(&sentinel, b"y").is_err();
-
-    let cli = argv(&[
-        &"plan",
-        &"-f",
-        &inventory,
-        &"-o",
-        &target,
-        &"--backend-config",
-        &config,
-    ]);
-    let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
-    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
-
-    if denied {
-        let err = result.expect_err("a bad -o must fail the run");
-        assert!(
-            format!("{err:#}").contains("write output"),
-            "the run must fail on the output path: {err:#}"
-        );
-        assert_eq!(
-            mock.calls(),
-            0,
-            "the output path must be rejected before the backend is observed"
-        );
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "previous");
-    } else {
-        // running as root: the path really is writable, so the run gets as far
-        // as the backend and dies there instead
-        let err = result.expect_err("the mock backend answers 500");
-        assert!(
-            !format!("{err:#}").contains("write output"),
-            "a writable target must not be rejected: {err:#}"
-        );
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn run_plan_rejects_an_output_path_that_is_a_directory_before_observing() {
     let server = httpmock::MockServer::start();
     let mock = server.mock(|when, then| {
@@ -2119,47 +1978,6 @@ async fn run_plan_rejects_an_output_path_that_is_a_directory_before_observing() 
         mock.calls(),
         0,
         "the output path must be rejected before the backend is observed"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn run_plan_leaves_no_output_directory_when_observing_fails() {
-    let server = httpmock::MockServer::start();
-    let _mock = server.mock(|when, then| {
-        when.any_request();
-        then.status(500);
-    });
-
-    let dir = tempdir().unwrap();
-    let state_path = dir.path().join(".alembic").join("state.json");
-    let settings = local_state(&state_path);
-    let inventory = write_site_inventory(dir.path());
-    let config = dir.path().join("adapter.yaml");
-    std::fs::write(
-        &config,
-        format!(
-            "backend: nautobot\nurl: {}\ntoken: token\n",
-            server.base_url()
-        ),
-    )
-    .unwrap();
-    let out_dir = dir.path().join("brand_new_dir");
-
-    let cli = argv(&[
-        &"plan",
-        &"-f",
-        &inventory,
-        &"-o",
-        &out_dir.join("plan.json"),
-        &"--backend-config",
-        &config,
-    ]);
-    let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
-
-    result.expect_err("observing a 500 backend must fail the run");
-    assert!(
-        !out_dir.exists(),
-        "a plan that never got to write must leave no output directory behind"
     );
 }
 

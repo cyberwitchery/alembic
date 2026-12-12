@@ -58,6 +58,17 @@ cargo build --workspace
 cargo test --workspace --all-features
 ```
 
+each behaviour is tested at one level, so changing it means editing one test.
+what the engine decides (a plan, an apply, what either refuses) is tested in
+`alembic-engine`. how the cli wires it (what a flag reaches, and the order a
+command does its work in) is tested in process, by running `run()` on an argv
+in `crates/alembic-cli/src/app/tests.rs`. the tests under
+`crates/alembic-cli/tests/` spawn the binary, and are for what only a real
+process shows: exit codes, what goes to stdout and what to stderr, stdin, a real
+external adapter or example binary, and the documented walkthroughs. a check
+with one chokepoint, such as the output-path preflight, is tested case by case
+at the chokepoint, with one test that a command reaches it.
+
 ## adapter contract
 
 the built-in adapters follow the same value-space contract external adapters are
