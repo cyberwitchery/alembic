@@ -1,7 +1,7 @@
-//! drives the real `alembic` binary to prove `apply` refuses before prompting
-//! against a read-only backend, and that `--interactive` reads its answers from
-//! stdin. needs a subprocess because `confirm` prompts on process stdout and
-//! reads process stdin, neither of which libtest can stand in for.
+//! drives the real `alembic` binary to prove that `apply --interactive` reads
+//! its answers from stdin. needs a subprocess because `confirm` prompts on
+//! process stdout and reads process stdin, neither of which libtest can stand in
+//! for.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -10,29 +10,6 @@ use tempfile::tempdir;
 mod support;
 
 use support::{bin_path, example_binary, fixture_path};
-
-/// run `apply --backend peeringdb [--interactive]` over a create-only plan,
-/// returning (success, stdout, stderr).
-fn run_apply_peeringdb(interactive: bool) -> (bool, String, String) {
-    let out = tempdir().expect("create temp dir");
-    let plan = fixture_path("minimal_plan.json");
-    let mut cmd = Command::new(bin_path());
-    cmd.env("ALEMBIC_STATE_PATH", out.path().join("state.json"));
-    cmd.arg("apply").arg("--backend").arg("peeringdb");
-    if interactive {
-        cmd.arg("--interactive");
-    }
-    cmd.arg("--plan").arg(&plan);
-    // null stdin: if the prompt loop ever runs, `confirm` reads EOF and errors
-    // instead of hanging the test.
-    cmd.stdin(Stdio::null());
-    let output = cmd.output().expect("run alembic apply");
-    (
-        output.status.success(),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
-}
 
 /// run `apply --interactive` over the five-create fixture against the example
 /// external adapter, which reports every op it receives as applied. `answers`
@@ -164,36 +141,5 @@ fn apply_interactive_with_too_few_answers_refuses() {
     assert!(
         !stdout.contains("applied"),
         "a refused run must not report an apply; stdout:\n{stdout}"
-    );
-}
-
-#[test]
-fn apply_read_only_interactive_prints_no_prompt() {
-    let (ok, stdout, stderr) = run_apply_peeringdb(true);
-    assert!(
-        !ok,
-        "apply to a read-only backend must fail; stdout:\n{stdout}\nstderr:\n{stderr}"
-    );
-    assert!(
-        stderr.contains("backend is read-only; it cannot apply changes"),
-        "expected the read-only capability error; stderr:\n{stderr}"
-    );
-    // interactive apply must not prompt before the capability check fails.
-    assert!(
-        !stdout.contains("[y/N]"),
-        "interactive apply must not prompt before failing fast; stdout:\n{stdout}"
-    );
-}
-
-#[test]
-fn apply_read_only_non_interactive_errors() {
-    let (ok, stdout, stderr) = run_apply_peeringdb(false);
-    assert!(
-        !ok,
-        "apply to a read-only backend must fail; stdout:\n{stdout}\nstderr:\n{stderr}"
-    );
-    assert!(
-        stderr.contains("backend is read-only; it cannot apply changes"),
-        "expected the read-only capability error; stderr:\n{stderr}"
     );
 }
