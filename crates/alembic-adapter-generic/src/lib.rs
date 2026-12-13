@@ -6,9 +6,9 @@ use alembic_adapter_sdk::apply_retry::{
 use alembic_adapter_sdk::{http_unavailable, AppliedOp, ApplyReport, BackendId, Op, StateMappings};
 use alembic_core::{key_string, JsonMap, Key, Schema, TypeName, TypeSchema, Uid};
 use alembic_engine::{
-    apply_non_delete_journaled, build_key_from_schema, bullet_list, normalize_attrs_refs,
-    resolve_ref_keyed_identity, resolved_ids_identity, state_mappings_from_state, Adapter, Emitter,
-    ObservedState, Observer, RawNode,
+    apply_journaled, build_key_from_schema, bullet_list, normalize_attrs_refs,
+    resolve_ref_keyed_identity, resolved_ids_identity, state_mappings_from_state, Adapter,
+    ApplyDriver, Emitter, ObservedState, Observer, RawNode,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -499,7 +499,6 @@ impl Emitter for GenericAdapter {
     ) -> Result<ApplyReport> {
         self.guard_deletable_ops(ops)?;
 
-        let mut applied = Vec::new();
         let mut resolved = resolved_ids_identity(state);
         for op in ops {
             if let Op::Create { uid, .. } = op {
@@ -508,24 +507,15 @@ impl Emitter for GenericAdapter {
         }
         let mappings = state_mappings_from_state(state);
 
-        let mut creates_updates = Vec::new();
-        let mut deletes = Vec::new();
-        for op in ops {
-            match op {
-                Op::Delete { .. } => deletes.push(op.clone()),
-                _ => creates_updates.push(op.clone()),
-            }
-        }
-
-        struct ApplyDriver<'a> {
+        struct Driver<'a> {
             adapter: &'a GenericAdapter,
-            resolved: &'a mut BTreeMap<Uid, BackendId>,
+            resolved: BTreeMap<Uid, BackendId>,
             schema: &'a Schema,
             mappings: &'a StateMappings,
         }
 
         #[async_trait]
-        impl RetryApplyDriver for ApplyDriver<'_> {
+        impl RetryApplyDriver for Driver<'_> {
             type Error = anyhow::Error;
 
             async fn apply_non_delete(&mut self, op: &Op) -> Result<AppliedOp> {
@@ -542,7 +532,7 @@ impl Emitter for GenericAdapter {
                                 desired,
                                 self.schema,
                                 self.mappings,
-                                self.resolved,
+                                &mut self.resolved,
                             )
                             .await
                     }
@@ -560,7 +550,7 @@ impl Emitter for GenericAdapter {
                                 desired,
                                 backend_id.as_ref(),
                                 self.schema,
-                                self.resolved,
+                                &self.resolved,
                             )
                             .await
                     }
@@ -573,61 +563,54 @@ impl Emitter for GenericAdapter {
             }
 
             fn resume(&mut self, resumed: &[AppliedOp]) {
-                for op in resumed {
+                self.record_applied(resumed);
+            }
+        }
+
+        #[async_trait]
+        impl ApplyDriver for Driver<'_> {
+            fn record_applied(&mut self, applied: &[AppliedOp]) {
+                for op in applied {
                     if let Some(backend_id) = &op.backend_id {
                         self.resolved.insert(op.uid, backend_id.clone());
                     }
                 }
             }
+
+            fn missing_refs(&self, pending: &[Op]) -> String {
+                describe_missing_refs(pending, &self.resolved)
+            }
+
+            async fn apply_delete(&mut self, op: &Op) -> Result<AppliedOp> {
+                let Op::Delete {
+                    uid,
+                    type_name,
+                    backend_id,
+                    ..
+                } = op
+                else {
+                    return Err(anyhow!("expected delete op"));
+                };
+                let id = backend_id
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("delete requires backend id"))?;
+                self.adapter.apply_delete(type_name, id).await?;
+                Ok(AppliedOp {
+                    uid: *uid,
+                    type_name: type_name.clone(),
+                    backend_id: None,
+                    adopted: false,
+                })
+            }
         }
 
-        let mut driver = ApplyDriver {
+        let mut driver = Driver {
             adapter: self,
-            resolved: &mut resolved,
+            resolved,
             schema,
             mappings: &mappings,
         };
-        let (retry_result, previously_applied_count, journal) =
-            apply_non_delete_journaled(state, "generic", &creates_updates, &mut driver).await?;
-        if !retry_result.pending.is_empty() {
-            let missing = describe_missing_refs(&retry_result.pending, &resolved);
-            return Err(anyhow!("unresolved references: {missing}"));
-        }
-
-        let resumed = retry_result.resumed;
-        for applied_op in retry_result.applied {
-            if let Some(backend_id) = &applied_op.backend_id {
-                resolved.insert(applied_op.uid, backend_id.clone());
-            }
-            applied.push(applied_op);
-        }
-
-        for op in deletes {
-            if let Op::Delete {
-                uid,
-                type_name,
-                backend_id,
-                ..
-            } = op
-            {
-                let id = backend_id.ok_or_else(|| anyhow!("delete requires backend id"))?;
-                self.apply_delete(&type_name, &id).await?;
-                applied.push(AppliedOp {
-                    uid,
-                    type_name,
-                    backend_id: None,
-                    adopted: false,
-                });
-            }
-        }
-        journal.finish().await?;
-
-        Ok(ApplyReport {
-            applied,
-            resumed,
-            previously_applied_count,
-            ..Default::default()
-        })
+        apply_journaled(state, "generic", ops, &mut driver).await
     }
 }
 

@@ -1,0 +1,1 @@
+- `alembic-engine`: `apply_journaled` runs an internal adapter's whole apply over an `ApplyDriver`, the retry loop's driver plus a delete: creates and updates through the journaled retry loop, `UnresolvedReferences` for references that never resolve, then the deletes in plan order, finishing the journal only after them (#550)
