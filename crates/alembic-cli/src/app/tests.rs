@@ -619,6 +619,31 @@ async fn run_validate_writes_the_located_errors_and_still_fails() {
 }
 
 #[tokio::test]
+async fn run_validate_leaves_no_output_directory_when_the_load_fails() {
+    let dir = tempdir().unwrap();
+    let out = dir.path().join("reports").join("validation.json");
+    let cli = argv(&[
+        &"validate",
+        &"-f",
+        &dir.path().join("no-such-inventory.yaml"),
+        &"-o",
+        &out,
+    ]);
+    let result = run(
+        cli,
+        config_in(dir.path()),
+        &StateSettings::default(),
+        dir.path(),
+    )
+    .await;
+    result.expect_err("a missing inventory fails the run");
+    assert!(
+        !dir.path().join("reports").exists(),
+        "a run that delivered no report leaves no directory for it"
+    );
+}
+
+#[tokio::test]
 async fn run_map_ir() {
     let dir = tempdir().unwrap();
     let input = dir.path().join("in.json");
