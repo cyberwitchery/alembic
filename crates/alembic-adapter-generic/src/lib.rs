@@ -561,10 +561,6 @@ impl Emitter for GenericAdapter {
             fn is_retryable(&self, err: &anyhow::Error) -> bool {
                 is_missing_ref_error(err.as_ref())
             }
-
-            fn resume(&mut self, resumed: &[AppliedOp]) {
-                self.record_applied(resumed);
-            }
         }
 
         #[async_trait]

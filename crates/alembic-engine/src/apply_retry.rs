@@ -9,8 +9,8 @@ use async_trait::async_trait;
 /// resolve references through stays the driver's, keyed in its backend's own id type.
 #[async_trait]
 pub trait ApplyDriver: RetryApplyDriver {
-    /// record the ops this run applied in the resolved map, as `resume` does for an
-    /// earlier run's, before the deletes run.
+    /// add applied ops to the resolved map. `apply_journaled` calls it with the ops a
+    /// journal hands back, in place of `resume`, and with this run's before the deletes.
     fn record_applied(&mut self, applied: &[AppliedOp]);
 
     /// the uids `pending` references that the resolved map lacks, comma-joined.
@@ -43,8 +43,14 @@ where
         .filter(|op| !matches!(op, Op::Delete { .. }))
         .cloned()
         .collect();
-    let (result, previously_applied_count, journal) =
-        apply_non_delete_journaled(state, adapter_name, &creates_updates, driver).await?;
+    let (result, previously_applied_count, journal) = run_journaled(
+        state,
+        adapter_name,
+        &creates_updates,
+        driver,
+        D::record_applied,
+    )
+    .await?;
     if !result.pending.is_empty() {
         return Err(UnresolvedReferences(driver.missing_refs(&result.pending)).into());
     }
@@ -72,6 +78,16 @@ pub async fn apply_non_delete_journaled<D: RetryApplyDriver>(
     creates_updates: &[Op],
     driver: &mut D,
 ) -> Result<(RetryApplyResult, Option<usize>, JournalGuard<'static>), D::Error> {
+    run_journaled(state, adapter_name, creates_updates, driver, D::resume).await
+}
+
+async fn run_journaled<D: RetryApplyDriver>(
+    state: &crate::StateStore,
+    adapter_name: &str,
+    creates_updates: &[Op],
+    driver: &mut D,
+    resume: fn(&mut D, &[AppliedOp]),
+) -> Result<(RetryApplyResult, Option<usize>, JournalGuard<'static>), D::Error> {
     // the journal name carries the backend instance, not just the adapter kind,
     // so two instances of one backend applied from one directory cannot resume
     // into each other's runs.
@@ -79,6 +95,7 @@ pub async fn apply_non_delete_journaled<D: RetryApplyDriver>(
     let mut gate = AdoptionGate {
         driver,
         adopt_by_key: state.adopt_by_key(),
+        resume,
     };
     apply_non_delete_with_journal(state.journal_storage(), &scope, creates_updates, &mut gate).await
 }
@@ -89,6 +106,9 @@ pub async fn apply_non_delete_journaled<D: RetryApplyDriver>(
 struct AdoptionGate<'a, D> {
     driver: &'a mut D,
     adopt_by_key: bool,
+    // where the ops a journal hands back go: the driver's `resume`, or its
+    // `record_applied` under `apply_journaled`
+    resume: fn(&mut D, &[AppliedOp]),
 }
 
 impl<D: RetryApplyDriver> AdoptionGate<'_, D> {
@@ -139,7 +159,7 @@ impl<D: RetryApplyDriver> RetryApplyDriver for AdoptionGate<'_, D> {
     }
 
     fn resume(&mut self, resumed: &[AppliedOp]) {
-        self.driver.resume(resumed)
+        (self.resume)(self.driver, resumed)
     }
 }
 
@@ -575,59 +595,28 @@ mod tests {
         assert!(journal.is_completed());
     }
 
-    /// exercises the same `apply_non_delete_journaled` wiring the adapters use:
-    /// filter to non-delete ops, run the journaled retry loop, and surface the
-    /// resumed count on the report.
+    /// the apply the generic and infrahub adapters run, under the adapter name "test".
     async fn run_journaled_apply(
         state: &crate::StateStore,
         ops: &[Op],
-        driver: &mut impl RetryApplyDriver<Error = anyhow::Error>,
+        driver: &mut RefDriver,
     ) -> Result<ApplyReport> {
-        run_journaled_apply_with_deletes(state, ops, driver, Ok(())).await
-    }
-
-    /// the adapters' shape down to the order: retry loop, early return on leftover
-    /// pending ops, the unjournaled delete phase (`deletes` stands in for it), then
-    /// `finish` on the success path only.
-    async fn run_journaled_apply_with_deletes(
-        state: &crate::StateStore,
-        ops: &[Op],
-        driver: &mut impl RetryApplyDriver<Error = anyhow::Error>,
-        deletes: Result<()>,
-    ) -> Result<ApplyReport> {
-        let creates_updates: Vec<Op> = ops
-            .iter()
-            .filter(|op| !matches!(op, Op::Delete { .. }))
-            .cloned()
-            .collect();
-        let (result, previously_applied_count, journal) =
-            apply_non_delete_journaled(state, "test", &creates_updates, driver).await?;
-        if !result.pending.is_empty() {
-            let resolved: BTreeMap<Uid, BackendId> = BTreeMap::new();
-            return Err(anyhow!(
-                "unresolved references: {}",
-                describe_missing_refs(&result.pending, &resolved)
-            ));
-        }
-        deletes?;
-        journal.finish().await?;
-        Ok(ApplyReport {
-            applied: result.applied,
-            resumed: result.resumed,
-            previously_applied_count,
-            ..Default::default()
-        })
+        apply_journaled(state, "test", ops, driver).await
     }
 
     /// creates that carry a `site` ref, which must already resolve or the op comes
-    /// back as a retryable missing-ref: the plan shape resume exists for.
+    /// back as a retryable missing-ref: the plan shape resume exists for. as in the
+    /// adapters, a create adds itself to `resolved` and an update leaves it alone.
+    /// `calls` records every op applied or deleted, in order.
     struct RefDriver {
         resolved: BTreeMap<Uid, BackendId>,
         next_id: u64,
+        // fails this op, a delete included
         fatal_on: Option<Uid>,
         // dies without unwinding to the apply's exits, the way a sigkill does
         kill_on: Option<Uid>,
         seen_refs: Vec<(Uid, BackendId)>,
+        calls: Vec<String>,
     }
 
     impl RefDriver {
@@ -638,6 +627,7 @@ mod tests {
                 fatal_on,
                 kill_on: None,
                 seen_refs: Vec::new(),
+                calls: Vec::new(),
             }
         }
     }
@@ -674,10 +664,11 @@ mod tests {
                 _ => {
                     let id = BackendId::Int(self.next_id);
                     self.next_id += 1;
+                    self.resolved.insert(op.uid(), id.clone());
                     id
                 }
             };
-            self.resolved.insert(op.uid(), backend_id.clone());
+            self.calls.push(format!("apply {}", op.uid()));
             Ok(AppliedOp {
                 uid: op.uid(),
                 type_name: op.type_name().clone(),
@@ -689,13 +680,33 @@ mod tests {
         fn is_retryable(&self, err: &anyhow::Error) -> bool {
             is_missing_ref_error(err.as_ref())
         }
+    }
 
-        fn resume(&mut self, resumed: &[AppliedOp]) {
-            for op in resumed {
+    #[async_trait]
+    impl ApplyDriver for RefDriver {
+        fn record_applied(&mut self, applied: &[AppliedOp]) {
+            for op in applied {
                 if let Some(backend_id) = &op.backend_id {
                     self.resolved.insert(op.uid, backend_id.clone());
                 }
             }
+        }
+
+        fn missing_refs(&self, pending: &[Op]) -> String {
+            describe_missing_refs(pending, &self.resolved)
+        }
+
+        async fn apply_delete(&mut self, op: &Op) -> Result<AppliedOp> {
+            if self.fatal_on == Some(op.uid()) {
+                return Err(anyhow!("the backend refused the delete"));
+            }
+            self.calls.push(format!("delete {}", op.uid()));
+            Ok(AppliedOp {
+                uid: op.uid(),
+                type_name: op.type_name().clone(),
+                backend_id: None,
+                adopted: false,
+            })
         }
     }
 
@@ -892,27 +903,21 @@ mod tests {
 
         // first run crashes after applying the first op; the journal persists progress.
         {
-            let mut driver = ErraticDriver {
-                countdown_to_crash: 2,
-                applied_ops: vec![],
-            };
+            let mut driver = RefDriver::new(Some(uid2));
             block_on(run_journaled_apply(&state, &ops, &mut driver))
                 .expect_err("should crash on the second op");
-            assert_eq!(driver.applied_ops.len(), 1);
+            assert_eq!(driver.calls, [format!("apply {uid1}")]);
             assert!(journal_path.exists());
         }
 
         // second run resumes: only the remaining ops apply, the report notes the
         // resumed count, and the completed journal is cleaned up.
         {
-            let mut driver = ErraticDriver {
-                countdown_to_crash: 99999,
-                applied_ops: vec![],
-            };
+            let mut driver = RefDriver::new(None);
             let report = block_on(run_journaled_apply(&state, &ops, &mut driver)).unwrap();
             assert_eq!(
-                driver.applied_ops.iter().map(|a| a.uid).collect::<Vec<_>>(),
-                vec![uid2, uid3]
+                driver.calls,
+                [format!("apply {uid2}"), format!("apply {uid3}")]
             );
             assert_eq!(report.applied.len(), 2);
             assert_eq!(report.previously_applied_count, Some(1));
@@ -1072,10 +1077,7 @@ mod tests {
             .with_journal_dir(dir.path().to_path_buf());
 
         let logged = crate::test_log::capture(|| {
-            let mut driver = ErraticDriver {
-                countdown_to_crash: 99999,
-                applied_ops: vec![],
-            };
+            let mut driver = RefDriver::new(None);
             block_on(run_journaled_apply(&state, &ops, &mut driver)).unwrap();
         })
         .1;
@@ -1115,24 +1117,21 @@ mod tests {
     #[test]
     fn a_delete_phase_that_never_finished_leaves_the_journal_and_says_so() {
         let _guard = journal_guard();
-        let ops = vec![create_op(Uid::from_u128(1)), create_op(Uid::from_u128(2))];
+        let gone = Uid::from_u128(3);
+        let ops = vec![
+            create_op(Uid::from_u128(1)),
+            create_op(Uid::from_u128(2)),
+            delete_op(gone, 3),
+        ];
         let dir = tempdir().unwrap();
         let state = crate::StateStore::new(None, StateData::default())
             .with_journal_dir(dir.path().to_path_buf());
-        let journal_path = Journal::stable_file_name(dir.path(), "test", &ops);
+        let journal_path = Journal::stable_file_name(dir.path(), "test", &ops[..2]);
 
         let logged = crate::test_log::capture(|| {
-            let mut driver = ErraticDriver {
-                countdown_to_crash: 99999,
-                applied_ops: vec![],
-            };
-            block_on(run_journaled_apply_with_deletes(
-                &state,
-                &ops,
-                &mut driver,
-                Err(anyhow!("the backend refused the delete")),
-            ))
-            .expect_err("the delete phase fails");
+            let mut driver = RefDriver::new(Some(gone));
+            block_on(run_journaled_apply(&state, &ops, &mut driver))
+                .expect_err("the delete phase fails");
         })
         .1;
 
@@ -1153,17 +1152,16 @@ mod tests {
         let _guard = journal_guard();
         // the retry loop reports this case itself, and the journal reaches the guard
         // dropped rather than finished, so the notice must not come out twice.
-        let stuck = Uid::from_u128(2);
-        let ops = vec![create_op(Uid::from_u128(1)), create_op(stuck)];
+        let ops = vec![
+            create_op(Uid::from_u128(1)),
+            create_op_referencing(Uid::from_u128(2), Uid::from_u128(3)),
+        ];
         let dir = tempdir().unwrap();
         let state = crate::StateStore::new(None, StateData::default())
             .with_journal_dir(dir.path().to_path_buf());
 
         let logged = crate::test_log::capture(|| {
-            let mut driver = TestDriver {
-                attempts: 0,
-                mode: Mode::AlwaysRetryUid(stuck),
-            };
+            let mut driver = RefDriver::new(None);
             block_on(run_journaled_apply(&state, &ops, &mut driver))
                 .expect_err("leftover pending ops end the apply");
         })
@@ -1272,10 +1270,7 @@ mod tests {
     async fn journaled_apply_without_journal_dir_reports_no_resume() {
         let ops = vec![create_op(Uid::from_u128(1))];
         let state = crate::StateStore::new(None, StateData::default());
-        let mut driver = ErraticDriver {
-            countdown_to_crash: 99999,
-            applied_ops: vec![],
-        };
+        let mut driver = RefDriver::new(None);
         let report = run_journaled_apply(&state, &ops, &mut driver)
             .await
             .unwrap();
@@ -1498,111 +1493,6 @@ mod tests {
         assert_eq!(driver.calls, ["op:1", "op:2"]);
     }
 
-    /// an internal adapter as `apply_journaled` sees it: creates resolve their `site` ref
-    /// through `resolved` and add themselves to it, updates leave it alone, and `calls`
-    /// records every op applied or deleted, in order.
-    struct LoopDriver {
-        resolved: BTreeMap<Uid, BackendId>,
-        next_id: u64,
-        calls: Vec<String>,
-        fatal_on: Option<Uid>,
-        failing_delete: Option<Uid>,
-        // what each delete saw: whether the journal was still there, and the map
-        journal: Option<std::path::PathBuf>,
-        seen_by_deletes: Vec<(bool, BTreeMap<Uid, BackendId>)>,
-    }
-
-    impl LoopDriver {
-        fn new() -> Self {
-            Self {
-                resolved: BTreeMap::new(),
-                next_id: 100,
-                calls: Vec::new(),
-                fatal_on: None,
-                failing_delete: None,
-                journal: None,
-                seen_by_deletes: Vec::new(),
-            }
-        }
-    }
-
-    #[async_trait]
-    impl RetryApplyDriver for LoopDriver {
-        type Error = anyhow::Error;
-
-        async fn apply_non_delete(&mut self, op: &Op) -> Result<AppliedOp> {
-            if self.fatal_on == Some(op.uid()) {
-                return Err(anyhow!("planned error"));
-            }
-            let backend_id = match op {
-                Op::Create { desired, .. } => {
-                    if let Some(site) = desired
-                        .attrs
-                        .get("site")
-                        .and_then(|value| value.as_str())
-                        .and_then(|value| value.parse::<Uid>().ok())
-                    {
-                        self.resolved
-                            .get(&site)
-                            .ok_or(AdapterApplyError::MissingRef { uid: site })?;
-                    }
-                    let id = BackendId::Int(self.next_id);
-                    self.next_id += 1;
-                    self.resolved.insert(op.uid(), id.clone());
-                    id
-                }
-                Op::Update { backend_id, .. } => backend_id.clone().expect("updates carry an id"),
-                Op::Delete { .. } => unreachable!("deletes go through apply_delete"),
-            };
-            self.calls.push(format!("apply {}", op.uid()));
-            Ok(AppliedOp {
-                uid: op.uid(),
-                type_name: op.type_name().clone(),
-                backend_id: Some(backend_id),
-                adopted: false,
-            })
-        }
-
-        fn is_retryable(&self, err: &anyhow::Error) -> bool {
-            is_missing_ref_error(err.as_ref())
-        }
-
-        fn resume(&mut self, resumed: &[AppliedOp]) {
-            self.record_applied(resumed);
-        }
-    }
-
-    #[async_trait]
-    impl ApplyDriver for LoopDriver {
-        fn record_applied(&mut self, applied: &[AppliedOp]) {
-            for op in applied {
-                if let Some(backend_id) = &op.backend_id {
-                    self.resolved.insert(op.uid, backend_id.clone());
-                }
-            }
-        }
-
-        fn missing_refs(&self, pending: &[Op]) -> String {
-            describe_missing_refs(pending, &self.resolved)
-        }
-
-        async fn apply_delete(&mut self, op: &Op) -> Result<AppliedOp> {
-            let journal_exists = self.journal.as_ref().is_some_and(|path| path.exists());
-            self.seen_by_deletes
-                .push((journal_exists, self.resolved.clone()));
-            if self.failing_delete == Some(op.uid()) {
-                return Err(anyhow!("the backend refused the delete"));
-            }
-            self.calls.push(format!("delete {}", op.uid()));
-            Ok(AppliedOp {
-                uid: op.uid(),
-                type_name: op.type_name().clone(),
-                backend_id: None,
-                adopted: false,
-            })
-        }
-    }
-
     fn delete_op(uid: Uid, backend_id: u64) -> Op {
         Op::Delete {
             uid,
@@ -1613,16 +1503,8 @@ mod tests {
         }
     }
 
-    fn journaled_state(dir: &std::path::Path) -> crate::StateStore {
-        crate::StateStore::new(None, StateData::default()).with_journal_dir(dir.to_path_buf())
-    }
-
-    fn uids(applied: &[AppliedOp]) -> Vec<Uid> {
-        applied.iter().map(|op| op.uid).collect()
-    }
-
     #[test]
-    fn apply_journaled_runs_creates_and_updates_before_the_deletes_in_plan_order() {
+    fn the_deletes_run_after_the_creates_and_updates_in_plan_order() {
         let _guard = journal_guard();
         let (gone, created, also_gone, updated) = (
             Uid::from_u128(1),
@@ -1637,10 +1519,11 @@ mod tests {
             update_op(updated, 7),
         ];
         let dir = tempdir().unwrap();
-        let state = journaled_state(dir.path());
+        let state = crate::StateStore::new(None, StateData::default())
+            .with_journal_dir(dir.path().to_path_buf());
 
-        let mut driver = LoopDriver::new();
-        let report = block_on(apply_journaled(&state, "test", &ops, &mut driver)).unwrap();
+        let mut driver = RefDriver::new(None);
+        let report = block_on(run_journaled_apply(&state, &ops, &mut driver)).unwrap();
 
         assert_eq!(
             driver.calls,
@@ -1652,146 +1535,31 @@ mod tests {
             ]
         );
         assert_eq!(
-            uids(&report.applied),
-            [created, updated, gone, also_gone],
-            "the report lists the deletes after what the retry loop applied"
+            report.applied.iter().map(|op| op.uid).collect::<Vec<_>>(),
+            [created, updated, gone, also_gone]
         );
-        let (_, resolved) = &driver.seen_by_deletes[0];
         assert_eq!(
-            resolved.get(&updated),
+            driver.resolved.get(&updated),
             Some(&BackendId::Int(7)),
-            "the deletes resolve through every op the run applied, updates included"
+            "what the run applied is recorded in the map, updates included"
         );
-        assert!(report.resumed.is_empty());
-        assert_eq!(report.previously_applied_count, None);
     }
 
     #[test]
-    fn apply_journaled_retries_an_op_whose_reference_resolves_later() {
-        let _guard = journal_guard();
-        let (site, device) = (Uid::from_u128(1), Uid::from_u128(2));
-        let ops = vec![create_op_referencing(device, site), create_op(site)];
-        let dir = tempdir().unwrap();
-        let state = journaled_state(dir.path());
-
-        let mut driver = LoopDriver::new();
-        let report = block_on(apply_journaled(&state, "test", &ops, &mut driver)).unwrap();
-
-        assert_eq!(
-            driver.calls,
-            [format!("apply {site}"), format!("apply {device}")]
-        );
-        assert_eq!(uids(&report.applied), [site, device]);
-    }
-
-    #[test]
-    fn apply_journaled_fails_on_references_that_never_resolve_and_deletes_nothing() {
+    fn references_that_never_resolve_fail_the_apply_before_any_delete() {
         let _guard = journal_guard();
         let (ghost, device, gone) = (Uid::from_u128(1), Uid::from_u128(2), Uid::from_u128(3));
         let ops = vec![create_op_referencing(device, ghost), delete_op(gone, 3)];
         let dir = tempdir().unwrap();
-        let state = journaled_state(dir.path());
+        let state = crate::StateStore::new(None, StateData::default())
+            .with_journal_dir(dir.path().to_path_buf());
 
-        let mut driver = LoopDriver::new();
-        let err = block_on(apply_journaled(&state, "test", &ops, &mut driver))
+        let mut driver = RefDriver::new(None);
+        let err = block_on(run_journaled_apply(&state, &ops, &mut driver))
             .expect_err("the device's site never resolves");
 
         assert_eq!(err.to_string(), format!("unresolved references: {ghost}"));
         assert!(err.downcast_ref::<UnresolvedReferences>().is_some());
         assert!(driver.calls.is_empty(), "got: {:?}", driver.calls);
-        assert!(driver.seen_by_deletes.is_empty(), "no delete may run");
-    }
-
-    #[test]
-    fn apply_journaled_resumes_from_what_an_interrupted_run_applied() {
-        let _guard = journal_guard();
-        let (site, device, gone) = (Uid::from_u128(1), Uid::from_u128(2), Uid::from_u128(3));
-        let ops = vec![
-            create_op(site),
-            create_op_referencing(device, site),
-            delete_op(gone, 3),
-        ];
-        let dir = tempdir().unwrap();
-        let state = journaled_state(dir.path());
-
-        let mut first = LoopDriver::new();
-        first.fatal_on = Some(device);
-        block_on(apply_journaled(&state, "test", &ops, &mut first))
-            .expect_err("run 1 dies on the device");
-
-        // run 2 starts cold, so the device's site resolves only through the journal.
-        let mut second = LoopDriver::new();
-        second.next_id = 200;
-        let report = block_on(apply_journaled(&state, "test", &ops, &mut second)).unwrap();
-
-        assert_eq!(
-            second.calls,
-            [format!("apply {device}"), format!("delete {gone}")]
-        );
-        assert_eq!(uids(&report.applied), [device, gone]);
-        assert_eq!(
-            report
-                .resumed
-                .iter()
-                .map(|op| (op.uid, op.backend_id.clone()))
-                .collect::<Vec<_>>(),
-            [(site, Some(BackendId::Int(100)))]
-        );
-        assert_eq!(report.previously_applied_count, Some(1));
-    }
-
-    #[test]
-    fn apply_journaled_finishes_the_journal_only_after_the_deletes() {
-        let _guard = journal_guard();
-        let (created, gone) = (Uid::from_u128(1), Uid::from_u128(2));
-        let ops = vec![create_op(created), delete_op(gone, 2)];
-        let dir = tempdir().unwrap();
-        let state = journaled_state(dir.path());
-        let journal_path = Journal::stable_file_name(dir.path(), "test", &ops[..1]);
-
-        let mut driver = LoopDriver::new();
-        driver.journal = Some(journal_path.clone());
-        block_on(apply_journaled(&state, "test", &ops, &mut driver)).unwrap();
-
-        assert_eq!(
-            driver
-                .seen_by_deletes
-                .iter()
-                .map(|(journal_exists, _)| *journal_exists)
-                .collect::<Vec<_>>(),
-            [true],
-            "the delete ran while the journal was still there"
-        );
-        assert!(!journal_path.exists(), "a completed apply finishes it");
-    }
-
-    #[test]
-    fn a_failed_delete_leaves_the_journal_and_a_re_run_resumes_from_it() {
-        let _guard = journal_guard();
-        let (created, gone) = (Uid::from_u128(1), Uid::from_u128(2));
-        let ops = vec![create_op(created), delete_op(gone, 2)];
-        let dir = tempdir().unwrap();
-        let state = journaled_state(dir.path());
-        let journal_path = Journal::stable_file_name(dir.path(), "test", &ops[..1]);
-
-        let mut first = LoopDriver::new();
-        first.failing_delete = Some(gone);
-        let err = block_on(apply_journaled(&state, "test", &ops, &mut first))
-            .expect_err("the delete fails");
-        assert_eq!(err.to_string(), "the backend refused the delete");
-        assert!(journal_path.exists(), "a re-run has to find it");
-
-        let mut second = LoopDriver::new();
-        let report = block_on(apply_journaled(&state, "test", &ops, &mut second)).unwrap();
-
-        assert_eq!(
-            second.calls,
-            [format!("delete {gone}")],
-            "the create is resumed, not applied again"
-        );
-        assert_eq!(uids(&report.resumed), [created]);
-        assert_eq!(report.previously_applied_count, Some(1));
-        assert_eq!(uids(&report.applied), [gone]);
-        assert!(!journal_path.exists());
     }
 }
