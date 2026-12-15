@@ -1,0 +1,1 @@
+- `alembic-engine`: `apply_journaled` runs a whole resumable apply, deletes included, for an adapter that implements the new `ApplyDriver` trait, and fails with the new `UnresolvedReferences` error when references never resolve (#550)

@@ -6,9 +6,9 @@ use alembic_adapter_sdk::{
 };
 use alembic_core::{key_string, FieldType, JsonMap, Key, Schema, TypeName, Uid};
 use alembic_engine::{
-    apply_non_delete_journaled, build_key_from_schema, normalize_attrs_refs,
-    resolve_ref_keyed_identity, resolve_value_for_type, resolved_ids_identity,
-    state_mappings_from_state, Adapter, Emitter, ObservedState, Observer, RawNode, StateStore,
+    apply_journaled, build_key_from_schema, normalize_attrs_refs, resolve_ref_keyed_identity,
+    resolve_value_for_type, resolved_ids_identity, state_mappings_from_state, Adapter, ApplyDriver,
+    Emitter, ObservedState, Observer, RawNode, StateStore,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -797,42 +797,33 @@ impl Emitter for InfrahubAdapter {
         let schema_info = self.load_schema_info().await?;
         validate_schema(schema, &schema_info)?;
 
-        let mut applied = Vec::new();
         let mut resolved = resolved_ids_identity(state);
         for op in ops {
             if let Op::Create { uid, .. } = op {
                 resolved.remove(uid);
             }
         }
-        let mut creates_updates = Vec::new();
-        let mut deletes = Vec::new();
-        for op in ops {
-            match op {
-                Op::Delete { .. } => deletes.push(op.clone()),
-                _ => creates_updates.push(op.clone()),
-            }
-        }
 
-        struct ApplyDriver<'a> {
+        struct Driver<'a> {
             adapter: &'a InfrahubAdapter,
             schema: &'a Schema,
-            resolved: &'a mut BTreeMap<Uid, BackendId>,
+            resolved: BTreeMap<Uid, BackendId>,
         }
 
         #[async_trait]
-        impl RetryApplyDriver for ApplyDriver<'_> {
+        impl RetryApplyDriver for Driver<'_> {
             type Error = anyhow::Error;
 
             async fn apply_non_delete(&mut self, op: &Op) -> Result<AppliedOp> {
                 match op {
                     Op::Create { .. } => {
                         self.adapter
-                            .apply_create(op, self.schema, self.resolved)
+                            .apply_create(op, self.schema, &mut self.resolved)
                             .await
                     }
                     Op::Update { .. } => {
                         self.adapter
-                            .apply_update(op, self.schema, self.resolved)
+                            .apply_update(op, self.schema, &self.resolved)
                             .await
                     }
                     Op::Delete { .. } => Err(anyhow!("delete ops not supported here")),
@@ -842,47 +833,35 @@ impl Emitter for InfrahubAdapter {
             fn is_retryable(&self, err: &anyhow::Error) -> bool {
                 is_missing_ref_error(err.as_ref())
             }
+        }
 
-            fn resume(&mut self, resumed: &[AppliedOp]) {
-                for op in resumed {
+        #[async_trait]
+        impl ApplyDriver for Driver<'_> {
+            fn record_applied(&mut self, applied: &[AppliedOp]) {
+                for op in applied {
                     if let Some(backend_id) = &op.backend_id {
                         self.resolved.insert(op.uid, backend_id.clone());
                     }
                 }
             }
+
+            fn missing_refs(&self, pending: &[Op]) -> String {
+                describe_missing_refs(pending, &self.resolved)
+            }
+
+            async fn apply_delete(&mut self, op: &Op) -> Result<AppliedOp> {
+                self.adapter
+                    .apply_delete(op, self.schema, &self.resolved)
+                    .await
+            }
         }
 
-        let mut driver = ApplyDriver {
+        let mut driver = Driver {
             adapter: self,
             schema,
-            resolved: &mut resolved,
+            resolved,
         };
-        let (retry_result, previously_applied_count, journal) =
-            apply_non_delete_journaled(state, "infrahub", &creates_updates, &mut driver).await?;
-        if !retry_result.pending.is_empty() {
-            let missing = describe_missing_refs(&retry_result.pending, &resolved);
-            return Err(anyhow!("unresolved references: {missing}"));
-        }
-
-        let resumed = retry_result.resumed;
-        for applied_op in retry_result.applied {
-            if let Some(backend_id) = &applied_op.backend_id {
-                resolved.insert(applied_op.uid, backend_id.clone());
-            }
-            applied.push(applied_op);
-        }
-
-        for op in deletes {
-            applied.push(self.apply_delete(&op, schema, &resolved).await?);
-        }
-        journal.finish().await?;
-
-        Ok(ApplyReport {
-            applied,
-            resumed,
-            previously_applied_count,
-            ..Default::default()
-        })
+        apply_journaled(state, "infrahub", ops, &mut driver).await
     }
 
     async fn ensure_schema(&self, schema: &Schema) -> Result<ProvisionReport> {

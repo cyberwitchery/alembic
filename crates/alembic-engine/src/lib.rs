@@ -44,7 +44,9 @@ pub use adapter_ops::{
     state_mappings_from_state, RawNode, RefMappings,
 };
 pub use alembic_adapter_sdk::journal::Journal;
-pub use apply_retry::apply_non_delete_journaled;
+pub use apply_retry::{
+    apply_journaled, apply_non_delete_journaled, ApplyDriver, UnresolvedReferences,
+};
 pub use document::{explain_parse_error, DocumentKind};
 pub use drift::{ChangedEntry, DriftEntry, DriftReport};
 pub use endpoint::normalize_endpoint;
