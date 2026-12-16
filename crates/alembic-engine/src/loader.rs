@@ -71,6 +71,10 @@ impl<'de> Deserialize<'de> for AuthoredUid {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         struct AuthoredUidVisitor;
 
+        fn read_as_number<E: de::Error>() -> E {
+            E::custom("uid reads as a number; quote it")
+        }
+
         impl<'de> Visitor<'de> for AuthoredUidVisitor {
             type Value = AuthoredUid;
 
@@ -82,10 +86,14 @@ impl<'de> Deserialize<'de> for AuthoredUid {
                 Uid::deserialize(de::value::StrDeserializer::<E>::new(value)).map(AuthoredUid)
             }
 
-            // a uuid of 32 digits overflows an integer, so unquoted it arrives here
-            // with its text already lost.
+            // an unquoted uuid of only digits reads as a number, its text already
+            // lost: 32 digits as an integer, a leading zero or an `e` as a float.
+            fn visit_u128<E: de::Error>(self, _: u128) -> std::result::Result<AuthoredUid, E> {
+                Err(read_as_number())
+            }
+
             fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<AuthoredUid, E> {
-                Err(E::custom("uid reads as a number; quote it"))
+                Err(read_as_number())
             }
 
             fn visit_map<A: MapAccess<'de>>(
@@ -616,13 +624,19 @@ objects:
     #[test]
     fn an_unquoted_all_digit_uid_says_to_quote_it() {
         let object = "    type: dcim.site\n    key: { slug: fra1 }\n";
-        let (_dir, path) = write_inventory(&format!(
-            "  - uid: 11111111111111111111111111111111\n{object}"
-        ));
-        let err = format!("{:#}", load_inventory(&path).unwrap_err());
-        assert!(err.contains("inv.yaml"), "{err}");
-        assert!(err.contains("uid reads as a number; quote it"), "{err}");
-        assert!(err.contains("line 16"), "{err}");
+        for uid in [
+            "11111111111111111111111111111111",
+            "12345678901234567890123456789e12",
+        ] {
+            let (_dir, path) = write_inventory(&format!("  - uid: {uid}\n{object}"));
+            let err = format!("{:#}", load_inventory(&path).unwrap_err());
+            assert!(err.contains("inv.yaml"), "{uid}: {err}");
+            assert!(
+                err.contains("uid reads as a number; quote it"),
+                "{uid}: {err}"
+            );
+            assert!(err.contains("line 16"), "{uid}: {err}");
+        }
 
         let (_dir, path) = write_inventory(&format!(
             "  - uid: \"11111111111111111111111111111111\"\n{object}"

@@ -19,8 +19,9 @@ impl Error {
 }
 
 /// parse a yaml document. only `true`/`false` are booleans, so `no` or `on`
-/// stay strings, a duplicate key is an error, and errors carry a line and
-/// column but never echo the source (a config can hold a token).
+/// stay strings, a quoted value is never a number or a bool, a duplicate key is
+/// an error, and errors carry a line and column but never echo the source (a
+/// config can hold a token).
 pub fn from_str<T: DeserializeOwned>(raw: &str) -> Result<T, Error> {
     let options = serde_saphyr::options! {
         strict_booleans: true,
@@ -54,6 +55,23 @@ mod tests {
             value,
             json!({"a": "no", "b": "on", "c": "y", "d": true, "e": false})
         );
+    }
+
+    #[test]
+    fn a_quoted_value_is_never_a_number_or_a_bool() {
+        assert!(from_str::<u16>("\"16\"\n").is_err());
+        assert!(from_str::<bool>("'true'\n").is_err());
+    }
+
+    // serde_json keeps it exactly with its `arbitrary_precision` feature, which
+    // starlark turns on in the engine, and refuses it without; neither rounds.
+    #[test]
+    fn an_integer_past_64_bits_is_never_rounded() {
+        for n in ["18446744073709551616", "-9223372036854775809"] {
+            if let Ok(value) = from_str::<Value>(&format!("a: {n}\n")) {
+                assert_eq!(value["a"].to_string(), n);
+            }
+        }
     }
 
     #[test]
