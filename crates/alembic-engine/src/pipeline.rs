@@ -3,7 +3,7 @@ use crate::sort_ops_for_apply;
 use crate::types::{Backend, Effects, ObservedState, Observer, Plan, CANNOT_OBSERVE};
 use crate::StateStore;
 use alembic_adapter_sdk::{ApplyReport, Op, ProvisionReport, Tense};
-use alembic_core::{Inventory, TypeName};
+use alembic_core::{Inventory, TypeName, Uid};
 use anyhow::{anyhow, Result};
 use std::collections::BTreeSet;
 
@@ -219,6 +219,28 @@ pub fn guard_drift_report(backend: &Backend) -> Result<()> {
     }
 }
 
+/// refuse a write report naming an op the write was not handed. every entry goes
+/// into state, so one outside the plan would rebind an object nothing planned.
+fn guard_report_ops(report: &ApplyReport, ops: &[Op]) -> Result<()> {
+    let planned: BTreeSet<(&TypeName, Uid)> =
+        ops.iter().map(|op| (op.type_name(), op.uid())).collect();
+    let stray: Vec<String> = report
+        .resumed
+        .iter()
+        .chain(&report.applied)
+        .filter(|applied| !planned.contains(&(&applied.type_name, applied.uid)))
+        .map(|applied| format!("{} {}", applied.type_name, applied.uid))
+        .collect();
+    if stray.is_empty() {
+        return Ok(());
+    }
+    Err(anyhow!(
+        "the backend reported ops this plan does not hold, so apply binds nothing from \
+         this write:\n{}",
+        bullet_list(&stray)
+    ))
+}
+
 /// refuse a write that bound a create to an existing object of the same key when
 /// the plan does not adopt by key. the built-in writers are refused at that create
 /// (`AdoptionGate`); an external adapter runs its whole write first, so its report
@@ -306,6 +328,7 @@ pub(crate) async fn apply(
     let adopt_by_key = plan.adopt_by_key.unwrap_or(true);
     state.set_adopt_by_key(adopt_by_key);
     let mut apply_report = emitter.write(&plan.schema, &ordered, state).await?;
+    guard_report_ops(&apply_report, &ordered)?;
     guard_key_adoption(&apply_report, &ordered, adopt_by_key)?;
 
     if let Some(provision_report) = provision_report {
