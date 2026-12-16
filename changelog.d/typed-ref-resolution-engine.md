@@ -1,0 +1,1 @@
+- **breaking** `alembic-engine`: `resolved_ids_from_state` and `resolved_ids_identity` return the new `ResolvedIds`, keyed by type and uid, which `build_request_body`, `resolve_value_for_type` and `query_filters_from_key` take; the new `describe_missing_refs` names a ref not bound under its target type

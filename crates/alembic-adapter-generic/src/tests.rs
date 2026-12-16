@@ -207,7 +207,7 @@ fn test_resolve_attrs() {
             ref_to("site"),
             false,
             serde_json::json!({"f": uid(0).to_string()}),
-            BTreeMap::from([(uid(0), BackendId::Int(123))]),
+            vec![("site", uid(0), BackendId::Int(123))],
             Body::Ok(serde_json::json!({"f": 123})),
         ),
         (
@@ -217,10 +217,10 @@ fn test_resolve_attrs() {
             },
             false,
             serde_json::json!({"f": [uid(1).to_string(), uid(2).to_string()]}),
-            BTreeMap::from([
-                (uid(1), BackendId::Int(1)),
-                (uid(2), BackendId::String("abc".to_string())),
-            ]),
+            vec![
+                ("tag", uid(1), BackendId::Int(1)),
+                ("tag", uid(2), BackendId::String("abc".to_string())),
+            ],
             Body::Ok(serde_json::json!({"f": [1, "abc"]})),
         ),
         // the encode closure for a string backend id.
@@ -229,7 +229,7 @@ fn test_resolve_attrs() {
             ref_to("site"),
             false,
             serde_json::json!({"f": uid(0).to_string()}),
-            BTreeMap::from([(uid(0), BackendId::String("abc-123".to_string()))]),
+            vec![("site", uid(0), BackendId::String("abc-123".to_string()))],
             Body::Ok(serde_json::json!({"f": "abc-123"})),
         ),
         // an unresolved ref uid still surfaces the shared MissingRef error.
@@ -238,7 +238,7 @@ fn test_resolve_attrs() {
             ref_to("site"),
             false,
             serde_json::json!({"f": uid(0).to_string()}),
-            BTreeMap::new(),
+            vec![],
             Body::Err("missing referenced uid"),
         ),
         // a null value for a nullable ref must pass straight through as json null
@@ -249,7 +249,7 @@ fn test_resolve_attrs() {
             ref_to("site"),
             true,
             serde_json::json!({"f": null}),
-            BTreeMap::new(),
+            vec![],
             Body::Ok(serde_json::json!({"f": null})),
         ),
         (
@@ -257,7 +257,7 @@ fn test_resolve_attrs() {
             FieldType::String,
             false,
             serde_json::json!({"name": "site1"}),
-            BTreeMap::new(),
+            vec![],
             Body::Ok(serde_json::json!({"name": "site1"})),
         ),
         (
@@ -265,7 +265,7 @@ fn test_resolve_attrs() {
             FieldType::String,
             false,
             serde_json::json!({"unknown_field": "value"}),
-            BTreeMap::new(),
+            vec![],
             Body::Err("missing schema for field"),
         ),
         (
@@ -275,7 +275,7 @@ fn test_resolve_attrs() {
             },
             false,
             serde_json::json!({"members": [uid(0).to_string()]}),
-            BTreeMap::from([(uid(0), BackendId::Int(123))]),
+            vec![("site", uid(0), BackendId::Int(123))],
             Body::Ok(serde_json::json!({"members": [123]})),
         ),
         (
@@ -285,7 +285,7 @@ fn test_resolve_attrs() {
             },
             false,
             serde_json::json!({"links": {"primary": uid(0).to_string()}}),
-            BTreeMap::from([(uid(0), BackendId::String("dev-9".to_string()))]),
+            vec![("site", uid(0), BackendId::String("dev-9".to_string()))],
             Body::Ok(serde_json::json!({"links": {"primary": "dev-9"}})),
         ),
         // the nested uid cannot be resolved, and the retry loop needs MissingRef.
@@ -296,12 +296,16 @@ fn test_resolve_attrs() {
             },
             false,
             serde_json::json!({"members": [uid(0).to_string()]}),
-            BTreeMap::new(),
+            vec![],
             Body::MissingRef,
         ),
     ];
-    for (field, field_type, nullable, attrs, resolved, expected) in cases {
+    for (field, field_type, nullable, attrs, bound, expected) in cases {
         let label = format!("{field_type:?} {attrs}");
+        let mut resolved = ResolvedIds::default();
+        for (type_name, uid, id) in bound {
+            resolved.insert(type_name, uid, id);
+        }
         let type_schema = TypeSchema {
             key: BTreeMap::new(),
             fields: BTreeMap::from([(
@@ -2302,4 +2306,61 @@ async fn test_a_same_origin_redirect_is_followed() {
 
     assert_eq!(target.calls(), 1);
     assert_eq!(observed_names(&state), vec!["leaf01"]);
+}
+
+#[tokio::test]
+async fn a_ref_to_a_retyped_object_writes_the_id_of_its_live_type() {
+    // the site was a `zone` before a retype that has not deleted the old row, so
+    // state still binds its uid under both types; the device's `site` field
+    // targets `site`, so the write carries that binding's id, not the zone's.
+    let server = MockServer::start();
+    let mock = server.mock(|when, then| {
+        when.method(PATCH)
+            .path("/api/devices/42")
+            .json_body(serde_json::json!({"name": "leaf01", "site": 1}));
+        then.status(200)
+            .header("content-type", "application/json")
+            .json_body(serde_json::json!({"id": 42, "name": "leaf01"}));
+    });
+
+    let mut state = new_state_store();
+    let uid = Uid::new_v4();
+    state.set_backend_id(TypeName::new("device".to_string()), uid, BackendId::Int(42));
+    let site_uid = Uid::new_v4();
+    state.set_backend_id(
+        TypeName::new("site".to_string()),
+        site_uid,
+        BackendId::Int(1),
+    );
+    state.set_backend_id(
+        TypeName::new("zone".to_string()),
+        site_uid,
+        BackendId::Int(9),
+    );
+
+    let adapter = GenericAdapter::new(test_config(&server.base_url())).unwrap();
+    let desired = alembic_core::Object {
+        uid,
+        type_name: TypeName::new("device".to_string()),
+        key: Key::from(BTreeMap::from([(
+            "name".to_string(),
+            serde_json::json!("leaf01"),
+        )])),
+        attrs: BTreeMap::from([
+            ("name".to_string(), serde_json::json!("leaf01")),
+            ("site".to_string(), serde_json::json!(site_uid.to_string())),
+        ])
+        .into(),
+        source: None,
+    };
+    let ops = vec![Op::Update {
+        uid,
+        type_name: TypeName::new("device".to_string()),
+        desired,
+        backend_id: Some(BackendId::Int(42)),
+        changes: vec![],
+    }];
+
+    adapter.write(&test_schema(), &ops, &state).await.unwrap();
+    mock.assert();
 }
