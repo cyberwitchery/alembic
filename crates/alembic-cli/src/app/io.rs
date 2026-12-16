@@ -273,6 +273,23 @@ mod tests {
     }
 
     #[test]
+    fn a_yaml_output_writes_numbers_as_numbers() {
+        // the cli links starlark, which turns on serde_json's `arbitrary_precision`,
+        // so these are held as digits and keep their full width.
+        let value: serde_json::Value = alembic_engine::yaml::from_str(
+            "small: 5\nneg: -9223372036854775809\nwide: 18446744073709551616\nratio: 1.5\n",
+        )
+        .unwrap();
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ir.yaml");
+        write_output(&path, "ir", &value).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "neg: -9223372036854775809\nratio: 1.5\nsmall: 5\nwide: 18446744073709551616\n"
+        );
+    }
+
+    #[test]
     fn read_plan_hints_when_given_an_inventory_instead_of_a_plan() {
         // the doc is a valid inventory (schema + objects), just not a plan; every
         // extension the reader takes must reject it with the same hint.
