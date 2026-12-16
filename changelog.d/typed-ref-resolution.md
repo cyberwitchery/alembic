@@ -1,0 +1,1 @@
+- apply: a ref resolves through the binding of the type its field targets, so a uid still bound under its old type after a retype no longer writes the old object's id into refs to it
