@@ -1,0 +1,1 @@
+- yaml: a `-o *.yaml` output and the `.infrahub.yml` the infrahub adapter rewrites write a number as a number, not as a `$serde_json::private::Number` mapping

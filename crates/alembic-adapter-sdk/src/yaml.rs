@@ -4,7 +4,7 @@
 //! without linking the engine.
 
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::ser::{self, Serialize, Serializer};
 
 /// a yaml read or write failure. it carries a line and column but never the
 /// source, and names no yaml library, so swapping one is not a breaking change.
@@ -38,9 +38,319 @@ pub fn from_str<T: DeserializeOwned>(raw: &str) -> Result<T, Error> {
     }
 }
 
-/// serialize a value as a yaml document.
+/// serialize a value as a yaml document. a serde_json number is written as the
+/// number it holds, also under serde_json's `arbitrary_precision`.
 pub fn to_string<T: Serialize>(value: &T) -> Result<String, Error> {
-    serde_saphyr::to_string(value).map_err(Error::new)
+    serde_saphyr::to_string(&PlainNumbers(value)).map_err(Error::new)
+}
+
+/// under its `arbitrary_precision` feature, which starlark turns on, serde_json
+/// serializes a number as a one-field struct of this name holding its digits.
+/// only serde_json's own writer knows it; any other writes it as a mapping.
+const JSON_NUMBER: &str = "$serde_json::private::Number";
+
+/// `T`, serialized through [`Plain`].
+struct PlainNumbers<'a, T: ?Sized>(&'a T);
+
+impl<T: Serialize + ?Sized> Serialize for PlainNumbers<'_, T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(Plain(serializer))
+    }
+}
+
+/// a serializer, or one of its compound states, that passes everything through
+/// but writes a [`JSON_NUMBER`] struct as the number it holds.
+struct Plain<S>(S);
+
+/// a struct as it passes through [`Plain`]: an ordinary one, or a serde_json
+/// number waiting for its digits.
+enum PlainStruct<S: Serializer> {
+    Struct(S::SerializeStruct),
+    Number(S, Option<String>),
+}
+
+fn write_number<S: Serializer>(serializer: S, digits: &str) -> Result<S::Ok, S::Error> {
+    if let Ok(n) = digits.parse::<i64>() {
+        serializer.serialize_i64(n)
+    } else if let Ok(n) = digits.parse::<u64>() {
+        serializer.serialize_u64(n)
+    } else if let Ok(n) = digits.parse::<i128>() {
+        serializer.serialize_i128(n)
+    } else if let Ok(n) = digits.parse::<u128>() {
+        serializer.serialize_u128(n)
+    } else {
+        let n = digits.parse::<f64>().map_err(ser::Error::custom)?;
+        serializer.serialize_f64(n)
+    }
+}
+
+macro_rules! forward {
+    ($($method:ident($ty:ty)),* $(,)?) => {
+        $(fn $method(self, v: $ty) -> Result<S::Ok, S::Error> {
+            self.0.$method(v)
+        })*
+    };
+}
+
+impl<S: Serializer> Serializer for Plain<S> {
+    type Ok = S::Ok;
+    type Error = S::Error;
+    type SerializeSeq = Plain<S::SerializeSeq>;
+    type SerializeTuple = Plain<S::SerializeTuple>;
+    type SerializeTupleStruct = Plain<S::SerializeTupleStruct>;
+    type SerializeTupleVariant = Plain<S::SerializeTupleVariant>;
+    type SerializeMap = Plain<S::SerializeMap>;
+    type SerializeStruct = PlainStruct<S>;
+    type SerializeStructVariant = Plain<S::SerializeStructVariant>;
+
+    forward!(
+        serialize_bool(bool),
+        serialize_i8(i8),
+        serialize_i16(i16),
+        serialize_i32(i32),
+        serialize_i64(i64),
+        serialize_i128(i128),
+        serialize_u8(u8),
+        serialize_u16(u16),
+        serialize_u32(u32),
+        serialize_u64(u64),
+        serialize_u128(u128),
+        serialize_f32(f32),
+        serialize_f64(f64),
+        serialize_char(char),
+        serialize_str(&str),
+        serialize_bytes(&[u8]),
+        serialize_unit_struct(&'static str),
+    );
+
+    fn serialize_none(self) -> Result<S::Ok, S::Error> {
+        self.0.serialize_none()
+    }
+
+    fn serialize_some<T: Serialize + ?Sized>(self, v: &T) -> Result<S::Ok, S::Error> {
+        self.0.serialize_some(&PlainNumbers(v))
+    }
+
+    fn serialize_unit(self) -> Result<S::Ok, S::Error> {
+        self.0.serialize_unit()
+    }
+
+    fn serialize_unit_variant(
+        self,
+        name: &'static str,
+        index: u32,
+        variant: &'static str,
+    ) -> Result<S::Ok, S::Error> {
+        self.0.serialize_unit_variant(name, index, variant)
+    }
+
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(
+        self,
+        name: &'static str,
+        v: &T,
+    ) -> Result<S::Ok, S::Error> {
+        self.0.serialize_newtype_struct(name, &PlainNumbers(v))
+    }
+
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
+        self,
+        name: &'static str,
+        index: u32,
+        variant: &'static str,
+        v: &T,
+    ) -> Result<S::Ok, S::Error> {
+        self.0
+            .serialize_newtype_variant(name, index, variant, &PlainNumbers(v))
+    }
+
+    fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, S::Error> {
+        self.0.serialize_seq(len).map(Plain)
+    }
+
+    fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple, S::Error> {
+        self.0.serialize_tuple(len).map(Plain)
+    }
+
+    fn serialize_tuple_struct(
+        self,
+        name: &'static str,
+        len: usize,
+    ) -> Result<Self::SerializeTupleStruct, S::Error> {
+        self.0.serialize_tuple_struct(name, len).map(Plain)
+    }
+
+    fn serialize_tuple_variant(
+        self,
+        name: &'static str,
+        index: u32,
+        variant: &'static str,
+        len: usize,
+    ) -> Result<Self::SerializeTupleVariant, S::Error> {
+        self.0
+            .serialize_tuple_variant(name, index, variant, len)
+            .map(Plain)
+    }
+
+    fn serialize_map(self, len: Option<usize>) -> Result<Self::SerializeMap, S::Error> {
+        self.0.serialize_map(len).map(Plain)
+    }
+
+    fn serialize_struct(
+        self,
+        name: &'static str,
+        len: usize,
+    ) -> Result<Self::SerializeStruct, S::Error> {
+        if name == JSON_NUMBER {
+            Ok(PlainStruct::Number(self.0, None))
+        } else {
+            self.0.serialize_struct(name, len).map(PlainStruct::Struct)
+        }
+    }
+
+    fn serialize_struct_variant(
+        self,
+        name: &'static str,
+        index: u32,
+        variant: &'static str,
+        len: usize,
+    ) -> Result<Self::SerializeStructVariant, S::Error> {
+        self.0
+            .serialize_struct_variant(name, index, variant, len)
+            .map(Plain)
+    }
+
+    fn is_human_readable(&self) -> bool {
+        self.0.is_human_readable()
+    }
+}
+
+impl<C: ser::SerializeSeq> ser::SerializeSeq for Plain<C> {
+    type Ok = C::Ok;
+    type Error = C::Error;
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, v: &T) -> Result<(), C::Error> {
+        self.0.serialize_element(&PlainNumbers(v))
+    }
+
+    fn end(self) -> Result<C::Ok, C::Error> {
+        self.0.end()
+    }
+}
+
+impl<C: ser::SerializeTuple> ser::SerializeTuple for Plain<C> {
+    type Ok = C::Ok;
+    type Error = C::Error;
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, v: &T) -> Result<(), C::Error> {
+        self.0.serialize_element(&PlainNumbers(v))
+    }
+
+    fn end(self) -> Result<C::Ok, C::Error> {
+        self.0.end()
+    }
+}
+
+impl<C: ser::SerializeTupleStruct> ser::SerializeTupleStruct for Plain<C> {
+    type Ok = C::Ok;
+    type Error = C::Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, v: &T) -> Result<(), C::Error> {
+        self.0.serialize_field(&PlainNumbers(v))
+    }
+
+    fn end(self) -> Result<C::Ok, C::Error> {
+        self.0.end()
+    }
+}
+
+impl<C: ser::SerializeTupleVariant> ser::SerializeTupleVariant for Plain<C> {
+    type Ok = C::Ok;
+    type Error = C::Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, v: &T) -> Result<(), C::Error> {
+        self.0.serialize_field(&PlainNumbers(v))
+    }
+
+    fn end(self) -> Result<C::Ok, C::Error> {
+        self.0.end()
+    }
+}
+
+impl<C: ser::SerializeMap> ser::SerializeMap for Plain<C> {
+    type Ok = C::Ok;
+    type Error = C::Error;
+
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, k: &T) -> Result<(), C::Error> {
+        self.0.serialize_key(&PlainNumbers(k))
+    }
+
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, v: &T) -> Result<(), C::Error> {
+        self.0.serialize_value(&PlainNumbers(v))
+    }
+
+    fn end(self) -> Result<C::Ok, C::Error> {
+        self.0.end()
+    }
+}
+
+impl<C: ser::SerializeStructVariant> ser::SerializeStructVariant for Plain<C> {
+    type Ok = C::Ok;
+    type Error = C::Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(
+        &mut self,
+        key: &'static str,
+        v: &T,
+    ) -> Result<(), C::Error> {
+        self.0.serialize_field(key, &PlainNumbers(v))
+    }
+
+    fn skip_field(&mut self, key: &'static str) -> Result<(), C::Error> {
+        self.0.skip_field(key)
+    }
+
+    fn end(self) -> Result<C::Ok, C::Error> {
+        self.0.end()
+    }
+}
+
+impl<S: Serializer> ser::SerializeStruct for PlainStruct<S> {
+    type Ok = S::Ok;
+    type Error = S::Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(
+        &mut self,
+        key: &'static str,
+        v: &T,
+    ) -> Result<(), S::Error> {
+        match self {
+            PlainStruct::Struct(inner) => inner.serialize_field(key, &PlainNumbers(v)),
+            PlainStruct::Number(_, digits) => match serde_json::to_value(v) {
+                Ok(serde_json::Value::String(text)) => {
+                    *digits = Some(text);
+                    Ok(())
+                }
+                _ => Err(ser::Error::custom("a json number without its digits")),
+            },
+        }
+    }
+
+    fn skip_field(&mut self, key: &'static str) -> Result<(), S::Error> {
+        match self {
+            PlainStruct::Struct(inner) => inner.skip_field(key),
+            PlainStruct::Number(..) => Ok(()),
+        }
+    }
+
+    fn end(self) -> Result<S::Ok, S::Error> {
+        match self {
+            PlainStruct::Struct(inner) => inner.end(),
+            PlainStruct::Number(serializer, Some(digits)) => write_number(serializer, &digits),
+            PlainStruct::Number(_, None) => {
+                Err(ser::Error::custom("a json number without its digits"))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -95,6 +405,15 @@ mod tests {
     fn errors_do_not_echo_the_source() {
         let err = from_str::<Vec<String>>("token: hunter2\n").unwrap_err();
         assert!(!format!("{err:#}").contains("hunter2"), "{err:#}");
+    }
+
+    #[test]
+    fn a_json_number_writes_as_a_number() {
+        let value = json!({"a": 5, "b": -1, "c": 1.5, "d": u64::MAX});
+        assert_eq!(
+            to_string(&value).unwrap(),
+            "a: 5\nb: -1\nc: 1.5\nd: 18446744073709551615\n"
+        );
     }
 
     #[test]
