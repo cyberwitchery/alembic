@@ -289,6 +289,10 @@ for a journaled write; and `provision`, both below. every key is optional, so a
 write that applied nothing answers `{}`. apply sends the method on every run, including a converged one whose
 plan carries no ops.
 
+every `applied` and `resumed` entry names an op of the request by its `uid` and
+`type_name`. the host refuses a result naming any other, and binds nothing from
+it.
+
 the result may also carry a `provision` key, in the same shape `ensure_schema`
 returns, for anything the write itself provisioned. this is for what only the ops
 reveal: the built-in netbox and nautobot adapters create the tags their objects
