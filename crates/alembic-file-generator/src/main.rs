@@ -1,8 +1,9 @@
 //! generate files for testing (a huge plan.json or inventory.json)
 
 use alembic_adapter_sdk::Op;
+use alembic_core::tree::fields_to_json;
 use alembic_core::{
-    key_string, uid_v5, Inventory, JsonMap, Key, Object, Schema, Scope, ScopeEntry, ScopeValues,
+    uid_v5, Fields, Inventory, Key, Node, Object, Ref, Schema, Scope, ScopeEntry, ScopeValues,
     TypeName, Uid,
 };
 use alembic_engine::Plan;
@@ -258,14 +259,14 @@ fn render(kind: Kind, adapter: Adapter, num_devices: usize, cabling: &Cabling) -
     .context("serializing artifact")
 }
 
-/// build a plan of create operations, one per generated object.
+/// build a plan of create operations, one per generated object, each carrying
+/// the object as the engine joins it with the schema.
 fn build_plan(adapter: Adapter, num_devices: usize, cabling: &Cabling) -> Result<Plan> {
-    let ops = objects(adapter, num_devices, cabling)?
-        .into_iter()
-        .map(create_op)
-        .collect();
+    let tree = alembic_engine::join(&build_inventory(adapter, num_devices, cabling)?)
+        .context("joining the generated objects with their schema")?;
+    let ops = tree.nodes().iter().cloned().map(create_op).collect();
     Ok(Plan {
-        schema: schema(adapter)?,
+        schema: tree.schema().clone(),
         ops,
         summary: None,
         schema_preview: None,
@@ -307,10 +308,10 @@ fn scope(adapter: Adapter, schema: &Schema) -> Option<Scope> {
     Some(Scope(entries.collect()))
 }
 
-fn create_op(desired: Object) -> Op {
+fn create_op(desired: Node) -> Op {
     Op::Create {
         uid: desired.uid,
-        type_name: desired.type_name.clone(),
+        type_name: desired.type_name().clone(),
         desired,
     }
 }
@@ -367,34 +368,34 @@ fn objects(adapter: Adapter, num_devices: usize, cabling: &Cabling) -> Result<Ve
 }
 
 fn manufacturer(adapter: Adapter, i: usize) -> Result<Object> {
-    let attrs = match adapter {
+    let fields = match adapter {
         Adapter::Netbox => vec![("name".to_string(), json!(format!("Manufacturer {i}")))],
         Adapter::Nautobot => Vec::new(),
     };
-    support_object(adapter, MANUFACTURER, i, attrs)
+    support_object(adapter, MANUFACTURER, i, fields)
 }
 
 fn model(adapter: Adapter, i: usize) -> Result<Object> {
-    let mut attrs = vec![(
+    let mut fields = vec![(
         "manufacturer".to_string(),
         object_ref(adapter, MANUFACTURER, i % MANUFACTURERS),
     )];
     if adapter == Adapter::Netbox {
-        attrs.push(("model".to_string(), json!(format!("Model {i}"))));
+        fields.push(("model".to_string(), json!(format!("Model {i}"))));
     }
-    support_object(adapter, MODEL, i, attrs)
+    support_object(adapter, MODEL, i, fields)
 }
 
 fn role(adapter: Adapter, i: usize) -> Result<Object> {
-    let attrs = match adapter {
+    let fields = match adapter {
         Adapter::Netbox => ("name".to_string(), json!(format!("Role {i}"))),
         Adapter::Nautobot => content_types(),
     };
-    support_object(adapter, adapter.role(), i, [attrs])
+    support_object(adapter, adapter.role(), i, [fields])
 }
 
 fn site(adapter: Adapter, i: usize) -> Result<Object> {
-    let attrs = match adapter {
+    let fields = match adapter {
         Adapter::Netbox => [
             ("name".to_string(), json!(format!("Site {i}"))),
             ("status".to_string(), json!("active")),
@@ -407,7 +408,7 @@ fn site(adapter: Adapter, i: usize) -> Result<Object> {
             ),
         ],
     };
-    support_object(adapter, adapter.site().0, i, attrs)
+    support_object(adapter, adapter.site().0, i, fields)
 }
 
 /// the models a nautobot role or location type admits.
@@ -417,15 +418,11 @@ fn content_types() -> (String, Value) {
 
 /// a nautobot status, keyed on the name it ships with.
 fn status(name: &str) -> Result<Object> {
-    object(
-        STATUS,
-        status_key(name),
-        [("name".to_string(), json!(name))],
-    )
+    object(STATUS, status_key(name), [])
 }
 
 fn status_key(name: &str) -> Key {
-    Key::from(BTreeMap::from([("name".to_string(), json!(name))]))
+    key([("name", text(name))])
 }
 
 fn status_ref(name: &str) -> Value {
@@ -434,18 +431,15 @@ fn status_ref(name: &str) -> Value {
 
 /// build a single `dcim.device`, pointing at one member of each support pool.
 fn device(adapter: Adapter, i: usize) -> Result<Object> {
-    let name = device_name(i);
     let (site_type, site_field) = adapter.site();
     let status = match adapter {
         Adapter::Netbox => json!("active"),
         Adapter::Nautobot => status_ref(ACTIVE),
     };
-    // `name` is declared in both `key` and `fields`, so it is carried in both.
     object(
         DEVICE,
         device_key(i),
         [
-            ("name".to_string(), json!(name)),
             (
                 site_field.to_string(),
                 object_ref(adapter, site_type, i % SITES),
@@ -468,25 +462,19 @@ fn device_name(i: usize) -> String {
 }
 
 fn device_key(i: usize) -> Key {
-    Key::from(BTreeMap::from([(
-        "name".to_string(),
-        json!(device_name(i)),
-    )]))
+    key([("name", text(device_name(i)))])
 }
 
 /// build a single `dcim.interface` on device `device`.
 fn interface(adapter: Adapter, i: usize, device: usize) -> Result<Object> {
-    let key = interface_key(i, device);
-    // `device` and `name` are declared in both `key` and `fields`, so they are carried in both.
-    let mut attrs = BTreeMap::clone(&key);
-    attrs.extend([
+    let mut fields = BTreeMap::from([
         ("type".to_string(), json!("25gbase-x-sfp28")),
         ("enabled".to_string(), Value::Bool(true)),
     ]);
     if adapter == Adapter::Nautobot {
-        attrs.insert("status".to_string(), status_ref(ACTIVE));
+        fields.insert("status".to_string(), status_ref(ACTIVE));
     }
-    object(INTERFACE, key, attrs)
+    object(INTERFACE, interface_key(i, device), fields)
 }
 
 fn interface_name(i: usize) -> String {
@@ -494,13 +482,11 @@ fn interface_name(i: usize) -> String {
 }
 
 fn interface_key(i: usize, device: usize) -> Key {
-    Key::from(BTreeMap::from([
-        (
-            "device".to_string(),
-            json!(uid_of(DEVICE, &device_key(device)).to_string()),
-        ),
-        ("name".to_string(), json!(interface_name(i))),
-    ]))
+    let device = Ref::new(DEVICE, uid_of(DEVICE, &device_key(device)));
+    key([
+        ("device", alembic_core::Value::Ref(device)),
+        ("name", text(interface_name(i))),
+    ])
 }
 
 /// build a single `dcim.cable` joining interfaces `a` and `b`, each given as
@@ -508,16 +494,16 @@ fn interface_key(i: usize, device: usize) -> Key {
 /// identity across runs only while it joins the same two interfaces.
 fn cable(adapter: Adapter, a: (usize, usize), b: (usize, usize)) -> Result<Object> {
     let end = |(i, device)| format!("{}:{}", device_name(device), interface_name(i));
-    let label = json!(format!("{}-{}", end(a), end(b)));
+    let label = format!("{}-{}", end(a), end(b));
     let uid = |(i, device)| uid_of(INTERFACE, &interface_key(i, device));
-    let mut attrs = BTreeMap::from([("label".to_string(), label.clone())]);
+    let mut fields = BTreeMap::new();
     match adapter {
-        Adapter::Netbox => attrs.extend([
+        Adapter::Netbox => fields.extend([
             ("a_terminations".to_string(), json!([uid(a)])),
             ("b_terminations".to_string(), json!([uid(b)])),
         ]),
         // nautobot takes one interface per end, as a type and an id.
-        Adapter::Nautobot => attrs.extend([
+        Adapter::Nautobot => fields.extend([
             ("status".to_string(), status_ref(CONNECTED)),
             ("termination_a_type".to_string(), json!(INTERFACE)),
             ("termination_a_id".to_string(), json!(uid(a))),
@@ -525,47 +511,48 @@ fn cable(adapter: Adapter, a: (usize, usize), b: (usize, usize)) -> Result<Objec
             ("termination_b_id".to_string(), json!(uid(b))),
         ]),
     }
-    object(
-        CABLE,
-        Key::from(BTreeMap::from([("label".to_string(), label)])),
-        attrs,
-    )
+    object(CABLE, key([("label", text(label))]), fields)
 }
 
-/// support object `i` of `type_name`, carrying its key as an attribute too.
+/// support object `i` of `type_name`: its key fields and `fields`.
 fn support_object(
     adapter: Adapter,
     type_name: &str,
     i: usize,
-    attrs: impl IntoIterator<Item = (String, Value)>,
+    fields: impl IntoIterator<Item = (String, Value)>,
 ) -> Result<Object> {
-    let key = support_key(adapter, type_name, i);
-    let mut all = BTreeMap::clone(&key);
-    all.extend(attrs);
-    object(type_name, key, all)
+    object(type_name, support_key(adapter, type_name, i), fields)
 }
 
-/// build an object whose uid is derived from its key, as the engine's own
-/// canonical path does. `Object::new` rejects an empty key, so a pool that
-/// stopped filling one could not be written out.
+/// build an object from its key fields and the rest of its fields. the uid is
+/// derived from the key, as the engine's own canonical path does.
 fn object(
     type_name: &str,
     key: Key,
-    attrs: impl IntoIterator<Item = (String, Value)>,
+    fields: impl IntoIterator<Item = (String, Value)>,
 ) -> Result<Object> {
     let uid = uid_of(type_name, &key);
-    Object::new(
-        uid,
-        TypeName::new(type_name),
-        key,
-        JsonMap::from(BTreeMap::from_iter(attrs)),
-    )
-    .with_context(|| format!("building a {type_name}"))
+    let mut all = fields_to_json(&key.0);
+    all.extend(fields);
+    Object::new(uid, TypeName::new(type_name), all)
+        .with_context(|| format!("building a {type_name}"))
+}
+
+/// a key of the named fields.
+fn key<const N: usize>(fields: [(&str, alembic_core::Value); N]) -> Key {
+    Key::from(Fields::from(
+        fields.map(|(name, value)| (name.to_string(), value)),
+    ))
+}
+
+/// a string-typed field value.
+fn text(value: impl Into<String>) -> alembic_core::Value {
+    alembic_core::Value::str(value)
 }
 
 /// the uid of the `type_name` object keyed on `key`.
 fn uid_of(type_name: &str, key: &Key) -> Uid {
-    uid_v5(type_name, &key_string(key))
+    uid_v5(type_name, &key.to_string())
 }
 
 fn slug_of(type_name: &str, i: usize) -> String {
@@ -581,13 +568,10 @@ fn support_key(adapter: Adapter, type_name: &str, i: usize) -> Key {
         Adapter::Nautobot if type_name == MODEL => "model",
         Adapter::Nautobot => "name",
     };
-    Key::from(BTreeMap::from([(
-        field.to_string(),
-        json!(slug_of(type_name, i)),
-    )]))
+    key([(field, text(slug_of(type_name, i)))])
 }
 
-/// the uid of support object `i`, as a ref attribute value.
+/// the uid of support object `i`, as a ref field value.
 fn object_ref(adapter: Adapter, type_name: &str, i: usize) -> Value {
     json!(uid_of(type_name, &support_key(adapter, type_name, i)).to_string())
 }
@@ -604,27 +588,21 @@ fn schema(adapter: Adapter) -> Result<Schema> {
 const NETBOX_SCHEMA: &str = r"
 types:
     dcim.manufacturer:
-      key:
-        slug:
-          type: slug
+      key: [slug]
       fields:
         name:
           type: string
         slug:
           type: slug
     dcim.devicerole:
-      key:
-        slug:
-          type: slug
+      key: [slug]
       fields:
         name:
           type: string
         slug:
           type: slug
     dcim.devicetype:
-      key:
-        slug:
-          type: slug
+      key: [slug]
       fields:
         manufacturer:
           type: ref
@@ -634,9 +612,7 @@ types:
         slug:
           type: slug
     dcim.site:
-      key:
-        slug:
-          type: slug
+      key: [slug]
       fields:
         name:
           type: string
@@ -645,9 +621,7 @@ types:
         status:
           type: string
     dcim.device:
-      key:
-        name:
-          type: slug
+      key: [name]
       fields:
         name:
           type: slug
@@ -663,12 +637,7 @@ types:
         status:
           type: string
     dcim.interface:
-      key:
-        device:
-          type: ref
-          target: dcim.device
-        name:
-          type: slug
+      key: [device, name]
       fields:
         name:
           type: slug
@@ -680,7 +649,7 @@ types:
         enabled:
           type: bool
     dcim.cable:
-      key: { label: { type: string } }
+      key: [label]
       fields:
         label: { type: string }
         a_terminations: { type: list_ref, target: dcim.interface }
@@ -689,36 +658,36 @@ types:
 const NAUTOBOT_SCHEMA: &str = r"
 types:
     extras.status:
-      key: { name: { type: string } }
+      key: [name]
       fields:
         name: { type: string }
     extras.role:
-      key: { name: { type: string } }
+      key: [name]
       fields:
         name: { type: string }
         content_types: { type: json }
     dcim.locationtype:
-      key: { name: { type: string } }
+      key: [name]
       fields:
         name: { type: string }
         content_types: { type: json }
     dcim.location:
-      key: { name: { type: string } }
+      key: [name]
       fields:
         name: { type: string }
         status: { type: ref, target: extras.status }
         location_type: { type: ref, target: dcim.locationtype }
     dcim.manufacturer:
-      key: { name: { type: string } }
+      key: [name]
       fields:
         name: { type: string }
     dcim.devicetype:
-      key: { model: { type: string } }
+      key: [model]
       fields:
         manufacturer: { type: ref, target: dcim.manufacturer }
         model: { type: string }
     dcim.device:
-      key: { name: { type: string } }
+      key: [name]
       fields:
         name: { type: string }
         location: { type: ref, target: dcim.location }
@@ -726,9 +695,7 @@ types:
         device_type: { type: ref, target: dcim.devicetype }
         status: { type: ref, target: extras.status }
     dcim.interface:
-      key:
-        device: { type: ref, target: dcim.device }
-        name: { type: string }
+      key: [device, name]
       fields:
         name: { type: string }
         device: { type: ref, target: dcim.device }
@@ -736,7 +703,7 @@ types:
         status: { type: ref, target: extras.status }
         enabled: { type: bool }
     dcim.cable:
-      key: { label: { type: string } }
+      key: [label]
       fields:
         label: { type: string }
         status: { type: ref, target: extras.status }
@@ -802,7 +769,7 @@ mod tests {
                 .ops
                 .iter()
                 .map(|op| match op {
-                    Op::Create { desired, .. } => desired.clone(),
+                    Op::Create { desired, .. } => desired.to_object(),
                     other => panic!("expected a create op, got {other:?}"),
                 })
                 .collect(),
@@ -870,22 +837,23 @@ mod tests {
             let inventory = build_inventory(adapter, 30, &paired(30, INTERFACES))
                 .expect("inventory should build");
             for object in &inventory.objects {
+                let type_schema = &inventory.schema.types[object.type_name.as_str()];
+                let key = Key::read(type_schema, &object.fields).expect("a key");
                 assert_eq!(
                     object.uid,
-                    uid_v5(object.type_name.as_str(), &key_string(&object.key)),
-                    "{} {:?}",
-                    object.type_name,
-                    object.key
+                    uid_v5(object.type_name.as_str(), &key.to_string()),
+                    "{} {key}",
+                    object.type_name
                 );
             }
         }
     }
 
-    /// the uids some object's attrs point at.
+    /// the uids some object's fields point at.
     fn referenced(objects: &[Object]) -> BTreeSet<Uid> {
         objects
             .iter()
-            .flat_map(|object| object.attrs.values())
+            .flat_map(|object| object.fields.values())
             .flat_map(|value| {
                 value
                     .as_array()
@@ -903,7 +871,7 @@ mod tests {
             .iter()
             .filter(|object| object.type_name.as_str() == INTERFACE)
             .filter(|object| !referenced.contains(&object.uid))
-            .map(|object| object.attrs["name"].as_str().expect("a name").to_string())
+            .map(|object| object.fields["name"].as_str().expect("a name").to_string())
             .collect()
     }
 
@@ -922,8 +890,9 @@ mod tests {
                     }
                     assert!(
                         referenced.contains(&object.uid),
-                        "{adapter:?}: nothing references {} at n = {n}, i = {i}",
-                        key_string(&object.key)
+                        "{adapter:?}: nothing references {} {:?} at n = {n}, i = {i}",
+                        object.type_name,
+                        object.fields
                     );
                 }
             }
@@ -979,7 +948,7 @@ mod tests {
         objects
             .iter()
             .filter(|object| object.type_name.as_str() == INTERFACE)
-            .map(|object| (object.uid.to_string(), object.attrs["device"].clone()))
+            .map(|object| (object.uid.to_string(), object.fields["device"].clone()))
             .collect()
     }
 
@@ -1025,7 +994,7 @@ mod tests {
             let on = interface_devices(&objects);
             for cable in cables(&objects) {
                 let end = |side: &str| {
-                    let uid = cable.attrs[side][0].as_str().expect("a uid string");
+                    let uid = cable.fields[side][0].as_str().expect("a uid string");
                     on[uid].clone()
                 };
                 assert_ne!(
@@ -1035,15 +1004,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// whether `scope` has an entry for the object's type that admits its key.
-    fn in_scope(scope: &Scope, object: &Object) -> bool {
-        scope.0.get(object.type_name.as_str()).is_some_and(|entry| {
-            entry
-                .iter()
-                .all(|(field, values)| object.key.get(field).is_some_and(|v| values.admits(v)))
-        })
     }
 
     /// the inventory `alembic-file-generator -a nautobot -k inventory` writes.
@@ -1084,13 +1044,15 @@ mod tests {
                 .filter(|type_name| type_name.as_str() != STATUS)
                 .collect();
             assert_eq!(claimed, declared, "{args:?}");
-            for object in &inventory.objects {
+            let tree = alembic_engine::join(&inventory).expect("inventory should join");
+            let scope = tree.scope().expect("the joined inventory keeps its scope");
+            for node in tree.nodes() {
                 assert_eq!(
-                    in_scope(scope, object),
-                    object.type_name.as_str() != STATUS,
-                    "{args:?}: {} {:?}",
-                    object.type_name,
-                    object.key
+                    scope.contains(node.type_name().as_str(), &node.fields),
+                    node.type_name().as_str() != STATUS,
+                    "{args:?}: {} {}",
+                    node.type_name(),
+                    node.key()
                 );
             }
         }
@@ -1099,33 +1061,33 @@ mod tests {
     #[test]
     fn a_nautobot_inventory_claims_only_the_generators_roles() {
         let inventory = nautobot_inventory(&["-n", "1"]);
-        let scope = inventory.scope.expect("nautobot inventory has a scope");
-        let roles = &scope.0[EXTRAS_ROLE]["name"];
+        let tree = alembic_engine::join(&inventory).expect("inventory should join");
+        let scope = tree.scope().expect("nautobot inventory has a scope");
+        let admits = |name: String| scope.contains(EXTRAS_ROLE, &key([("name", text(name))]).0);
         for i in 0..ROLES {
-            assert!(roles.admits(&json!(slug_of(EXTRAS_ROLE, i))), "role {i}");
+            assert!(admits(slug_of(EXTRAS_ROLE, i)), "role {i}");
         }
-        assert!(!roles.admits(&json!("a role nautobot ships")));
+        assert!(!admits("a role nautobot ships".to_string()));
     }
 
     #[test]
     fn device_carries_its_name_in_the_key_and_resolves_its_refs() {
         let device = device(Adapter::Netbox, 42).expect("device should build");
         assert_eq!(device.type_name, TypeName::new(DEVICE));
-        assert_eq!(device.key.get("name"), Some(&json!("device_42")));
-        assert_eq!(device.attrs.get("name"), Some(&json!("device_42")));
-        assert_eq!(device.uid, uid_v5(DEVICE, &key_string(&device.key)));
+        assert_eq!(device.fields.get("name"), Some(&json!("device_42")));
+        assert_eq!(device.uid, uid_v5(DEVICE, &device_key(42).to_string()));
 
         // 42 % 8, 42 % 4 and 42 % 4 pick the pool members.
         assert_eq!(
-            device.attrs.get("site"),
+            device.fields.get("site"),
             Some(&object_ref(Adapter::Netbox, SITE, 2))
         );
         assert_eq!(
-            device.attrs.get("role"),
+            device.fields.get("role"),
             Some(&object_ref(Adapter::Netbox, ROLE, 2))
         );
         assert_eq!(
-            device.attrs.get("device_type"),
+            device.fields.get("device_type"),
             Some(&object_ref(Adapter::Netbox, MODEL, 2))
         );
     }
@@ -1181,7 +1143,7 @@ mod tests {
         cables(&objects)
             .iter()
             .map(|cable| {
-                let end = |side: &str| index(&on[cable.attrs[side][0].as_str().expect("a uid")]);
+                let end = |side: &str| index(&on[cable.fields[side][0].as_str().expect("a uid")]);
                 (end("a_terminations"), end("b_terminations"))
             })
             .collect()
@@ -1285,7 +1247,7 @@ mod tests {
 
     #[test]
     fn netbox_stays_the_default_down_to_the_bytes() {
-        // the fixtures are what the generator wrote before it took `--adapter`.
+        // the fixtures pin what a run without `--adapter` writes.
         assert_eq!(parse(&[]).adapter, Adapter::Netbox);
         assert_eq!(
             rendered(&["-n", "3", "-t", "ring"]),
@@ -1349,10 +1311,10 @@ mod tests {
     fn a_nautobot_cable_names_one_interface_per_end_and_a_status() {
         let joined = cable(Adapter::Nautobot, (0, 0), (1, 1)).expect("cable should build");
         let interface_uid = |i, d| json!(uid_of(INTERFACE, &interface_key(i, d)).to_string());
-        assert_eq!(joined.attrs["termination_a_id"], interface_uid(0, 0));
-        assert_eq!(joined.attrs["termination_b_id"], interface_uid(1, 1));
-        assert_eq!(joined.attrs["termination_a_type"], json!(INTERFACE));
-        assert_eq!(joined.attrs["status"], status_ref(CONNECTED));
+        assert_eq!(joined.fields["termination_a_id"], interface_uid(0, 0));
+        assert_eq!(joined.fields["termination_b_id"], interface_uid(1, 1));
+        assert_eq!(joined.fields["termination_a_type"], json!(INTERFACE));
+        assert_eq!(joined.fields["status"], status_ref(CONNECTED));
         // the identity is the label either way.
         assert_eq!(
             joined.uid,

@@ -6,32 +6,32 @@ schema:
   types:
     # native netbox types, applied to their normal endpoints.
     dcim.manufacturer:
-      key: {slug: {type: slug}}
+      key: [slug]
       fields: {name: {type: string}, slug: {type: slug}}
     dcim.devicerole:
-      key: {slug: {type: slug}}
+      key: [slug]
       fields: {name: {type: string}, slug: {type: slug}}
     dcim.devicetype:
-      key: {slug: {type: slug}}
+      key: [slug]
       fields:
         manufacturer: {type: ref, target: dcim.manufacturer}
         model: {type: string}
         slug: {type: slug}
     dcim.site:
-      key: {slug: {type: slug}}
+      key: [slug]
       fields: {name: {type: string}, slug: {type: slug}}
     dcim.device:
-      key: {name: {type: slug}}
+      key: [name]
       fields:
         name: {type: slug}
         site: {type: ref, target: dcim.site}
         role: {type: ref, target: dcim.devicerole}
         device_type: {type: ref, target: dcim.devicetype}
     # a type netbox core has no endpoint for: `alembic --provision` provisions it as a custom
-    # object type, with a field per key + field, and applies objects under
+    # object type, with a field per declared field, and applies objects under
     # /api/plugins/custom-objects/. its `device` field references a native device.
     ops.maintenance_window:
-      key: {name: {type: slug}}
+      key: [name]
       fields:
         name: {type: slug}
         starts_at: {type: datetime}
@@ -40,35 +40,29 @@ schema:
 objects:
   - uid: "44444444-4444-4444-4444-444444444444"
     type: dcim.manufacturer
-    key: {slug: "acme"}
-    attrs: {name: "Acme", slug: "acme"}
+    fields: {name: "Acme", slug: "acme"}
   - uid: "55555555-5555-5555-5555-555555555555"
     type: dcim.devicerole
-    key: {slug: "leaf"}
-    attrs: {name: "leaf", slug: "leaf"}
+    fields: {name: "leaf", slug: "leaf"}
   - uid: "66666666-6666-6666-6666-666666666666"
     type: dcim.devicetype
-    key: {slug: "leaf-switch"}
-    attrs:
+    fields:
       manufacturer: "44444444-4444-4444-4444-444444444444"
       model: "leaf-switch"
       slug: "leaf-switch"
   - uid: "11111111-1111-1111-1111-111111111111"
     type: dcim.site
-    key: {slug: "fra1"}
-    attrs: {name: "Frankfurt DC1", slug: "fra1"}
+    fields: {name: "Frankfurt DC1", slug: "fra1"}
   - uid: "22222222-2222-2222-2222-222222222222"
     type: dcim.device
-    key: {name: "leaf01"}
-    attrs:
+    fields:
       name: "leaf01"
       site: "11111111-1111-1111-1111-111111111111"
       role: "55555555-5555-5555-5555-555555555555"
       device_type: "66666666-6666-6666-6666-666666666666"
   - uid: "33333333-3333-3333-3333-333333333333"
     type: ops.maintenance_window
-    key: {name: "leaf01-firmware"}
-    attrs:
+    fields:
       name: "leaf01-firmware"
       starts_at: "2026-08-01T22:00:00Z"
       ends_at: "2026-08-02T02:00:00Z"

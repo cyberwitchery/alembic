@@ -4,7 +4,7 @@
 schema:
   types:
     dcim.interface:
-      key: {name: {type: slug}}
+      key: [name]
       fields:
         name: {type: slug}
         modes: {type: list, item: {type: enum, values: [access, trunk]}}
@@ -29,8 +29,7 @@ schema:
 objects:
   - uid: "44444444-4444-4444-4444-444444444444"
     type: dcim.interface
-    key: {name: "eth0"}
-    attrs:
+    fields:
       name: "eth0"
       modes: ["access", "trunk"]
       peers: ["aa:bb:cc:dd:ee:ff", "AA-BB-CC-DD-EE-FF"]

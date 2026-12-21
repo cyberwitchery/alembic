@@ -2,7 +2,9 @@
 """a file-backed external adapter, the backend the agent exercises converge against.
 
 it holds objects in a json file instead of a network service, so the exercises in
-`scripts/agent_fixtures.sh` run offline and land in state a checker can read. it
+`scripts/agent_fixtures.sh` run offline and land in state a checker can read. an
+object is stored as its type, its backend id and its fields in the protocol's
+tagged form, each ref naming the backend id of what it points at. it
 also appends every method it is asked for to a log, which is how the exercises tell
 a read-only run from one that writes backend schema.
 
@@ -48,11 +50,11 @@ def log(method):
 def find(store, type_name, backend_id, key):
     """the object an op names: by backend id when the host knows one, else by key."""
     for obj in store["objects"]:
-        if obj["type_name"] != type_name:
+        if obj["type"] != type_name:
             continue
         if backend_id is not None and obj["backend_id"] == backend_id:
             return obj
-        if backend_id is None and obj["key"] == key:
+        if backend_id is None and all(obj["fields"].get(name) == value for name, value in key.items()):
             return obj
     return None
 
@@ -60,8 +62,28 @@ def find(store, type_name, backend_id, key):
 def backend_id_for(op, state):
     if op.get("backend_id") is not None:
         return op["backend_id"]
-    mappings = (state or {}).get("mappings", {})
-    return mappings.get(op["type_name"], {}).get(op["uid"])
+    return state.get(op["type_name"], {}).get(op["uid"])
+
+
+class MissingRef(Exception):
+    pass
+
+
+def held(value, state):
+    """a value as the backend holds it: every ref names a backend id, not a uid."""
+    if not isinstance(value, dict):
+        return value
+    (tag, inner), = value.items()
+    if tag == "ref":
+        backend_id = state.get(inner["type"], {}).get(inner["id"])
+        if backend_id is None:
+            raise MissingRef(f"no backend id for {inner['type']} {inner['id']}")
+        return {"ref": {"type": inner["type"], "id": backend_id}}
+    if tag == "list":
+        return {"list": [held(item, state) for item in inner]}
+    if tag == "map":
+        return {"map": {name: held(item, state) for name, item in inner.items()}}
+    return value
 
 
 def read(request):
@@ -69,57 +91,64 @@ def read(request):
     wanted = request.get("types", [])
     return [
         {
-            "type_name": obj["type_name"],
-            "key": obj["key"],
-            "attrs": obj["attrs"],
+            "type": obj["type"],
             "backend_id": obj["backend_id"],
+            "fields": obj["fields"],
         }
         for obj in store["objects"]
-        if obj["type_name"] in wanted
+        if obj["type"] in wanted
     ]
 
 
 def write(request):
     store = load()
-    state = request.get("state", {})
+    # uid -> backend id per type: what the host remembers, then what this write creates.
+    state = {
+        type_name: dict(ids)
+        for type_name, ids in request.get("state", {}).get("mappings", {}).items()
+    }
     applied = []
-    for op in request.get("ops", []):
-        kind = op.get("op")
-        if kind == "create":
-            desired = op["desired"]
-            obj = {
-                "backend_id": store["next_id"],
-                "type_name": op["type_name"],
-                "key": desired["key"],
-                "attrs": dict(desired.get("attrs", {})),
-            }
-            store["next_id"] += 1
-            store["objects"].append(obj)
-        elif kind == "update":
-            desired = op["desired"]
-            obj = find(store, op["type_name"], backend_id_for(op, state), desired["key"])
-            if obj is None:
-                return {"ok": False, "error": f"no object to update for uid {op['uid']}"}
-            # the key the update carries is the object's now: a rename is an update.
-            obj["key"] = desired["key"]
-            # merge, never replace: an update writes the declared projection, and a
-            # field the inventory does not declare is not the adapter's to clear.
-            obj["attrs"].update(desired.get("attrs", {}))
-        elif kind == "delete":
-            obj = find(store, op["type_name"], backend_id_for(op, state), op.get("key"))
-            if obj is not None:
-                store["objects"].remove(obj)
-            applied.append({"uid": op["uid"], "type_name": op["type_name"]})
-            continue
-        else:
-            return {"ok": False, "error": f"unknown op {kind}"}
-        applied.append(
-            {
-                "uid": op["uid"],
-                "type_name": op["type_name"],
-                "backend_id": obj["backend_id"],
-            }
-        )
+    try:
+        for op in request.get("ops", []):
+            kind = op.get("op")
+            type_name = op["type_name"]
+            if kind == "create":
+                fields = {
+                    name: held(value, state) for name, value in op["desired"]["fields"].items()
+                }
+                obj = {"backend_id": store["next_id"], "type": type_name, "fields": fields}
+                store["next_id"] += 1
+                store["objects"].append(obj)
+                state.setdefault(type_name, {})[op["uid"]] = obj["backend_id"]
+            elif kind == "update":
+                desired = op["desired"]
+                fields = {name: held(value, state) for name, value in desired["fields"].items()}
+                key = {name: fields[name] for name in desired["key"]}
+                obj = find(store, type_name, backend_id_for(op, state), key)
+                if obj is None:
+                    return {"ok": False, "error": f"no object to update for uid {op['uid']}"}
+                # merge, never replace: an update writes the declared projection, and a
+                # field the inventory does not declare is not the adapter's to clear.
+                # the key fields are among them, so a rename is an update.
+                obj["fields"].update(fields)
+            elif kind == "delete":
+                key = {name: held(value, state) for name, value in op.get("key", {}).items()}
+                obj = find(store, type_name, backend_id_for(op, state), key)
+                if obj is not None:
+                    store["objects"].remove(obj)
+                applied.append({"uid": op["uid"], "type_name": type_name})
+                continue
+            else:
+                return {"ok": False, "error": f"unknown op {kind}"}
+            applied.append(
+                {
+                    "uid": op["uid"],
+                    "type_name": type_name,
+                    "backend_id": obj["backend_id"],
+                }
+            )
+    except MissingRef as error:
+        return {"ok": False, "error": str(error)}
     save(store)
     return {"ok": True, "result": {"applied": applied}}
 
@@ -151,8 +180,8 @@ def main():
         respond({"ok": False, "error": f"invalid request: {error}"})
 
     version = request.get("version")
-    if version != 1:
-        respond({"ok": False, "error": f"unsupported protocol version {version} (expected 1)"})
+    if version != 2:
+        respond({"ok": False, "error": f"unsupported protocol version {version} (expected 2)"})
 
     method = request.get("method")
     log(method)

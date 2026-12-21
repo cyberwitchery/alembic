@@ -2,13 +2,9 @@
   "schema": {
     "types": {
       "dcim.cable": {
-        "key": {
-          "label": {
-            "type": "string",
-            "required": false,
-            "nullable": false
-          }
-        },
+        "key": [
+          "label"
+        ],
         "fields": {
           "a_terminations": {
             "type": {
@@ -34,13 +30,9 @@
         }
       },
       "dcim.device": {
-        "key": {
-          "name": {
-            "type": "slug",
-            "required": false,
-            "nullable": false
-          }
-        },
+        "key": [
+          "name"
+        ],
         "fields": {
           "device_type": {
             "type": {
@@ -79,13 +71,9 @@
         }
       },
       "dcim.devicerole": {
-        "key": {
-          "slug": {
-            "type": "slug",
-            "required": false,
-            "nullable": false
-          }
-        },
+        "key": [
+          "slug"
+        ],
         "fields": {
           "name": {
             "type": "string",
@@ -100,13 +88,9 @@
         }
       },
       "dcim.devicetype": {
-        "key": {
-          "slug": {
-            "type": "slug",
-            "required": false,
-            "nullable": false
-          }
-        },
+        "key": [
+          "slug"
+        ],
         "fields": {
           "manufacturer": {
             "type": {
@@ -129,21 +113,10 @@
         }
       },
       "dcim.interface": {
-        "key": {
-          "device": {
-            "type": {
-              "type": "ref",
-              "target": "dcim.device"
-            },
-            "required": false,
-            "nullable": false
-          },
-          "name": {
-            "type": "slug",
-            "required": false,
-            "nullable": false
-          }
-        },
+        "key": [
+          "device",
+          "name"
+        ],
         "fields": {
           "device": {
             "type": {
@@ -171,13 +144,9 @@
         }
       },
       "dcim.manufacturer": {
-        "key": {
-          "slug": {
-            "type": "slug",
-            "required": false,
-            "nullable": false
-          }
-        },
+        "key": [
+          "slug"
+        ],
         "fields": {
           "name": {
             "type": "string",
@@ -192,13 +161,9 @@
         }
       },
       "dcim.site": {
-        "key": {
-          "slug": {
-            "type": "slug",
-            "required": false,
-            "nullable": false
-          }
-        },
+        "key": [
+          "slug"
+        ],
         "fields": {
           "name": {
             "type": "string",
@@ -227,12 +192,16 @@
       "desired": {
         "uid": "15ab748d-de78-5167-923c-68484397f4aa",
         "type": "dcim.manufacturer",
-        "key": {
-          "slug": "dcim_manufacturer_0"
-        },
-        "attrs": {
-          "name": "Manufacturer 0",
-          "slug": "dcim_manufacturer_0"
+        "key": [
+          "slug"
+        ],
+        "fields": {
+          "name": {
+            "str": "Manufacturer 0"
+          },
+          "slug": {
+            "str": "dcim_manufacturer_0"
+          }
         }
       }
     },
@@ -243,12 +212,16 @@
       "desired": {
         "uid": "e2da85de-0321-5cc6-a798-3c8f23942a48",
         "type": "dcim.manufacturer",
-        "key": {
-          "slug": "dcim_manufacturer_1"
-        },
-        "attrs": {
-          "name": "Manufacturer 1",
-          "slug": "dcim_manufacturer_1"
+        "key": [
+          "slug"
+        ],
+        "fields": {
+          "name": {
+            "str": "Manufacturer 1"
+          },
+          "slug": {
+            "str": "dcim_manufacturer_1"
+          }
         }
       }
     },
@@ -259,13 +232,22 @@
       "desired": {
         "uid": "2a6cda0b-f7d7-5fa0-969d-6a1977ac3125",
         "type": "dcim.devicetype",
-        "key": {
-          "slug": "dcim_devicetype_0"
-        },
-        "attrs": {
-          "manufacturer": "15ab748d-de78-5167-923c-68484397f4aa",
-          "model": "Model 0",
-          "slug": "dcim_devicetype_0"
+        "key": [
+          "slug"
+        ],
+        "fields": {
+          "manufacturer": {
+            "ref": {
+              "type": "dcim.manufacturer",
+              "id": "15ab748d-de78-5167-923c-68484397f4aa"
+            }
+          },
+          "model": {
+            "str": "Model 0"
+          },
+          "slug": {
+            "str": "dcim_devicetype_0"
+          }
         }
       }
     },
@@ -276,13 +258,22 @@
       "desired": {
         "uid": "d99601e7-b40a-5bbb-87cd-1daab56d6ebc",
         "type": "dcim.devicetype",
-        "key": {
-          "slug": "dcim_devicetype_1"
-        },
-        "attrs": {
-          "manufacturer": "e2da85de-0321-5cc6-a798-3c8f23942a48",
-          "model": "Model 1",
-          "slug": "dcim_devicetype_1"
+        "key": [
+          "slug"
+        ],
+        "fields": {
+          "manufacturer": {
+            "ref": {
+              "type": "dcim.manufacturer",
+              "id": "e2da85de-0321-5cc6-a798-3c8f23942a48"
+            }
+          },
+          "model": {
+            "str": "Model 1"
+          },
+          "slug": {
+            "str": "dcim_devicetype_1"
+          }
         }
       }
     },
@@ -293,13 +284,22 @@
       "desired": {
         "uid": "efed68ab-cb5e-5aaa-9f3c-98fb06c93530",
         "type": "dcim.devicetype",
-        "key": {
-          "slug": "dcim_devicetype_2"
-        },
-        "attrs": {
-          "manufacturer": "15ab748d-de78-5167-923c-68484397f4aa",
-          "model": "Model 2",
-          "slug": "dcim_devicetype_2"
+        "key": [
+          "slug"
+        ],
+        "fields": {
+          "manufacturer": {
+            "ref": {
+              "type": "dcim.manufacturer",
+              "id": "15ab748d-de78-5167-923c-68484397f4aa"
+            }
+          },
+          "model": {
+            "str": "Model 2"
+          },
+          "slug": {
+            "str": "dcim_devicetype_2"
+          }
         }
       }
     },
@@ -310,12 +310,16 @@
       "desired": {
         "uid": "16a50338-1fae-5a5c-ada7-5ff77ec2b93b",
         "type": "dcim.devicerole",
-        "key": {
-          "slug": "dcim_devicerole_0"
-        },
-        "attrs": {
-          "name": "Role 0",
-          "slug": "dcim_devicerole_0"
+        "key": [
+          "slug"
+        ],
+        "fields": {
+          "name": {
+            "str": "Role 0"
+          },
+          "slug": {
+            "str": "dcim_devicerole_0"
+          }
         }
       }
     },
@@ -326,12 +330,16 @@
       "desired": {
         "uid": "ec9eaea6-a576-5d1c-815c-7e36ec8b6637",
         "type": "dcim.devicerole",
-        "key": {
-          "slug": "dcim_devicerole_1"
-        },
-        "attrs": {
-          "name": "Role 1",
-          "slug": "dcim_devicerole_1"
+        "key": [
+          "slug"
+        ],
+        "fields": {
+          "name": {
+            "str": "Role 1"
+          },
+          "slug": {
+            "str": "dcim_devicerole_1"
+          }
         }
       }
     },
@@ -342,12 +350,16 @@
       "desired": {
         "uid": "41fc5c88-a1e3-5680-b78b-43e124a97761",
         "type": "dcim.devicerole",
-        "key": {
-          "slug": "dcim_devicerole_2"
-        },
-        "attrs": {
-          "name": "Role 2",
-          "slug": "dcim_devicerole_2"
+        "key": [
+          "slug"
+        ],
+        "fields": {
+          "name": {
+            "str": "Role 2"
+          },
+          "slug": {
+            "str": "dcim_devicerole_2"
+          }
         }
       }
     },
@@ -358,13 +370,19 @@
       "desired": {
         "uid": "57ade7a1-53bb-5301-9ebb-60bc2e3f98e9",
         "type": "dcim.site",
-        "key": {
-          "slug": "dcim_site_0"
-        },
-        "attrs": {
-          "name": "Site 0",
-          "slug": "dcim_site_0",
-          "status": "active"
+        "key": [
+          "slug"
+        ],
+        "fields": {
+          "name": {
+            "str": "Site 0"
+          },
+          "slug": {
+            "str": "dcim_site_0"
+          },
+          "status": {
+            "str": "active"
+          }
         }
       }
     },
@@ -375,13 +393,19 @@
       "desired": {
         "uid": "67aade8d-fc4f-582e-9365-d0deefc5d98d",
         "type": "dcim.site",
-        "key": {
-          "slug": "dcim_site_1"
-        },
-        "attrs": {
-          "name": "Site 1",
-          "slug": "dcim_site_1",
-          "status": "active"
+        "key": [
+          "slug"
+        ],
+        "fields": {
+          "name": {
+            "str": "Site 1"
+          },
+          "slug": {
+            "str": "dcim_site_1"
+          },
+          "status": {
+            "str": "active"
+          }
         }
       }
     },
@@ -392,13 +416,19 @@
       "desired": {
         "uid": "f5511b21-72eb-5542-a974-028fbae71699",
         "type": "dcim.site",
-        "key": {
-          "slug": "dcim_site_2"
-        },
-        "attrs": {
-          "name": "Site 2",
-          "slug": "dcim_site_2",
-          "status": "active"
+        "key": [
+          "slug"
+        ],
+        "fields": {
+          "name": {
+            "str": "Site 2"
+          },
+          "slug": {
+            "str": "dcim_site_2"
+          },
+          "status": {
+            "str": "active"
+          }
         }
       }
     },
@@ -409,15 +439,34 @@
       "desired": {
         "uid": "040b35f8-1d2f-5577-a182-f15b334865c9",
         "type": "dcim.device",
-        "key": {
-          "name": "device_0"
-        },
-        "attrs": {
-          "device_type": "2a6cda0b-f7d7-5fa0-969d-6a1977ac3125",
-          "name": "device_0",
-          "role": "16a50338-1fae-5a5c-ada7-5ff77ec2b93b",
-          "site": "57ade7a1-53bb-5301-9ebb-60bc2e3f98e9",
-          "status": "active"
+        "key": [
+          "name"
+        ],
+        "fields": {
+          "device_type": {
+            "ref": {
+              "type": "dcim.devicetype",
+              "id": "2a6cda0b-f7d7-5fa0-969d-6a1977ac3125"
+            }
+          },
+          "name": {
+            "str": "device_0"
+          },
+          "role": {
+            "ref": {
+              "type": "dcim.devicerole",
+              "id": "16a50338-1fae-5a5c-ada7-5ff77ec2b93b"
+            }
+          },
+          "site": {
+            "ref": {
+              "type": "dcim.site",
+              "id": "57ade7a1-53bb-5301-9ebb-60bc2e3f98e9"
+            }
+          },
+          "status": {
+            "str": "active"
+          }
         }
       }
     },
@@ -428,15 +477,34 @@
       "desired": {
         "uid": "49381eac-7db1-5cb4-8352-415574064b66",
         "type": "dcim.device",
-        "key": {
-          "name": "device_1"
-        },
-        "attrs": {
-          "device_type": "d99601e7-b40a-5bbb-87cd-1daab56d6ebc",
-          "name": "device_1",
-          "role": "ec9eaea6-a576-5d1c-815c-7e36ec8b6637",
-          "site": "67aade8d-fc4f-582e-9365-d0deefc5d98d",
-          "status": "active"
+        "key": [
+          "name"
+        ],
+        "fields": {
+          "device_type": {
+            "ref": {
+              "type": "dcim.devicetype",
+              "id": "d99601e7-b40a-5bbb-87cd-1daab56d6ebc"
+            }
+          },
+          "name": {
+            "str": "device_1"
+          },
+          "role": {
+            "ref": {
+              "type": "dcim.devicerole",
+              "id": "ec9eaea6-a576-5d1c-815c-7e36ec8b6637"
+            }
+          },
+          "site": {
+            "ref": {
+              "type": "dcim.site",
+              "id": "67aade8d-fc4f-582e-9365-d0deefc5d98d"
+            }
+          },
+          "status": {
+            "str": "active"
+          }
         }
       }
     },
@@ -447,15 +515,34 @@
       "desired": {
         "uid": "324c66c6-563c-5c48-b9e8-33aea1289972",
         "type": "dcim.device",
-        "key": {
-          "name": "device_2"
-        },
-        "attrs": {
-          "device_type": "efed68ab-cb5e-5aaa-9f3c-98fb06c93530",
-          "name": "device_2",
-          "role": "41fc5c88-a1e3-5680-b78b-43e124a97761",
-          "site": "f5511b21-72eb-5542-a974-028fbae71699",
-          "status": "active"
+        "key": [
+          "name"
+        ],
+        "fields": {
+          "device_type": {
+            "ref": {
+              "type": "dcim.devicetype",
+              "id": "efed68ab-cb5e-5aaa-9f3c-98fb06c93530"
+            }
+          },
+          "name": {
+            "str": "device_2"
+          },
+          "role": {
+            "ref": {
+              "type": "dcim.devicerole",
+              "id": "41fc5c88-a1e3-5680-b78b-43e124a97761"
+            }
+          },
+          "site": {
+            "ref": {
+              "type": "dcim.site",
+              "id": "f5511b21-72eb-5542-a974-028fbae71699"
+            }
+          },
+          "status": {
+            "str": "active"
+          }
         }
       }
     },
@@ -466,15 +553,26 @@
       "desired": {
         "uid": "009e7db9-08a7-506f-929c-323263197965",
         "type": "dcim.interface",
-        "key": {
-          "device": "040b35f8-1d2f-5577-a182-f15b334865c9",
-          "name": "interface_0"
-        },
-        "attrs": {
-          "device": "040b35f8-1d2f-5577-a182-f15b334865c9",
-          "enabled": true,
-          "name": "interface_0",
-          "type": "25gbase-x-sfp28"
+        "key": [
+          "device",
+          "name"
+        ],
+        "fields": {
+          "device": {
+            "ref": {
+              "type": "dcim.device",
+              "id": "040b35f8-1d2f-5577-a182-f15b334865c9"
+            }
+          },
+          "enabled": {
+            "bool": true
+          },
+          "name": {
+            "str": "interface_0"
+          },
+          "type": {
+            "str": "25gbase-x-sfp28"
+          }
         }
       }
     },
@@ -485,15 +583,26 @@
       "desired": {
         "uid": "d5b9baad-9f22-5223-a3f4-5fabcc9f6df6",
         "type": "dcim.interface",
-        "key": {
-          "device": "49381eac-7db1-5cb4-8352-415574064b66",
-          "name": "interface_0"
-        },
-        "attrs": {
-          "device": "49381eac-7db1-5cb4-8352-415574064b66",
-          "enabled": true,
-          "name": "interface_0",
-          "type": "25gbase-x-sfp28"
+        "key": [
+          "device",
+          "name"
+        ],
+        "fields": {
+          "device": {
+            "ref": {
+              "type": "dcim.device",
+              "id": "49381eac-7db1-5cb4-8352-415574064b66"
+            }
+          },
+          "enabled": {
+            "bool": true
+          },
+          "name": {
+            "str": "interface_0"
+          },
+          "type": {
+            "str": "25gbase-x-sfp28"
+          }
         }
       }
     },
@@ -504,15 +613,26 @@
       "desired": {
         "uid": "94aa1962-9375-5105-ada7-2d44c52d5e17",
         "type": "dcim.interface",
-        "key": {
-          "device": "49381eac-7db1-5cb4-8352-415574064b66",
-          "name": "interface_1"
-        },
-        "attrs": {
-          "device": "49381eac-7db1-5cb4-8352-415574064b66",
-          "enabled": true,
-          "name": "interface_1",
-          "type": "25gbase-x-sfp28"
+        "key": [
+          "device",
+          "name"
+        ],
+        "fields": {
+          "device": {
+            "ref": {
+              "type": "dcim.device",
+              "id": "49381eac-7db1-5cb4-8352-415574064b66"
+            }
+          },
+          "enabled": {
+            "bool": true
+          },
+          "name": {
+            "str": "interface_1"
+          },
+          "type": {
+            "str": "25gbase-x-sfp28"
+          }
         }
       }
     },
@@ -523,15 +643,26 @@
       "desired": {
         "uid": "f5277c6a-d464-50e5-8820-0315080d9cf1",
         "type": "dcim.interface",
-        "key": {
-          "device": "324c66c6-563c-5c48-b9e8-33aea1289972",
-          "name": "interface_0"
-        },
-        "attrs": {
-          "device": "324c66c6-563c-5c48-b9e8-33aea1289972",
-          "enabled": true,
-          "name": "interface_0",
-          "type": "25gbase-x-sfp28"
+        "key": [
+          "device",
+          "name"
+        ],
+        "fields": {
+          "device": {
+            "ref": {
+              "type": "dcim.device",
+              "id": "324c66c6-563c-5c48-b9e8-33aea1289972"
+            }
+          },
+          "enabled": {
+            "bool": true
+          },
+          "name": {
+            "str": "interface_0"
+          },
+          "type": {
+            "str": "25gbase-x-sfp28"
+          }
         }
       }
     },
@@ -542,15 +673,26 @@
       "desired": {
         "uid": "67706a7d-0e12-50ce-a8ba-93cf7f80911f",
         "type": "dcim.interface",
-        "key": {
-          "device": "324c66c6-563c-5c48-b9e8-33aea1289972",
-          "name": "interface_1"
-        },
-        "attrs": {
-          "device": "324c66c6-563c-5c48-b9e8-33aea1289972",
-          "enabled": true,
-          "name": "interface_1",
-          "type": "25gbase-x-sfp28"
+        "key": [
+          "device",
+          "name"
+        ],
+        "fields": {
+          "device": {
+            "ref": {
+              "type": "dcim.device",
+              "id": "324c66c6-563c-5c48-b9e8-33aea1289972"
+            }
+          },
+          "enabled": {
+            "bool": true
+          },
+          "name": {
+            "str": "interface_1"
+          },
+          "type": {
+            "str": "25gbase-x-sfp28"
+          }
         }
       }
     },
@@ -561,15 +703,26 @@
       "desired": {
         "uid": "9fe43967-0ada-5f3e-8baa-49c049f76a4d",
         "type": "dcim.interface",
-        "key": {
-          "device": "040b35f8-1d2f-5577-a182-f15b334865c9",
-          "name": "interface_1"
-        },
-        "attrs": {
-          "device": "040b35f8-1d2f-5577-a182-f15b334865c9",
-          "enabled": true,
-          "name": "interface_1",
-          "type": "25gbase-x-sfp28"
+        "key": [
+          "device",
+          "name"
+        ],
+        "fields": {
+          "device": {
+            "ref": {
+              "type": "dcim.device",
+              "id": "040b35f8-1d2f-5577-a182-f15b334865c9"
+            }
+          },
+          "enabled": {
+            "bool": true
+          },
+          "name": {
+            "str": "interface_1"
+          },
+          "type": {
+            "str": "25gbase-x-sfp28"
+          }
         }
       }
     },
@@ -580,17 +733,33 @@
       "desired": {
         "uid": "7ebefefb-9b66-5207-8db4-15c15d50c9f4",
         "type": "dcim.cable",
-        "key": {
-          "label": "device_0:interface_0-device_1:interface_0"
-        },
-        "attrs": {
-          "a_terminations": [
-            "009e7db9-08a7-506f-929c-323263197965"
-          ],
-          "b_terminations": [
-            "d5b9baad-9f22-5223-a3f4-5fabcc9f6df6"
-          ],
-          "label": "device_0:interface_0-device_1:interface_0"
+        "key": [
+          "label"
+        ],
+        "fields": {
+          "a_terminations": {
+            "list": [
+              {
+                "ref": {
+                  "type": "dcim.interface",
+                  "id": "009e7db9-08a7-506f-929c-323263197965"
+                }
+              }
+            ]
+          },
+          "b_terminations": {
+            "list": [
+              {
+                "ref": {
+                  "type": "dcim.interface",
+                  "id": "d5b9baad-9f22-5223-a3f4-5fabcc9f6df6"
+                }
+              }
+            ]
+          },
+          "label": {
+            "str": "device_0:interface_0-device_1:interface_0"
+          }
         }
       }
     },
@@ -601,17 +770,33 @@
       "desired": {
         "uid": "aca1cd10-fbec-567a-88c7-b4f700840156",
         "type": "dcim.cable",
-        "key": {
-          "label": "device_1:interface_1-device_2:interface_0"
-        },
-        "attrs": {
-          "a_terminations": [
-            "94aa1962-9375-5105-ada7-2d44c52d5e17"
-          ],
-          "b_terminations": [
-            "f5277c6a-d464-50e5-8820-0315080d9cf1"
-          ],
-          "label": "device_1:interface_1-device_2:interface_0"
+        "key": [
+          "label"
+        ],
+        "fields": {
+          "a_terminations": {
+            "list": [
+              {
+                "ref": {
+                  "type": "dcim.interface",
+                  "id": "94aa1962-9375-5105-ada7-2d44c52d5e17"
+                }
+              }
+            ]
+          },
+          "b_terminations": {
+            "list": [
+              {
+                "ref": {
+                  "type": "dcim.interface",
+                  "id": "f5277c6a-d464-50e5-8820-0315080d9cf1"
+                }
+              }
+            ]
+          },
+          "label": {
+            "str": "device_1:interface_1-device_2:interface_0"
+          }
         }
       }
     },
@@ -622,17 +807,33 @@
       "desired": {
         "uid": "7ae041d1-1f75-5fcf-9449-92cbba2f70c1",
         "type": "dcim.cable",
-        "key": {
-          "label": "device_2:interface_1-device_0:interface_1"
-        },
-        "attrs": {
-          "a_terminations": [
-            "67706a7d-0e12-50ce-a8ba-93cf7f80911f"
-          ],
-          "b_terminations": [
-            "9fe43967-0ada-5f3e-8baa-49c049f76a4d"
-          ],
-          "label": "device_2:interface_1-device_0:interface_1"
+        "key": [
+          "label"
+        ],
+        "fields": {
+          "a_terminations": {
+            "list": [
+              {
+                "ref": {
+                  "type": "dcim.interface",
+                  "id": "67706a7d-0e12-50ce-a8ba-93cf7f80911f"
+                }
+              }
+            ]
+          },
+          "b_terminations": {
+            "list": [
+              {
+                "ref": {
+                  "type": "dcim.interface",
+                  "id": "9fe43967-0ada-5f3e-8baa-49c049f76a4d"
+                }
+              }
+            ]
+          },
+          "label": {
+            "str": "device_2:interface_1-device_0:interface_1"
+          }
         }
       }
     }

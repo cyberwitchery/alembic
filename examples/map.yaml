@@ -13,19 +13,19 @@ transforms:
 schema:
   types:
     location.site:
-      key:
+      key: [slug]
+      fields:
         slug:
           type: slug
-      fields:
         label:
           type: string
         code:
           type: string
     infra.device:
-      key:
+      key: [hostname]
+      fields:
         hostname:
           type: slug
-      fields:
         role:
           type: string
         # a reference to the renamed site type. because the `sites` rule below is
@@ -40,20 +40,18 @@ rules:
     match: "dcim.site"
     emit:
       type: location.site
-      key:
-        slug: "${key.slug}"
-      attrs:
-        label: "${attrs.name|upper}"
-        code: "${key.slug|site_code}"
+      fields:
+        slug: "${fields.slug}"
+        label: "${fields.name|upper}"
+        code: "${fields.slug|site_code}"
 
   # a predicate keeps only leaf devices; the carried `site` ref is rewired to the
   # renamed site by the ref pass.
   - name: leaf-devices
-    match: "dcim.device[attrs.role=leaf]"
+    match: "dcim.device[fields.role=leaf]"
     emit:
       type: infra.device
-      key:
-        hostname: "${key.name}"
-      attrs:
-        role: "${attrs.role}"
-        location: "${attrs.site}"
+      fields:
+        hostname: "${fields.name}"
+        role: "${fields.role}"
+        location: "${fields.site}"

@@ -12,33 +12,34 @@
 schema:
   types:
     extras.status:
-      key: {name: {type: string}}
+      key: [name]
+      fields: {name: {type: string}}
     dcim.locationtype:
-      key: {name: {type: string}}
+      key: [name]
       fields:
         name: {type: string}
         content_types: {type: json}
     dcim.location:
-      key: {name: {type: string}}
+      key: [name]
       fields:
         name: {type: string}
         location_type: {type: ref, target: dcim.locationtype}
         status: {type: ref, target: extras.status}
     extras.role:
-      key: {name: {type: string}}
+      key: [name]
       fields:
         name: {type: string}
         content_types: {type: json}
     dcim.manufacturer:
-      key: {name: {type: string}}
+      key: [name]
       fields: {name: {type: string}}
     dcim.devicetype:
-      key: {model: {type: string}}
+      key: [model]
       fields:
         model: {type: string}
         manufacturer: {type: ref, target: dcim.manufacturer}
     dcim.device:
-      key: {name: {type: slug}}
+      key: [name]
       fields:
         name: {type: slug}
         location: {type: ref, target: dcim.location}
@@ -46,45 +47,39 @@ schema:
         device_type: {type: ref, target: dcim.devicetype}
         status: {type: ref, target: extras.status}
     dcim.interface:
-      key:
-        device: {type: ref, target: dcim.device}
-        name: {type: slug}
+      key: [device, name]
       fields:
         name: {type: slug}
         device: {type: ref, target: dcim.device}
         type: {type: string}
         status: {type: ref, target: extras.status}
     ipam.prefix:
-      key: {prefix: {type: prefix}}
+      key: [prefix]
       fields:
         prefix: {type: prefix}
         status: {type: ref, target: extras.status}
     ipam.ipaddress:
-      key: {address: {type: ip_address}}
+      key: [address]
       fields:
         address: {type: ip_address}
         status: {type: ref, target: extras.status}
         parent: {type: ref, target: ipam.prefix}
     ipam.ipaddresstointerface:
-      key:
-        ip_address: {type: ref, target: ipam.ipaddress}
-        interface: {type: ref, target: dcim.interface}
+      key: [ip_address, interface]
       fields:
         ip_address: {type: ref, target: ipam.ipaddress}
         interface: {type: ref, target: dcim.interface}
 objects:
   - type: extras.status
-    key: {name: Active}
+    fields: {name: Active}
     uid: {v5: {type: extras.status, stable: Active}}
   # no source object models the location type; every location shares this one.
   - type: dcim.locationtype
-    key: {name: Site}
-    attrs: {name: Site, content_types: ["dcim.device"]}
+    fields: {name: Site, content_types: ["dcim.device"]}
     uid: {v5: {type: dcim.locationtype, stable: site}}
   # the ip's parent, in nautobot's default `Global` namespace.
   - type: ipam.prefix
-    key: {prefix: "10.0.0.0/24"}
-    attrs: {prefix: "10.0.0.0/24", status: {v5: {type: extras.status, stable: Active}}}
+    fields: {prefix: "10.0.0.0/24", status: {v5: {type: extras.status, stable: Active}}}
     uid: {v5: {type: ipam.prefix, stable: "10.0.0.0/24"}}
 rules:
   # site -> location: nautobot keys a location by its human name, not a slug.
@@ -95,9 +90,8 @@ rules:
       active: {v5: {type: extras.status, stable: Active}}
     emit:
       type: dcim.location
-      key: {name: "${attrs.name}"}
-      attrs:
-        name: "${attrs.name}"
+      fields:
+        name: "${fields.name}"
         location_type: "${uids.location_type}"
         status: "${uids.active}"
   # device role -> extras.role, scoped to devices.
@@ -105,22 +99,19 @@ rules:
     match: dcim.devicerole
     emit:
       type: extras.role
-      key: {name: "${attrs.name}"}
-      attrs: {name: "${attrs.name}", content_types: ["dcim.device"]}
+      fields: {name: "${fields.name}", content_types: ["dcim.device"]}
   - name: manufacturers
     match: dcim.manufacturer
     emit:
       type: dcim.manufacturer
-      key: {name: "${attrs.name}"}
-      attrs: {name: "${attrs.name}"}
+      fields: {name: "${fields.name}"}
   - name: device-types
     match: dcim.devicetype
     emit:
       type: dcim.devicetype
-      key: {model: "${attrs.model}"}
-      attrs:
-        model: "${attrs.model}"
-        manufacturer: "${attrs.manufacturer}"
+      fields:
+        model: "${fields.model}"
+        manufacturer: "${fields.manufacturer}"
   # the device's `site` relation becomes `location`; each 1:1 rule above keeps
   # its source uid, so the device's refs stay valid.
   - name: devices
@@ -129,12 +120,11 @@ rules:
       active: {v5: {type: extras.status, stable: Active}}
     emit:
       type: dcim.device
-      key: {name: "${key.name}"}
-      attrs:
-        name: "${attrs.name}"
-        location: "${attrs.site}"
-        role: "${attrs.role}"
-        device_type: "${attrs.device_type}"
+      fields:
+        name: "${fields.name}"
+        location: "${fields.site}"
+        role: "${fields.role}"
+        device_type: "${fields.device_type}"
         status: "${uids.active}"
   - name: interfaces
     match: dcim.interface
@@ -142,11 +132,10 @@ rules:
       active: {v5: {type: extras.status, stable: Active}}
     emit:
       type: dcim.interface
-      key: {device: "${key.device}", name: "${key.name}"}
-      attrs:
-        name: "${attrs.name}"
-        device: "${attrs.device}"
-        type: "${attrs.type}"
+      fields:
+        name: "${fields.name}"
+        device: "${fields.device}"
+        type: "${fields.type}"
         status: "${uids.active}"
   # the ip keeps its identity, sits under the declared prefix, and its interface
   # assignment becomes a link object.
@@ -158,12 +147,10 @@ rules:
     emit:
       - type: ipam.ipaddress
         uid: "${uid}"
-        key: {address: "${key.address}"}
-        attrs:
-          address: "${attrs.address}"
+        fields:
+          address: "${fields.address}"
           status: "${uids.active}"
           parent: "${uids.parent}"
       - type: ipam.ipaddresstointerface
         uid: {v5: {type: ipam.ipaddresstointerface, stable: "${uid}#interface"}}
-        key: {ip_address: "${uid}", interface: "${attrs.assigned_interface}"}
-        attrs: {ip_address: "${uid}", interface: "${attrs.assigned_interface}"}
+        fields: {ip_address: "${uid}", interface: "${fields.assigned_interface}"}

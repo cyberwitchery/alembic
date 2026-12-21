@@ -7,17 +7,13 @@ schema:
 objects:
   - uid: "33333333-3333-3333-3333-333333333333"
     type: dcim.site
-    key:
-      slug: "fra01"
-    attrs:
+    fields:
       name: "FRA1"
       slug: "fra01"
       description: "primary site"
   - uid: "22222222-2222-2222-2222-222222222222"
     type: dcim.device
-    key:
-      name: "leaf01"
-    attrs:
+    fields:
       name: "leaf01"
       # the ref has to move too: the uid it named is not in this inventory any
       # more, and a dangling ref does not validate.

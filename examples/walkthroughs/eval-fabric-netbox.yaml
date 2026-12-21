@@ -4,7 +4,7 @@
 schema:
   types:
     ipam.ipaddress:
-      key: {address: {type: ip_address}}
+      key: [address]
       fields:
         address: {type: ip_address}
         assigned_object: {type: ref, target: dcim.interface}
@@ -13,10 +13,9 @@ rules:
     match: ipam.ipaddress
     emit:
       type: ipam.ipaddress
-      key: {address: "${key.address}"}
-      attrs:
-        address: "${attrs.address}"
-        assigned_object: "${attrs.assigned_interface}"
+      fields:
+        address: "${fields.address}"
+        assigned_object: "${fields.assigned_interface}"
   - name: rest
     match: "*"
     emit: passthrough

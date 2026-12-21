@@ -99,9 +99,9 @@ seed
 $ALEMBIC validate -f base.yaml
 converge_base
 expect "the backend holds both declared objects" "2" "$(store_query 'len(store["objects"])')"
-expect "the device's ref is stored as the site's uid" \
-  "$SITE_UID" \
-  "$(store_query '[o for o in store["objects"] if o["type_name"]=="dcim.device"][0]["attrs"]["site"]')"
+expect "the device's ref is stored as the site's backend id" \
+  "1" \
+  "$(store_query '[o for o in store["objects"] if o["type"]=="dcim.device"][0]["fields"]["site"]["ref"]["id"]')"
 $ALEMBIC plan -f base.yaml -o converged.json --backend-config backend.yaml >/dev/null
 expect "a converged inventory plans nothing" "" "$(plan_ops converged.json)"
 
@@ -115,10 +115,10 @@ $ALEMBIC apply -p renamed-plan.json --backend-config backend.yaml >/dev/null
 expect "the backend still holds two objects" "2" "$(store_query 'len(store["objects"])')"
 expect "the site kept its backend id through the rename" \
   "1" \
-  "$(store_query '[o for o in store["objects"] if o["type_name"]=="dcim.site"][0]["backend_id"]')"
+  "$(store_query '[o for o in store["objects"] if o["type"]=="dcim.site"][0]["backend_id"]')"
 expect "the site answers to its new key" \
   "fra01" \
-  "$(store_query '[o for o in store["objects"] if o["type_name"]=="dcim.site"][0]["key"]["slug"]')"
+  "$(store_query '[o for o in store["objects"] if o["type"]=="dcim.site"][0]["fields"]["slug"]["str"]')"
 
 # the same edit as above with the uid recomputed from the new key. the device's
 # ref has to follow the new uid, which is the first sign the edit is not a
@@ -154,13 +154,13 @@ $ALEMBIC plan -f description-absent.yaml -o absent-plan.json --backend-config ba
 expect "dropping the field plans nothing" "" "$(plan_ops absent-plan.json)"
 expect "and leaves the backend's value in place" \
   "primary site" \
-  "$(store_query '[o for o in store["objects"] if o["type_name"]=="dcim.site"][0]["attrs"]["description"]')"
+  "$(store_query '[o for o in store["objects"] if o["type"]=="dcim.site"][0]["fields"]["description"]["str"]')"
 $ALEMBIC plan -f description-null.yaml -o null-plan.json --backend-config backend.yaml >/dev/null
 expect "setting it to null plans one update" "update" "$(plan_ops null-plan.json)"
 $ALEMBIC apply -p null-plan.json --backend-config backend.yaml >/dev/null
 expect "which clears the field on the backend" \
   "None" \
-  "$(store_query '[o for o in store["objects"] if o["type_name"]=="dcim.site"][0]["attrs"]["description"]')"
+  "$(store_query '[o for o in store["objects"] if o["type"]=="dcim.site"][0]["fields"]["description"]')"
 
 exercise "an undeclared object is drift, and deleting it needs saying so"
 seed
