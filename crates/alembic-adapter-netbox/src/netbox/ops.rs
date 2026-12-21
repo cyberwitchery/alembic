@@ -17,9 +17,9 @@ use alembic_core::{
     key_string, FieldSchema, FieldType, JsonMap, Key, Schema, TypeName, TypeSchema, Uid,
 };
 use alembic_engine::{
-    apply_non_delete_journaled, build_key_from_schema, collect_tag_names, describe_missing_refs,
-    query_filters_from_key, resolve_nested_ref_uid, resolve_ref_keyed_identity, Adapter, Emitter,
-    ObservedState, Observer, RawNode, ResolvedIds,
+    apply_journaled, build_key_from_schema, collect_tag_names, describe_missing_refs,
+    query_filters_from_key, resolve_nested_ref_uid, resolve_ref_keyed_identity, Adapter,
+    ApplyDriver, Emitter, ObservedState, Observer, RawNode, ResolvedIds,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const CUSTOM_OBJECT_FEATURE: &str = "custom-object";
 const CUSTOM_OBJECT_APP_LABEL: &str = "netbox_custom_objects";
 const ALEMBIC_CUSTOM_OBJECT_PREFIX: &str = "alembic custom object for ";
-/// creates or updates of one type sent in one bulk request.
+/// creates, updates or deletes of one type sent in one bulk request.
 const BULK_WRITE_SIZE: usize = 100;
 
 #[async_trait]
@@ -260,7 +260,6 @@ impl Emitter for NetBoxAdapter {
     ) -> Result<ApplyReport> {
         let registry: ObjectTypeRegistry = build_registry_for_schema(self, schema).await?;
         let custom_fields_by_type = self.client.fetch_custom_fields().await?;
-        let mut applied = Vec::new();
         let mut resolved = resolved_from_state(state);
 
         for op in ops {
@@ -282,16 +281,7 @@ impl Emitter for NetBoxAdapter {
             }
         }
 
-        let mut creates_updates = Vec::new();
-        let mut deletes = Vec::new();
-        for op in ops {
-            match op {
-                Op::Delete { .. } => deletes.push(op.clone()),
-                _ => creates_updates.push(op.clone()),
-            }
-        }
-
-        struct ApplyDriver<'a> {
+        struct Driver<'a> {
             adapter: &'a NetBoxAdapter,
             resolved: &'a mut ResolvedIds<u64>,
             registry: &'a ObjectTypeRegistry,
@@ -300,7 +290,7 @@ impl Emitter for NetBoxAdapter {
         }
 
         #[async_trait]
-        impl RetryApplyDriver for ApplyDriver<'_> {
+        impl RetryApplyDriver for Driver<'_> {
             type Error = anyhow::Error;
 
             async fn apply_non_delete(&mut self, op: &Op) -> Result<AppliedOp> {
@@ -386,64 +376,52 @@ impl Emitter for NetBoxAdapter {
                     })
                     .collect())
             }
+        }
 
-            fn resume(&mut self, resumed: &[AppliedOp]) {
-                for op in resumed {
+        #[async_trait]
+        impl ApplyDriver for Driver<'_> {
+            fn record_applied(&mut self, applied: &[AppliedOp]) {
+                for op in applied {
                     if let Some(BackendId::Int(id)) = &op.backend_id {
                         self.resolved.insert(op.type_name.as_str(), op.uid, *id);
                     }
                 }
             }
+
+            fn missing_refs(&self, pending: &[Op]) -> String {
+                describe_missing_refs(pending, self.schema, self.resolved)
+            }
+
+            async fn apply_delete(&mut self, op: &Op) -> Result<AppliedOp> {
+                self.adapter
+                    .apply_delete(op, self.registry, self.schema, self.resolved)
+                    .await?;
+                Ok(deleted(op))
+            }
+
+            fn delete_batch_size(&self) -> usize {
+                BULK_WRITE_SIZE
+            }
+
+            // netbox applies a bulk delete all or nothing
+            async fn apply_delete_batch(&mut self, ops: &[Op]) -> Result<Vec<AppliedOp>> {
+                self.adapter
+                    .delete_batch(ops, self.registry, self.resolved)
+                    .await?;
+                Ok(ops.iter().map(deleted).collect())
+            }
         }
 
-        let mut driver = ApplyDriver {
+        let mut driver = Driver {
             adapter: self,
             resolved: &mut resolved,
             registry: &registry,
             schema,
             custom_fields_by_type: &custom_fields_by_type,
         };
-        let (retry_result, previously_applied_count, journal) =
-            apply_non_delete_journaled(state, "netbox", &creates_updates, &mut driver).await?;
-
-        if !retry_result.pending.is_empty() {
-            let missing = describe_missing_refs(&retry_result.pending, schema, &resolved);
-            return Err(anyhow!("unresolved references: {missing}"));
-        }
-
-        let resumed = retry_result.resumed;
-        for applied_op in retry_result.applied {
-            if let Some(BackendId::Int(backend_id)) = &applied_op.backend_id {
-                resolved.insert(applied_op.type_name.as_str(), applied_op.uid, *backend_id);
-            }
-            applied.push(applied_op);
-        }
-
-        // deletes of one type in a row go in one request, which netbox applies all
-        // or nothing; a batch it refuses goes again one object at a time.
-        for run in deletes.chunk_by(|a, b| a.type_name() == b.type_name()) {
-            for batch in run.chunks(BULK_WRITE_SIZE) {
-                if batch.len() > 1 && self.delete_batch(batch, &registry, &resolved).await.is_ok() {
-                    applied.extend(batch.iter().map(deleted));
-                    continue;
-                }
-                for op in batch {
-                    self.apply_delete(op, &registry, schema, &resolved).await?;
-                    applied.push(deleted(op));
-                }
-            }
-        }
-        journal.finish().await?;
-
-        Ok(ApplyReport {
-            applied,
-            resumed,
-            previously_applied_count,
-            provision: ProvisionReport {
-                created_tags,
-                ..Default::default()
-            },
-        })
+        let mut report = apply_journaled(state, "netbox", ops, &mut driver).await?;
+        report.provision.created_tags = created_tags;
+        Ok(report)
     }
 
     async fn ensure_schema(&self, schema: &Schema) -> Result<ProvisionReport> {

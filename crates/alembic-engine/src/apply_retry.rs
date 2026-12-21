@@ -19,6 +19,23 @@ pub trait ApplyDriver: RetryApplyDriver {
     /// apply one `Op::Delete`. deletes run in plan order after every create and update,
     /// and are not journaled.
     async fn apply_delete(&mut self, op: &Op) -> Result<AppliedOp, Self::Error>;
+
+    /// how many consecutive deletes of one type `apply_delete_batch` takes at once. 1, the
+    /// default, applies every delete on its own.
+    fn delete_batch_size(&self) -> usize {
+        1
+    }
+
+    /// apply `ops`, consecutive deletes of one type, all or nothing: on an error none of
+    /// them is deleted, and `apply_journaled` applies each on its own instead. the default
+    /// applies them in turn, so a driver raising `delete_batch_size` overrides this too.
+    async fn apply_delete_batch(&mut self, ops: &[Op]) -> Result<Vec<AppliedOp>, Self::Error> {
+        let mut applied = Vec::with_capacity(ops.len());
+        for op in ops {
+            applied.push(self.apply_delete(op).await?);
+        }
+        Ok(applied)
+    }
 }
 
 /// the error that ends an apply when creates or updates reference uids that never resolved.
@@ -56,9 +73,12 @@ where
     }
     driver.record_applied(&result.applied);
     let mut applied = result.applied;
-    for op in ops.iter().filter(|op| matches!(op, Op::Delete { .. })) {
-        applied.push(driver.apply_delete(op).await?);
-    }
+    let deletes: Vec<Op> = ops
+        .iter()
+        .filter(|op| matches!(op, Op::Delete { .. }))
+        .cloned()
+        .collect();
+    apply_deletes(&deletes, driver, &mut applied).await?;
     journal.finish().await.map_err(RetryApplyError::from)?;
     Ok(ApplyReport {
         applied,
@@ -66,6 +86,47 @@ where
         previously_applied_count,
         ..Default::default()
     })
+}
+
+/// `deletes` in plan order: a run of one type goes to `apply_delete_batch` in chunks of
+/// `delete_batch_size`, and a chunk the driver refuses, or answers for a different number
+/// of deletes, goes again one delete at a time.
+async fn apply_deletes<D: ApplyDriver>(
+    deletes: &[Op],
+    driver: &mut D,
+    applied: &mut Vec<AppliedOp>,
+) -> Result<(), D::Error> {
+    let size = driver.delete_batch_size().max(1);
+    for run in deletes.chunk_by(|a, b| a.type_name() == b.type_name()) {
+        for batch in run.chunks(size) {
+            if batch.len() > 1 {
+                match driver.apply_delete_batch(batch).await {
+                    Ok(deleted) if deleted.len() == batch.len() => {
+                        applied.extend(deleted);
+                        continue;
+                    }
+                    Ok(deleted) => tracing::warn!(
+                        "apply: a batch of {} {} deletes answered for {}; deleting them one at a time",
+                        batch.len(),
+                        batch[0].type_name(),
+                        deleted.len()
+                    ),
+                    Err(err) => {
+                        let err: Box<dyn std::error::Error + Send + Sync> = err.into();
+                        tracing::warn!(
+                            "apply: a batch of {} {} deletes failed ({err}); deleting them one at a time",
+                            batch.len(),
+                            batch[0].type_name()
+                        );
+                    }
+                }
+            }
+            for op in batch {
+                applied.push(driver.apply_delete(op).await?);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// journal-wiring shared by the internal apply-adapters: build the journal from `state`,
@@ -607,16 +668,20 @@ mod tests {
     /// creates that carry a `site` ref, which must already resolve or the op comes
     /// back as a retryable missing-ref: the plan shape resume exists for. as in the
     /// adapters, a create adds itself to `resolved` and an update leaves it alone.
-    /// `calls` records every op applied or deleted, in order.
+    /// `calls` records every op applied or deleted, and every delete batch, in order.
     struct RefDriver {
         resolved: BTreeMap<Uid, BackendId>,
         next_id: u64,
-        // fails this op, a delete included
+        // fails this op, a delete included, and any delete batch holding it
         fatal_on: Option<Uid>,
         // dies without unwinding to the apply's exits, the way a sigkill does
         kill_on: Option<Uid>,
         seen_refs: Vec<(Uid, BackendId)>,
         calls: Vec<String>,
+        delete_batch_size: usize,
+        refuse_delete_batches: bool,
+        // a delete batch answers for one op fewer than it was given
+        short_delete_batches: bool,
     }
 
     impl RefDriver {
@@ -628,6 +693,9 @@ mod tests {
                 kill_on: None,
                 seen_refs: Vec::new(),
                 calls: Vec::new(),
+                delete_batch_size: 1,
+                refuse_delete_batches: false,
+                short_delete_batches: false,
             }
         }
     }
@@ -707,6 +775,31 @@ mod tests {
                 backend_id: None,
                 adopted: false,
             })
+        }
+
+        fn delete_batch_size(&self) -> usize {
+            self.delete_batch_size
+        }
+
+        async fn apply_delete_batch(&mut self, ops: &[Op]) -> Result<Vec<AppliedOp>> {
+            let uids: Vec<String> = ops.iter().map(|op| op.uid().to_string()).collect();
+            self.calls.push(format!("delete batch {}", uids.join(",")));
+            if self.refuse_delete_batches || ops.iter().any(|op| self.fatal_on == Some(op.uid())) {
+                return Err(anyhow!("the backend refused the batch"));
+            }
+            let mut deleted: Vec<AppliedOp> = ops
+                .iter()
+                .map(|op| AppliedOp {
+                    uid: op.uid(),
+                    type_name: op.type_name().clone(),
+                    backend_id: None,
+                    adopted: false,
+                })
+                .collect();
+            if self.short_delete_batches {
+                deleted.pop();
+            }
+            Ok(deleted)
         }
     }
 
@@ -1561,5 +1654,154 @@ mod tests {
         assert_eq!(err.to_string(), format!("unresolved references: {ghost}"));
         assert!(err.downcast_ref::<UnresolvedReferences>().is_some());
         assert!(driver.calls.is_empty(), "got: {:?}", driver.calls);
+    }
+
+    fn delete_of(uid: u128, type_name: &str) -> Op {
+        Op::Delete {
+            uid: Uid::from_u128(uid),
+            type_name: TypeName::new(type_name),
+            key: Key::default(),
+            backend_id: Some(BackendId::Int(uid as u64)),
+            refs: Default::default(),
+        }
+    }
+
+    fn batch_call(uids: &[u128]) -> String {
+        let uids: Vec<String> = uids
+            .iter()
+            .map(|uid| Uid::from_u128(*uid).to_string())
+            .collect();
+        format!("delete batch {}", uids.join(","))
+    }
+
+    fn single_call(uid: u128) -> String {
+        format!("delete {}", Uid::from_u128(uid))
+    }
+
+    /// `ops` through `apply_journaled` with a driver taking up to `size` deletes per batch.
+    fn run_with_delete_batches(
+        ops: &[Op],
+        size: usize,
+        configure: impl FnOnce(&mut RefDriver),
+    ) -> (Result<ApplyReport>, RefDriver, String) {
+        let _guard = journal_guard();
+        let dir = tempdir().unwrap();
+        let state = crate::StateStore::new(None, StateData::default())
+            .with_journal_dir(dir.path().to_path_buf());
+        let mut driver = RefDriver::new(None);
+        driver.delete_batch_size = size;
+        configure(&mut driver);
+        let (report, logged) =
+            crate::test_log::capture(|| block_on(run_journaled_apply(&state, ops, &mut driver)));
+        (report, driver, logged)
+    }
+
+    fn uids_of(report: &ApplyReport) -> Vec<Uid> {
+        report.applied.iter().map(|op| op.uid).collect()
+    }
+
+    #[test]
+    fn a_run_of_deletes_of_one_type_goes_in_batches_of_the_drivers_size_in_plan_order() {
+        let ops: Vec<Op> = (1..=5).map(|uid| delete_of(uid, "a")).collect();
+
+        let (report, driver, _) = run_with_delete_batches(&ops, 2, |_| {});
+
+        assert_eq!(
+            driver.calls,
+            [batch_call(&[1, 2]), batch_call(&[3, 4]), single_call(5)]
+        );
+        assert_eq!(
+            uids_of(&report.unwrap()),
+            (1..=5).map(Uid::from_u128).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_delete_of_another_type_splits_the_run() {
+        let ops = vec![
+            delete_of(1, "a"),
+            delete_of(2, "a"),
+            delete_of(3, "b"),
+            delete_of(4, "a"),
+            delete_of(5, "a"),
+        ];
+
+        let (report, driver, _) = run_with_delete_batches(&ops, 10, |_| {});
+
+        assert_eq!(
+            driver.calls,
+            [batch_call(&[1, 2]), single_call(3), batch_call(&[4, 5])]
+        );
+        assert_eq!(report.unwrap().applied.len(), 5);
+    }
+
+    #[test]
+    fn a_lone_delete_never_goes_through_the_batch() {
+        let (report, driver, _) = run_with_delete_batches(&[delete_of(1, "a")], 10, |_| {});
+
+        assert_eq!(driver.calls, [single_call(1)]);
+        assert_eq!(report.unwrap().applied.len(), 1);
+    }
+
+    #[test]
+    fn a_refused_delete_batch_goes_again_one_delete_at_a_time_and_says_why() {
+        let ops = vec![delete_of(1, "a"), delete_of(2, "a")];
+
+        let (report, driver, logged) = run_with_delete_batches(&ops, 10, |driver| {
+            driver.refuse_delete_batches = true;
+        });
+
+        assert_eq!(
+            driver.calls,
+            [batch_call(&[1, 2]), single_call(1), single_call(2)]
+        );
+        assert_eq!(
+            uids_of(&report.unwrap()),
+            [Uid::from_u128(1), Uid::from_u128(2)]
+        );
+        assert!(
+            logged.contains("the backend refused the batch"),
+            "the batch's error is logged, got: {logged}"
+        );
+    }
+
+    #[test]
+    fn a_delete_batch_answering_for_fewer_ops_goes_again_one_delete_at_a_time() {
+        let ops = vec![delete_of(1, "a"), delete_of(2, "a")];
+
+        let (report, driver, _) = run_with_delete_batches(&ops, 10, |driver| {
+            driver.short_delete_batches = true;
+        });
+
+        assert_eq!(
+            driver.calls,
+            [batch_call(&[1, 2]), single_call(1), single_call(2)]
+        );
+        assert_eq!(report.unwrap().applied.len(), 2);
+    }
+
+    #[test]
+    fn a_failed_delete_batch_leaves_the_journal_for_the_re_run() {
+        let _guard = journal_guard();
+        let ops = vec![create_of(1, "a"), delete_of(2, "b"), delete_of(3, "b")];
+        let dir = tempdir().unwrap();
+        let state = crate::StateStore::new(None, StateData::default())
+            .with_journal_dir(dir.path().to_path_buf());
+        let journal_path = Journal::stable_file_name(dir.path(), "test", &ops[..1]);
+        let mut driver = RefDriver::new(Some(Uid::from_u128(3)));
+        driver.delete_batch_size = 10;
+
+        block_on(run_journaled_apply(&state, &ops, &mut driver))
+            .expect_err("the second delete fails, in the batch and on its own");
+
+        assert_eq!(
+            driver.calls,
+            [
+                format!("apply {}", Uid::from_u128(1)),
+                batch_call(&[2, 3]),
+                single_call(2),
+            ]
+        );
+        assert!(journal_path.exists(), "a re-run has to find it");
     }
 }
