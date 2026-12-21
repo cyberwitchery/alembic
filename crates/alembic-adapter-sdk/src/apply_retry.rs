@@ -936,6 +936,8 @@ mod tests {
     struct BatchDriver {
         size: usize,
         refuse_batches: bool,
+        // a batch answers for one op fewer than it was given
+        short_batches: bool,
         calls: Vec<String>,
     }
 
@@ -976,7 +978,8 @@ mod tests {
             if self.refuse_batches {
                 return Err(anyhow!("batch refused"));
             }
-            Ok(ops.iter().map(Self::applied).collect())
+            let answered = ops.len() - usize::from(self.short_batches);
+            Ok(ops[..answered].iter().map(Self::applied).collect())
         }
     }
 
@@ -997,6 +1000,7 @@ mod tests {
         let mut driver = BatchDriver {
             size: 2,
             refuse_batches: false,
+            short_batches: false,
             calls: vec![],
         };
 
@@ -1019,6 +1023,25 @@ mod tests {
         let mut driver = BatchDriver {
             size: 10,
             refuse_batches: true,
+            short_batches: false,
+            calls: vec![],
+        };
+
+        let (result, _) = apply_non_delete_with_retries(&ops, None, &mut driver)
+            .await
+            .unwrap();
+
+        assert_eq!(driver.calls, ["batch:1,2", "op:1", "op:2"]);
+        assert_eq!(result.applied.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_batch_answering_for_fewer_ops_applies_each_of_its_ops_on_its_own() {
+        let ops = vec![create_of(1, "a"), create_of(2, "a")];
+        let mut driver = BatchDriver {
+            size: 10,
+            refuse_batches: false,
+            short_batches: true,
             calls: vec![],
         };
 
@@ -1050,6 +1073,7 @@ mod tests {
         let mut driver = BatchDriver {
             size: 10,
             refuse_batches: false,
+            short_batches: false,
             calls: vec![],
         };
 
