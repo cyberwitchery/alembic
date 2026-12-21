@@ -723,21 +723,6 @@ impl Observed {
         }
     }
 
-    /// this object with each field `schema` declares read as its type reads
-    /// it, whatever tag it was answered under. a value holding a ref stays as
-    /// it is: only the schema tells a ref from an id, so whoever answered one
-    /// has read the value as its type.
-    pub fn read_as(mut self, schema: &TypeSchema) -> Self {
-        for (name, value) in &mut self.fields {
-            let mut holds_ref = false;
-            value.for_each_ref(&mut |_| holds_ref = true);
-            if let (false, Some(field)) = (holds_ref, schema.fields.get(name)) {
-                *value = observed_value(&field.r#type, &value.to_json());
-            }
-        }
-        self
-    }
-
     /// the key fields with their values, refs still naming backend ids.
     pub fn key(&self) -> Key<BackendId> {
         self.ty.key_of(&self.fields)

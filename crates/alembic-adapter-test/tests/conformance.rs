@@ -140,7 +140,7 @@ fn a_case_answer_outside_the_protocol_fails_naming_why() {
                 None,
             ),
             r#"cat >/dev/null; printf '{"ok":true,"result":[{"type":"a.thing","fields":{"name":{"str":"x"},"status":{"int":7}}}]}\n'"#,
-            "leaves alembic's value space",
+            r#"invalid value for a.thing.status: expected string, got {"int":7}"#,
         ),
         // the schema keys the type, and a read may not key it otherwise.
         (

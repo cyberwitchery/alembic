@@ -221,8 +221,8 @@ impl Observation {
 
     /// an observation of what an external adapter answered. `schema` keys
     /// each object of a type it declares: the adapter was handed it and need
-    /// not repeat the key, but may not contradict it. each declared field is
-    /// read as its type reads it.
+    /// not repeat the key, but may not contradict it, nor answer a declared
+    /// field under a tag its type does not give it.
     pub fn keyed(schema: &Schema, objects: impl IntoIterator<Item = Observed>) -> Result<Self> {
         let declared = alembic_core::tree::types(schema);
         let mut observation = Self::default();
@@ -239,7 +239,10 @@ impl Observation {
                 object.ty = std::sync::Arc::clone(ty);
             }
             if let Some(type_schema) = schema.types.get(object.ty.name.as_str()) {
-                object = object.read_as(type_schema);
+                let unfit = alembic_core::validation::check_observed(type_schema, &object);
+                if let Some(error) = unfit.first() {
+                    return Err(anyhow!("the read returned an {error}"));
+                }
             }
             observation.insert(object)?;
         }
@@ -612,38 +615,76 @@ mod tests {
     }
 
     #[test]
-    fn keyed_reads_each_value_as_the_schema_types_it() {
+    fn keyed_takes_a_value_under_its_type_s_tag_or_as_json_where_it_does_not_fit() {
         use alembic_core::Ref;
         let mut object = answered("dcim.device", &[], 1);
-        object.fields = [
-            // answered under tags that say nothing of the schema...
-            ("name".to_string(), Value::Json(json!("leaf01"))),
-            ("units".to_string(), Value::str("2")),
-            ("site".to_string(), Value::int(7)),
-            // ...and a field the schema does not declare.
+        let fields = [
+            ("units".to_string(), Value::int(2)),
+            // a ref says its own type, as a generic relation's does.
+            (
+                "site".to_string(),
+                Value::Ref(Ref::new("ipam.vlan", BackendId::Int(9))),
+            ),
+            // a field the schema does not declare is the adapter's to tag.
             ("serial".to_string(), Value::str("x1")),
-        ]
-        .into();
-        let mut generic = answered("dcim.device", &[], 2);
-        let vlan = Value::Ref(Ref::new("ipam.vlan", BackendId::Int(9)));
-        generic.fields = [("site".to_string(), vlan.clone())].into();
+        ];
+        object.fields.extend(fields.clone());
+        let mut unfit = answered("dcim.device", &[], 2);
+        unfit
+            .fields
+            .insert("units".to_string(), Value::Json(json!("two")));
 
-        let observation = Observation::keyed(&schema(), [object, generic]).unwrap();
+        let observation = Observation::keyed(&schema(), [object, unfit]).unwrap();
 
         let [read, kept] = observation.objects() else {
             panic!("expected two objects");
         };
-        assert_eq!(read.fields["name"], Value::str("leaf01"));
-        assert_eq!(read.fields["units"], Value::int(2));
-        assert_eq!(
-            read.fields["site"],
-            Value::Ref(Ref::new("dcim.site", BackendId::Int(7)))
-        );
-        assert_eq!(read.fields["serial"], Value::str("x1"));
-        assert_eq!(
-            kept.fields["site"], vlan,
-            "an answered ref says its own type"
-        );
+        for (name, value) in fields {
+            assert_eq!(read.fields[&name], value);
+        }
+        assert_eq!(kept.fields["units"], Value::Json(json!("two")));
+    }
+
+    #[test]
+    fn keyed_refuses_a_value_under_a_tag_its_type_does_not_give_it() {
+        use alembic_core::Ref;
+        let site = Value::Ref(Ref::new("dcim.site", BackendId::Int(7)));
+        let cases = [
+            (
+                "units",
+                Value::str("2"),
+                r#"dcim.device.units: expected int, got {"str":"2"}"#,
+            ),
+            (
+                "units",
+                Value::Json(json!(2)),
+                r#"dcim.device.units: expected int, got {"json":2}"#,
+            ),
+            (
+                "units",
+                site,
+                r#"dcim.device.units: expected int, got {"ref":{"id":7,"type":"dcim.site"}}"#,
+            ),
+            (
+                "name",
+                Value::int(7),
+                r#"dcim.device.name: expected string, got {"int":7}"#,
+            ),
+            (
+                "site",
+                Value::int(7),
+                r#"dcim.device.site: expected ref(dcim.site), got {"int":7}"#,
+            ),
+        ];
+        for (field, value, said) in cases {
+            let mut object = answered("dcim.device", &[], 1);
+            object.fields.insert(field.to_string(), value);
+            let err = Observation::keyed(&schema(), [object]).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("the read returned an invalid value for {said}")
+            );
+        }
     }
 
     #[test]

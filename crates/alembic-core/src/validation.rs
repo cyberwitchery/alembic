@@ -1,7 +1,8 @@
 //! validation utilities for the ir.
 
+use crate::ir::BackendId;
 use crate::ir::{FieldFormat, FieldType, Inventory, Object, Schema, SourceLocation, TypeName, Uid};
-use crate::tree::{self, Fields, Key, Misfit, NoUid, Node, Ref, Value as Read};
+use crate::tree::{self, Fields, Key, Misfit, NoUid, Node, Observed, Ref, Value as Read};
 use ipnet::IpNet;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -962,17 +963,50 @@ pub fn check_nodes<'a>(
                 let Some(field_schema) = type_schema.fields.get(field) else {
                     continue;
                 };
-                report.errors.push(ValidationError::InvalidValue {
-                    field: format!("{type_name}.{field}"),
-                    expected: field_type_label(&field_schema.r#type),
-                    actual: serde_json::to_value(value)
-                        .map_or_else(|_| value.to_string(), |tagged| tagged.to_string()),
-                });
+                report
+                    .errors
+                    .push(mistagged(type_name, field, field_schema, value));
             }
         }
         errors.extend(report.errors.into_iter().map(|error| (position, error)));
     }
     errors
+}
+
+/// check what a read answered against the type `schema` declares for it: each
+/// declared field is what its type reads its plain form as, so it sits under
+/// its type's own tag, or under `json` where it does not fit the type. a ref
+/// may name any type.
+pub fn check_observed(schema: &crate::ir::TypeSchema, observed: &Observed) -> Vec<ValidationError> {
+    let untargeted = |value: tree::Value<BackendId>| {
+        value.map_refs(&mut |reference| Read::Ref(Ref::new("", reference.id)))
+    };
+    let mut errors = Vec::new();
+    for (field, value) in &observed.fields {
+        let Some(field_schema) = schema.fields.get(field) else {
+            continue;
+        };
+        let read = tree::observed_value(&field_schema.r#type, &value.to_json());
+        if untargeted(read) != untargeted(value.clone()) {
+            errors.push(mistagged(observed.type_name(), field, field_schema, value));
+        }
+    }
+    errors
+}
+
+/// a value held under another tag than its field's type gives it.
+fn mistagged<I: Serialize + tree::RefId>(
+    type_name: &TypeName,
+    field: &str,
+    field_schema: &crate::ir::FieldSchema,
+    value: &tree::Value<I>,
+) -> ValidationError {
+    ValidationError::InvalidValue {
+        field: format!("{type_name}.{field}"),
+        expected: field_type_label(&field_schema.r#type),
+        actual: serde_json::to_value(value)
+            .map_or_else(|_| value.to_string(), |tagged| tagged.to_string()),
+    }
 }
 
 fn validate_schema_types(schema: &Schema, objects: &[Object], report: &mut ValidationReport) {
