@@ -2,12 +2,12 @@
 
 use alembic_adapter_sdk::external::{ExternalResponse, EXTERNAL_PROTOCOL_VERSION};
 use alembic_adapter_sdk::{
-    ApplyReport, ExternalCapabilities, ExternalObject, ExternalRole, ProvisionReport,
+    ApplyReport, ExternalCapabilities, ExternalRole, ProvisionReport, StateData,
 };
 use alembic_core::{
-    key_string, uid_v5, validate_inventory, Inventory, Object, Schema, ValidationError,
+    uid_v5, validate_inventory, Inventory, Node, Observed, Ref, Schema, ValidationError,
 };
-use alembic_engine::{guard_observation, ObservedObject, ObservedState};
+use alembic_engine::{lift, Observation, StateStore};
 use anyhow::Context;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::Deserialize;
@@ -502,7 +502,7 @@ fn validate(run: &RunResult, method: &str, expectation: &Expectation) -> Result<
 /// rejects a key the protocol does not define. [`Expect`]'s rule, other channel.
 fn check_payload(method: &str, stdout: &[u8]) -> Result<(), String> {
     match method {
-        "read" => typed_result::<Vec<ExternalObject>>(method, stdout).map(drop),
+        "read" => typed_result::<Vec<Observed>>(method, stdout).map(drop),
         "write" => typed_result::<ApplyReport>(method, stdout).map(drop),
         "ensure_schema" | "preview_schema" => {
             typed_result::<ProvisionReport>(method, stdout).map(drop)
@@ -520,12 +520,12 @@ fn typed_result<T: DeserializeOwned>(method: &str, stdout: &[u8]) -> Result<Opti
         .map_err(|e| format!("bad {method} result: {e}"))
 }
 
-/// a read case passes when `plan` takes the read, by the engine's own
-/// [`guard_observation`], and each object holds up under core's validation on
-/// its own (`docs/external-adapters.md`). key ambiguity and refs to objects the
-/// read does not hold are data there, so they pass here.
+/// a read case passes when `plan` takes the read, by the engine's own lift,
+/// and each object holds up under core's validation on its own
+/// (`docs/external-adapters.md`). key ambiguity and refs to objects the read
+/// does not hold are data there, so they pass here.
 fn check_read(request: &Value, stdout: &[u8]) -> Result<(), String> {
-    let objects = typed_result::<Vec<ExternalObject>>("read", stdout)?.unwrap_or_default();
+    let objects = typed_result::<Vec<Observed>>("read", stdout)?.unwrap_or_default();
     let schema = request
         .get("schema")
         .cloned()
@@ -547,32 +547,42 @@ fn check_read(request: &Value, stdout: &[u8]) -> Result<(), String> {
     }
 
     let refused = |e: anyhow::Error| format!("alembic refuses this read: {e:#}");
-    let mut observed = ObservedState::default();
-    for object in objects {
-        observed
-            .insert(ObservedObject {
-                type_name: object.type_name,
-                key: object.key,
-                attrs: object.attrs,
-                backend_id: object.backend_id,
-            })
-            .map_err(refused)?;
-    }
-    guard_observation(&observed, &schema).map_err(refused)?;
-    check_value_space(schema, &observed)
+    let observation = Observation::keyed(&schema, objects).map_err(refused)?;
+    // a first plan: state binds nothing yet.
+    let state = StateStore::new(None, StateData::default());
+    lift(&observation, &state)
+        .and_then(|lifted| lifted.identified())
+        .map_err(refused)?;
+    check_value_space(schema, &observation)
 }
 
 /// each object a read answers holds up under core's validation on its own: an
-/// error [`fails_read`] keeps fails the case.
-fn check_value_space(schema: Schema, observed: &ObservedState) -> Result<(), String> {
-    let objects = observed
+/// error [`fails_read`] keeps fails the case. a ref stands in as a uid no
+/// object has, since what it points at is not this check's to judge.
+fn check_value_space(schema: Schema, observation: &Observation) -> Result<(), String> {
+    let objects = observation
         .objects()
-        .map(|object| Object {
-            uid: uid_v5(object.type_name.as_str(), &key_string(&object.key)),
-            type_name: object.type_name.clone(),
-            key: object.key.clone(),
-            attrs: object.attrs.clone(),
-            source: None,
+        .iter()
+        .map(|object| {
+            let fields: alembic_core::Fields = object
+                .fields
+                .iter()
+                .map(|(name, value)| {
+                    let stand_in = value.clone().map_refs(&mut |reference| {
+                        let uid = uid_v5(reference.target.as_str(), &reference.id.to_string());
+                        alembic_core::Value::Ref(Ref {
+                            target: reference.target,
+                            id: uid,
+                        })
+                    });
+                    (name.clone(), stand_in)
+                })
+                .collect();
+            let uid = uid_v5(
+                object.ty.name.as_str(),
+                &object.ty.key_of(&fields).to_string(),
+            );
+            Node::new(uid, object.ty.clone(), fields).to_object()
         })
         .collect();
     let report = validate_inventory(&Inventory {
@@ -600,13 +610,11 @@ fn fails_read(error: &ValidationError) -> bool {
     match error {
         // about one object on its own, so no fuller read could clear it.
         ValidationError::MissingType
-        | ValidationError::MissingKey
         | ValidationError::MissingKeyField { .. }
-        | ValidationError::ExtraKeyField { .. }
-        | ValidationError::MissingAttrField { .. }
+        | ValidationError::MissingField { .. }
         | ValidationError::InvalidValue { .. } => true,
-        // `import` drops an undeclared attr, and `plan` diffs declared ones only.
-        ValidationError::ExtraAttrField { .. } => false,
+        // `import` drops an undeclared field, and `plan` diffs declared ones only.
+        ValidationError::ExtraField { .. } => false,
         // how objects relate to each other or to the rest of the backend, which
         // `plan` takes as data.
         ValidationError::DuplicateUid(_)
@@ -624,7 +632,9 @@ fn fails_read(error: &ValidationError) -> bool {
         | ValidationError::EmptyEnum { .. }
         | ValidationError::NonScalarKeyField { .. }
         | ValidationError::NullableKeyField { .. }
-        | ValidationError::KeyFieldDisagreement { .. }
+        | ValidationError::EmptyKey { .. }
+        | ValidationError::UnknownKeyField { .. }
+        | ValidationError::DuplicateKeyField { .. }
         | ValidationError::ScopeUnknownType { .. }
         | ValidationError::ScopeNonKeyField { .. }
         | ValidationError::ScopeInvalidValue { .. } => true,
@@ -804,7 +814,7 @@ mod tests {
     #[test]
     fn the_committed_fixtures_still_load() {
         let cases = load_cases(examples()).unwrap();
-        assert_eq!(cases.len(), 6, "every committed fixture must still parse");
+        assert_eq!(cases.len(), 7, "every committed fixture must still parse");
     }
 
     #[test]

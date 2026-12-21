@@ -1,6 +1,6 @@
 use alembic_adapter_sdk::alembic_external_main;
-use alembic_adapter_sdk::{AppliedOp, ApplyReport, ExternalAdapter, ExternalObject, Op, StateData};
-use alembic_core::{Schema, TypeName};
+use alembic_adapter_sdk::{AppliedOp, ApplyReport, ExternalAdapter, Op, StateData};
+use alembic_core::{Observed, Schema, TypeName};
 use anyhow::Result;
 
 alembic_external_main!(AppliedOpsAdapter::default());
@@ -22,7 +22,7 @@ impl ExternalAdapter for AppliedOpsAdapter {
         _schema: &Schema,
         _types: &[TypeName],
         _state: &StateData,
-    ) -> Result<Vec<ExternalObject>> {
+    ) -> Result<Vec<Observed>> {
         Ok(vec![])
     }
 

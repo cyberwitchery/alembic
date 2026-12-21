@@ -1,13 +1,13 @@
 {
   "name": "delete is unsupported",
   "request": {
-    "version": 1,
+    "version": 2,
     "setup": {},
     "method": "write",
     "schema": {
       "types": {
         "dcim.site": {
-          "key": { "site": { "type": "slug", "required": false, "nullable": false } },
+          "key": ["slug"],
           "fields": {
             "name": { "type": "string", "required": false, "nullable": false },
             "slug": { "type": "slug", "required": false, "nullable": false }
@@ -20,7 +20,7 @@
         "op": "delete",
         "uid": "11111111-1111-1111-1111-111111111111",
         "type_name": "dcim.site",
-        "key": { "site": "fra1" }
+        "key": { "slug": { "str": "fra1" } }
       }
     ],
     "state": { "mappings": {} }

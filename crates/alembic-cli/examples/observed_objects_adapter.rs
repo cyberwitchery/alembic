@@ -1,6 +1,6 @@
 use alembic_adapter_sdk::alembic_external_main;
-use alembic_adapter_sdk::{ApplyReport, ExternalAdapter, ExternalObject, Op, StateData};
-use alembic_core::{Schema, TypeName};
+use alembic_adapter_sdk::{ApplyReport, ExternalAdapter, Op, StateData};
+use alembic_core::{Observed, Schema, TypeName};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -36,7 +36,7 @@ impl ExternalAdapter for ObservedObjectsAdapter {
         _schema: &Schema,
         _types: &[TypeName],
         _state: &StateData,
-    ) -> Result<Vec<ExternalObject>> {
+    ) -> Result<Vec<Observed>> {
         let data = std::fs::read_to_string(&self.objects)
             .with_context(|| format!("read {}", self.objects.display()))?;
         serde_json::from_str(&data).with_context(|| format!("parse {}", self.objects.display()))

@@ -1,9 +1,9 @@
 use alembic_adapter_sdk::alembic_external_main;
 use alembic_adapter_sdk::{
-    ApplyReport, ExternalAdapter, ExternalCapabilities, ExternalObject, ExternalRole, Op,
-    ProvisionReport, StateData,
+    ApplyReport, ExternalAdapter, ExternalCapabilities, ExternalRole, Op, ProvisionReport,
+    StateData,
 };
-use alembic_core::{Schema, TypeName};
+use alembic_core::{Observed, Schema, TypeName};
 use anyhow::Result;
 
 alembic_external_main!(ObserverRoleAdapter::default());
@@ -41,7 +41,7 @@ impl ExternalAdapter for ObserverRoleAdapter {
         _schema: &Schema,
         _types: &[TypeName],
         _state: &StateData,
-    ) -> Result<Vec<ExternalObject>> {
+    ) -> Result<Vec<Observed>> {
         record("read");
         Ok(vec![])
     }

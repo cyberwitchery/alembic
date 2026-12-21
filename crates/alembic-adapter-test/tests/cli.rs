@@ -72,7 +72,7 @@ fn passes_against_the_python_example() {
     // every built-in check and committed case passes; the writing checks are off.
     assert_eq!(
         stdout.lines().last(),
-        Some("12 passed, 2 skipped"),
+        Some("13 passed, 2 skipped"),
         "{stdout}"
     );
 }
@@ -333,7 +333,7 @@ case "$req" in
   *) printf '{"ok":false,"error":"invalid setup: missing url"}'; exit 0 ;;
 esac
 case "$req" in
-  *'"version":1'*) ;;
+  *'"version":2'*) ;;
   *) printf '{"ok":false,"error":"unsupported protocol version"}'; exit 0 ;;
 esac
 case "$req" in

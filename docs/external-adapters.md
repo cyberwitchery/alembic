@@ -28,14 +28,69 @@ alembic's environment, so secrets don't belong in the config file: export them
 
 ## protocol
 
-all requests include a `version` field (the current protocol version is `1`) and a
+all requests include a `version` field (the current protocol version is `2`) and a
 `setup` object: the adapter's `setup:` config block, or `null` when there is none
 (`{}` is also accepted).
 
 apart from the `capabilities` probe, whose failures all fall back to the default
 role, a response carries only the keys the protocol defines, at every level: an
 unknown one is an error naming it, rather than a default standing in for an
-answer the adapter never gave. the `key` and `attrs` maps you fill stay your own.
+answer the adapter never gave. the names inside an object's `fields` stay your own.
+
+### values
+
+an object travels as its type and its fields, and every field value says what it
+is, in a read as much as in a write. a value is `null`, or a json object holding
+exactly one of these tags:
+
+- `bool`: `true` or `false`
+- `int`: a whole number, from -2^63 to 2^64 - 1
+- `float`: a number
+- `str`: a string. every type written as text travels under it: `string`, `text`,
+  `slug`, an enum, a uuid, the date and time types and the address types
+- `json`: any json, for a `json` field and for a value its field's type cannot read
+- `list`: a list of values, each tagged
+- `map`: an object of values by name, each tagged
+- `ref`: a reference, as the type of the object it names and that object's id
+
+this is one device as the rust sdk writes it in a read, holding a value of each
+kind. `comments` is null, and `last_updated` is a field the schema does not
+declare, which the sdk keeps as json:
+
+```json
+{
+  "type": "dcim.device",
+  "key": ["name"],
+  "backend_id": 7,
+  "fields": {
+    "comments": null,
+    "context": { "json": { "vrf": "red" } },
+    "installed": { "str": "2026-03-01" },
+    "labels": { "map": { "row": { "str": "b" } } },
+    "last_updated": { "json": "2026-12-01T10:00:00Z" },
+    "name": { "str": "fra1-leaf1" },
+    "peers": {
+      "list": [
+        { "ref": { "type": "dcim.device", "id": 8 } },
+        { "ref": { "type": "dcim.device", "id": 9 } }
+      ]
+    },
+    "racked": { "bool": true },
+    "site": { "ref": { "type": "dcim.site", "id": 1 } },
+    "tags": { "list": [{ "str": "edge" }] },
+    "units": { "int": 2 },
+    "weight": { "float": 9.5 }
+  }
+}
+```
+
+the tag is the value's type, so nothing is read into it from the schema:
+`{ "int": 7 }` under a `string` field is a number, not the string `"7"`. a value
+holding two tags, or a tag outside this list, is an error.
+
+what a ref's `id` holds depends on the direction. a [read](#read) answers with the
+id the backend itself holds for the target, and a [write](#write) names the
+target's uid. an adapter never derives or returns a uid.
 
 ## rust sdk
 
@@ -59,8 +114,9 @@ full checking of nested values in the config,
 here's an example that can be used as a starting point for a new (checked) external adapter:
 
 ```rust
-use alembic_adapter_sdk::{ExternalAdapter, ExternalObject};
 use alembic_adapter_sdk::alembic_external_main;
+use alembic_adapter_sdk::ExternalAdapter;
+use alembic_core::Observed;
 
 struct MyAdapter;
 
@@ -83,7 +139,7 @@ impl ExternalAdapter for MyAdapter {
         schema: &alembic_core::Schema,
         types: &[alembic_core::TypeName],
         state: &alembic_adapter_sdk::StateData,
-    ) -> anyhow::Result<Vec<ExternalObject>> {
+    ) -> anyhow::Result<Vec<Observed>> {
         let _ = (schema, types, state);
         Ok(Vec::new())
     }
@@ -211,12 +267,33 @@ request:
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "setup": {},
   "method": "read",
-  "schema": { "types": { /* alembic schema */ } },
-  "types": ["dcim.site", "dcim.device"],
-  "state": { "mappings": { /* uid -> backend id */ } }
+  "schema": {
+    "types": {
+      "dcim.device": {
+        "key": ["name"],
+        "fields": {
+          "name": { "type": "string", "required": false, "nullable": false },
+          "site": {
+            "type": { "type": "ref", "target": "dcim.site" },
+            "required": false,
+            "nullable": false
+          }
+        }
+      },
+      "dcim.site": {
+        "key": ["slug"],
+        "fields": {
+          "name": { "type": "string", "required": false, "nullable": false },
+          "slug": { "type": "slug", "required": false, "nullable": false }
+        }
+      }
+    }
+  },
+  "types": ["dcim.device", "dcim.site"],
+  "state": { "mappings": {} }
 }
 ```
 
@@ -227,21 +304,62 @@ response:
   "ok": true,
   "result": [
     {
-      "type_name": "dcim.site",
-      "key": { "name": "site-a" },
-      "attrs": { "name": "Site A" },
-      "backend_id": "site-1"
+      "type": "dcim.site",
+      "backend_id": 1,
+      "fields": { "name": { "str": "FRA1" }, "slug": { "str": "fra1" } }
+    },
+    {
+      "type": "dcim.device",
+      "backend_id": 7,
+      "fields": {
+        "name": { "str": "fra1-leaf1" },
+        "site": { "ref": { "type": "dcim.site", "id": 1 } }
+      }
     }
   ]
 }
 ```
 
-`attrs` and `backend_id` are optional, the way `ensure_schema` below states for
-its report: a key-only object answers with `type_name` and `key` alone.
+an object answers with its `type`, its `fields` and, when the backend has one, its
+`backend_id`. `fields` holds every field of the object, the key fields among
+them, each as a [tagged value](#values). two objects of one type under one
+`backend_id` are refused.
 
-a ref-typed field, in `key` as much as in `attrs`, names the target's uid rather
-than the backend's own id; `crates/alembic-cli/examples/ref_chain_adapter.rs`
-resolves a chain of them against the state the request carries.
+a ref names its target by the id the backend holds for it, as the device's `site`
+does above. alembic resolves it to a uid: the one `state` binds that id to, or
+else the one the target derives from its key in the same read. the adapter
+resolves nothing and the order of the objects does not matter, so
+`crates/alembic-cli/examples/ref_chain_adapter.rs` returns a chain of refs child
+first.
+
+a ref whose target has no uid, because state does not bind its id and the read
+did not return it, is taken as data outside a key: `plan` goes on, and `import`
+refuses it, since the inventory it would write does not validate. inside a key
+it leaves the object without an identity, and `plan` refuses the read, naming
+the field. so a read returns the target of every key ref it answers with.
+
+alembic keys each object from the schema it sent, by the names under the type's
+`key`, and every one of them must be in `fields`. an object may repeat those
+names under a `key` of its own, as the rust sdk does, but one that names other
+fields is refused (`the read returned dcim.site keyed on name, which the schema
+keys on slug`). an object of a type the schema does not declare has no key but
+the one it names, so it carries `key` or the read is refused.
+
+a field the schema does not declare may come back too. `plan` diffs declared
+fields only, and `import` drops the rest with a warning.
+
+`state` holds the bindings alembic has made, by type, each uid to its backend id.
+
+with the rust sdk, `Observed::read` builds an object from the backend's own json
+for it (`row` below, an `alembic_core::JsonMap`), typing each field as the schema
+declares it and reading a ref from the id, or the nested object with an `id`,
+that the backend holds there:
+
+```rust
+let type_schema = &schema.types["dcim.device"];
+let ty = Type::of("dcim.device", type_schema);
+objects.push(Observed::read(&ty, type_schema, Some(BackendId::Int(7)), &row));
+```
 
 ### write
 
@@ -249,12 +367,34 @@ request:
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "setup": {},
   "method": "write",
   "schema": { "types": { /* alembic schema */ } },
-  "ops": [ /* plan ops */ ],
-  "state": { "mappings": { /* uid -> backend id */ } }
+  "ops": [
+    {
+      "op": "create",
+      "uid": "33333333-3333-3333-3333-333333333333",
+      "type_name": "dcim.device",
+      "desired": {
+        "uid": "33333333-3333-3333-3333-333333333333",
+        "type": "dcim.device",
+        "key": ["name"],
+        "fields": {
+          "name": { "str": "fra1-leaf2" },
+          "site": {
+            "ref": { "type": "dcim.site", "id": "11111111-1111-1111-1111-111111111111" }
+          }
+        }
+      }
+    }
+  ],
+  "state": {
+    "mappings": {
+      "dcim.device": { "22222222-2222-2222-2222-222222222222": 7 },
+      "dcim.site": { "11111111-1111-1111-1111-111111111111": 1 }
+    }
+  }
 }
 ```
 
@@ -266,18 +406,27 @@ response:
   "result": {
     "applied": [
       {
-        "uid": "00000000-0000-0000-0000-000000000001",
-        "type_name": "dcim.site",
-        "backend_id": "site-1"
+        "uid": "33333333-3333-3333-3333-333333333333",
+        "type_name": "dcim.device",
+        "backend_id": 100
       }
-    ]
+    ],
+    "provision": { "created_fields": [], "created_tags": [] }
   }
 }
 ```
 
 each op is a plan op, in the shapes `docs/plan.md` gives for create, update and
-delete; `fixtures/external_protocol/` has a write of each. an update carries the
-whole `desired` object, and a delete its `key` and the `refs` that must outlive it.
+delete; `fixtures/external_protocol/` has a write of each. `desired` is the whole
+object: its `uid`, its `type`, the names of its key fields under `key`, and
+every field under `fields` as a [tagged value](#values). an update carries the
+whole `desired` object beside its `changes`, each a field with the values it
+goes `from` and `to`, and a delete its `key`, the key fields with their values,
+and the `refs` that must outlive it.
+
+a ref in an op names its target's uid. `state` maps it to the backend id, as it
+does the site above, unless a create earlier in the same `ops` made the target,
+in which case it is the id the backend gave that create.
 
 an update without a `backend_id` targets an object a create earlier in the same
 `ops` made: the plan breaks a reference cycle that way (`docs/engine.md`, apply
@@ -333,7 +482,7 @@ request:
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "setup": {},
   "method": "ensure_schema",
   "schema": { "types": { /* alembic schema */ } }
@@ -405,7 +554,7 @@ request:
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "setup": {},
   "method": "preview_schema",
   "schema": { "types": { /* alembic schema */ } }
@@ -466,7 +615,7 @@ request:
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "setup": {},
   "method": "capabilities"
 }
@@ -509,12 +658,12 @@ the backend never contradicts it:
   core passed.
 - a value a read answers must land back in alembic's value space. a field the
   request's schema declares validates under the same rules `plan` and `import`
-  apply, so a `date` answers as an rfc3339 date, not whatever the backend
-  stores, and a ref names the target's uid, never a backend id (`plan` refuses
-  an observation that violates this).
+  apply, so a `date` answers as an rfc3339 date under `str`, not whatever the
+  backend stores, and a ref names the id the backend holds for its target,
+  never a uid.
 - objects of types the request's schema does not declare are a tolerated
   superset: an adapter may answer with more than was asked, and the engine
-  ignores what it did not ask for.
+  ignores what it did not ask for. each names its own `key`.
 
 the conformance runner enforces the read half on every `--cases` read, so an
 adapter learns before its first user does.
@@ -551,8 +700,8 @@ unknown-method error stays conformant and means the default read+write role.
 
 "right-shaped" also means only the keys the protocol defines: a response
 carrying an unknown one fails, naming the key and the line and column it sat at,
-from the envelope beside `result` down to inside `applied` and `provision`. your
-own `key` and `attrs` maps are not checked. the host rejects the same keys but
+from the envelope beside `result` down to inside `applied` and `provision`. the
+names inside `fields` are yours and are not checked. the host rejects the same keys but
 names only the key, so a failure here is the one that says where to look.
 
 two built-ins write. the empty schema provisioning is a real `ensure_schema`,
@@ -598,7 +747,7 @@ an expectation:
 {
   "name": "read empty inventory",
   "request": {
-    "version": 1,
+    "version": 2,
     "setup": {},
     "method": "read",
     "schema": { "types": {} },
@@ -612,15 +761,17 @@ an expectation:
 `expect` takes `ok` plus `result` or `error`, both optional. `result` omitted, the
 runner only checks the payload shape; present, it compares the returned json
 structurally. a read case's result is additionally held to what `plan` takes, by
-the check `plan` runs on every read: two objects of one type with one backend id,
-or a backend id in a ref field, fail the case with the error `plan` would stop on.
-each object is also held to the request's schema on its own: one with an empty
-type or key fails, and so does one of a declared type whose key does not hold
-exactly the type's key fields, that leaves out a required attr, or that holds a
-value outside the value-space contract above. both apply even when
-`expect.result` is omitted. what `plan` treats as data passes: objects sharing a
-key, a ref to an object the read did not return or to one of another type, attrs
-the schema does not declare, and objects of types it does not declare. `error`
+the steps `plan` runs on every read: two objects of one type with one backend id,
+a `key` that contradicts the schema's, an object without one of its key fields
+or, for a type the schema does not declare, without a `key`, and an object keyed
+on a ref whose target the read did not return each fail the case with the error
+`plan` would stop on.
+each object is also held to the request's schema on its own: one that leaves out
+a required field, or that holds a value outside the value-space contract above,
+fails. both apply even when `expect.result` is omitted. what `plan` treats as
+data passes: objects sharing a key, a ref outside a key to an object the read
+did not return or to one of another type, fields the schema does not declare,
+and objects of types it does not declare. `error`
 pins the exact message an `ok: false` case must come back with.
 a key that is none of those three is a parse error naming it, and so is a
 stray key beside `name`/`request`/`expect`: `result` and `error` are the assertions, so

@@ -1,21 +1,17 @@
 use alembic_adapter_sdk::alembic_external_main;
 use alembic_adapter_sdk::{
-    ApplyReport, BackendId, ExternalAdapter, ExternalCapabilities, ExternalObject, ExternalRole,
-    Op, StateData, StateMappings,
+    ApplyReport, BackendId, ExternalAdapter, ExternalCapabilities, ExternalRole, Op, StateData,
 };
-use alembic_core::{JsonMap, Schema, TypeName};
-use alembic_engine::{
-    build_key_from_schema, normalize_attrs_refs, resolve_ref_keyed_identity, RawNode,
-};
+use alembic_core::{JsonMap, Observed, Schema, Type, TypeName};
 use anyhow::{anyhow, Result};
 use serde_json::json;
+use std::collections::BTreeMap;
 
 alembic_external_main!(RefChainAdapter::default());
 
 /// a backend holding a site, a device keyed on a ref to it, and an interface
-/// keyed on a ref to the device, with every ref stored as a backend id. reads
-/// resolve those ids through the engine's `resolve_ref_keyed_identity`, like
-/// the built-in adapters do.
+/// keyed on a ref to the device. the read returns them child first, each ref
+/// as the backend id the backend stores.
 #[derive(Debug, Default)]
 pub struct RefChainAdapter {}
 
@@ -37,19 +33,33 @@ fn record(method: &str) {
 
 fn rows() -> Vec<(&'static str, u64, serde_json::Value)> {
     vec![
-        ("dcim.site", 1, json!({ "slug": "fra1", "name": "FRA1" })),
-        ("dcim.device", 2, json!({ "site": 1, "name": "leaf01" })),
         ("dcim.interface", 3, json!({ "device": 2, "name": "eth0" })),
+        ("dcim.device", 2, json!({ "site": 1, "name": "leaf01" })),
+        ("dcim.site", 1, json!({ "slug": "fra1", "name": "FRA1" })),
     ]
 }
 
-fn attrs_of(value: serde_json::Value) -> JsonMap {
-    let serde_json::Value::Object(map) = value else {
-        unreachable!("rows are objects");
+/// one row as the read returns it, each field typed as `schema` declares it.
+fn observed(
+    schema: &Schema,
+    type_name: &str,
+    backend_id: u64,
+    row: serde_json::Value,
+) -> Result<Observed> {
+    let type_schema = schema
+        .types
+        .get(type_name)
+        .ok_or_else(|| anyhow!("{type_name} is not declared"))?;
+    let serde_json::Value::Object(row) = row else {
+        return Err(anyhow!("a {type_name} row is not an object"));
     };
-    map.into_iter()
-        .collect::<std::collections::BTreeMap<_, _>>()
-        .into()
+    let row: JsonMap = row.into_iter().collect::<BTreeMap<_, _>>().into();
+    Ok(Observed::read(
+        &Type::of(type_name, type_schema),
+        type_schema,
+        Some(BackendId::Int(backend_id)),
+        &row,
+    ))
 }
 
 impl ExternalAdapter for RefChainAdapter {
@@ -65,43 +75,13 @@ impl ExternalAdapter for RefChainAdapter {
         &mut self,
         schema: &Schema,
         _types: &[TypeName],
-        state: &StateData,
-    ) -> Result<Vec<ExternalObject>> {
+        _state: &StateData,
+    ) -> Result<Vec<Observed>> {
         record("read");
-        let mut mappings = StateMappings::default();
-        for (type_name, mapping) in &state.mappings {
-            for (uid, backend_id) in mapping {
-                mappings.insert(type_name.as_str(), backend_id.clone(), *uid);
-            }
-        }
-
-        let raw: Vec<RawNode> = rows()
+        rows()
             .into_iter()
-            .map(|(type_name, backend_id, attrs)| RawNode {
-                type_name: TypeName::new(type_name),
-                backend_id: BackendId::Int(backend_id),
-                attrs: attrs_of(attrs),
-            })
-            .collect();
-
-        Ok(resolve_ref_keyed_identity(
-            &raw,
-            schema,
-            &mut mappings,
-            |node, type_schema, mappings| normalize_attrs_refs(&node.attrs, type_schema, mappings),
-            |node, type_schema, attrs| {
-                build_key_from_schema(type_schema, attrs)
-                    .map_err(|err| anyhow!("build key for {}: {err}", node.type_name))
-            },
-        )?
-        .into_iter()
-        .map(|object| ExternalObject {
-            type_name: object.type_name,
-            key: object.key,
-            attrs: object.attrs,
-            backend_id: object.backend_id,
-        })
-        .collect())
+            .map(|(type_name, backend_id, row)| observed(schema, type_name, backend_id, row))
+            .collect()
     }
 
     fn write(&mut self, _schema: &Schema, _ops: &[Op], _state: &StateData) -> Result<ApplyReport> {

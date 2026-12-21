@@ -1,0 +1,50 @@
+{
+  "name": "read a device with its site",
+  "request": {
+    "version": 2,
+    "setup": {},
+    "method": "read",
+    "schema": {
+      "types": {
+        "dcim.site": {
+          "key": ["slug"],
+          "fields": {
+            "name": { "type": "string", "required": false, "nullable": false },
+            "slug": { "type": "slug", "required": false, "nullable": false }
+          }
+        },
+        "dcim.device": {
+          "key": ["name"],
+          "fields": {
+            "name": { "type": "string", "required": false, "nullable": false },
+            "site": {
+              "type": { "type": "ref", "target": "dcim.site" },
+              "required": false,
+              "nullable": false
+            }
+          }
+        }
+      }
+    },
+    "types": ["dcim.site", "dcim.device"],
+    "state": { "mappings": {} }
+  },
+  "expect": {
+    "ok": true,
+    "result": [
+      {
+        "type": "dcim.site",
+        "backend_id": 1,
+        "fields": { "name": { "str": "FRA1" }, "slug": { "str": "fra1" } }
+      },
+      {
+        "type": "dcim.device",
+        "backend_id": 7,
+        "fields": {
+          "name": { "str": "fra1-leaf1" },
+          "site": { "ref": { "type": "dcim.site", "id": 1 } }
+        }
+      }
+    ]
+  }
+}

@@ -1,8 +1,6 @@
 use alembic_adapter_sdk::alembic_external_main;
-use alembic_adapter_sdk::{
-    ApplyReport, ExternalAdapter, ExternalObject, Op, ProvisionReport, StateData,
-};
-use alembic_core::{Schema, TypeName};
+use alembic_adapter_sdk::{ApplyReport, ExternalAdapter, Op, ProvisionReport, StateData};
+use alembic_core::{Observed, Schema, TypeName};
 use anyhow::Result;
 
 alembic_external_main!(PreviewErrorAdapter::default());
@@ -26,7 +24,7 @@ impl ExternalAdapter for PreviewErrorAdapter {
         _schema: &Schema,
         _types: &[TypeName],
         _state: &StateData,
-    ) -> Result<Vec<ExternalObject>> {
+    ) -> Result<Vec<Observed>> {
         Ok(vec![])
     }
 

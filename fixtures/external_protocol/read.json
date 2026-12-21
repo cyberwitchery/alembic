@@ -1,33 +1,49 @@
 {
-  "description": "read returns the observed objects for the requested types",
+  "description": "read returns the objects the backend holds for the requested types: every value under its tag, a ref as the backend id of its target. the host keys each object from the schema, so `key` is left out",
   "request": {
-    "version": 1,
+    "version": 2,
     "setup": {},
     "method": "read",
     "schema": {
       "types": {
         "dcim.site": {
-          "key": {
-            "site": { "type": "slug", "required": false, "nullable": false }
-          },
+          "key": ["slug"],
           "fields": {
             "name": { "type": "string", "required": false, "nullable": false },
             "slug": { "type": "slug", "required": false, "nullable": false }
           }
+        },
+        "dcim.device": {
+          "key": ["name"],
+          "fields": {
+            "name": { "type": "string", "required": false, "nullable": false },
+            "site": {
+              "type": { "type": "ref", "target": "dcim.site" },
+              "required": false,
+              "nullable": false
+            }
+          }
         }
       }
     },
-    "types": ["dcim.site"],
+    "types": ["dcim.site", "dcim.device"],
     "state": { "mappings": {} }
   },
   "response": {
     "ok": true,
     "result": [
       {
-        "type_name": "dcim.site",
-        "key": { "site": "fra1" },
-        "attrs": { "name": "FRA1", "slug": "fra1" },
-        "backend_id": 1
+        "type": "dcim.site",
+        "backend_id": 1,
+        "fields": { "name": { "str": "FRA1" }, "slug": { "str": "fra1" } }
+      },
+      {
+        "type": "dcim.device",
+        "backend_id": 7,
+        "fields": {
+          "name": { "str": "fra1-leaf1" },
+          "site": { "ref": { "type": "dcim.site", "id": 1 } }
+        }
       }
     ]
   }

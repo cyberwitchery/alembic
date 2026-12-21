@@ -1,5 +1,5 @@
 use alembic_adapter_sdk::external::ExternalResponse;
-use alembic_adapter_sdk::{ApplyReport, ExternalCapabilities, ExternalObject, ProvisionReport};
+use alembic_adapter_sdk::{ApplyReport, ExternalCapabilities, ProvisionReport};
 use alembic_adapter_test::{
     run_builtin, run_builtin_with, run_cases, Builtins, Case, Expect, Outcome,
 };
@@ -89,14 +89,12 @@ fn shape_case(name: &str, request: serde_json::Value, result: Option<serde_json:
     }
 }
 
-/// a read of `a.thing`, keyed by `name`, declaring `fields`.
-fn thing_with(fields: serde_json::Value) -> serde_json::Value {
+/// a read of `a.thing`, keyed by `name`, declaring `fields` beside it.
+fn thing_with(mut fields: serde_json::Value) -> serde_json::Value {
+    fields["name"] = json!({ "type": "string" });
     json!({
-        "version": 1, "setup": {}, "method": "read",
-        "schema": { "types": { "a.thing": {
-            "key": { "name": { "type": "string" } },
-            "fields": fields
-        }}},
+        "version": 2, "setup": {}, "method": "read",
+        "schema": { "types": { "a.thing": { "key": ["name"], "fields": fields } } },
         "types": ["a.thing"], "state": { "mappings": {} }
     })
 }
@@ -104,7 +102,7 @@ fn thing_with(fields: serde_json::Value) -> serde_json::Value {
 #[test]
 fn a_case_answer_outside_the_protocol_fails_naming_why() {
     let empty_write = json!({
-        "version": 1, "setup": {}, "method": "write",
+        "version": 2, "setup": {}, "method": "write",
         "schema": { "types": {} }, "ops": [], "state": {}
     });
     let rows = [
@@ -114,7 +112,7 @@ fn a_case_answer_outside_the_protocol_fails_naming_why() {
             shape_case(
                 "read-null",
                 json!({
-                    "version": 1, "setup": {}, "method": "read",
+                    "version": 2, "setup": {}, "method": "read",
                     "schema": { "types": {} }, "types": [], "state": {}
                 }),
                 None,
@@ -130,49 +128,87 @@ fn a_case_answer_outside_the_protocol_fails_naming_why() {
                 thing_with(json!({ "when": { "type": "date" } })),
                 None,
             ),
-            r#"cat >/dev/null; printf '{"ok":true,"result":[{"type_name":"a.thing","key":{"name":"x"},"attrs":{"when":"2026-02-30"}}]}\n'"#,
+            r#"cat >/dev/null; printf '{"ok":true,"result":[{"type":"a.thing","fields":{"name":{"str":"x"},"when":{"str":"2026-02-30"}}}]}\n'"#,
             "leaves alembic's value space",
         ),
-        // `plan` adopts by the key as read, so a key under a field the type is not
-        // keyed by matches no declared object.
+        // the tag is the value's type: a number under a string field is not
+        // read as the string it spells.
         (
-            shape_case("read-key-under-wrong-field", thing_with(json!({})), None),
-            r#"cat >/dev/null; printf '{"ok":true,"result":[{"type_name":"a.thing","key":{"slug":"x"},"backend_id":1}]}\n'"#,
-            "missing key field a.thing.name; extra key field a.thing.slug",
+            shape_case(
+                "read-wrong-tag",
+                thing_with(json!({ "status": { "type": "string" } })),
+                None,
+            ),
+            r#"cat >/dev/null; printf '{"ok":true,"result":[{"type":"a.thing","fields":{"name":{"str":"x"},"status":{"int":7}}}]}\n'"#,
+            "leaves alembic's value space",
+        ),
+        // the schema keys the type, and a read may not key it otherwise.
+        (
+            shape_case("read-key-contradicts-schema", thing_with(json!({})), None),
+            r#"cat >/dev/null; printf '{"ok":true,"result":[{"type":"a.thing","key":["slug"],"backend_id":1,"fields":{"slug":{"str":"x"}}}]}\n'"#,
+            "the read returned a.thing keyed on slug, which the schema keys on name",
+        ),
+        // `plan` matches by the key as read, so every key field is returned.
+        (
+            shape_case("read-key-field-missing", thing_with(json!({})), None),
+            r#"cat >/dev/null; printf '{"ok":true,"result":[{"type":"a.thing","backend_id":1,"fields":{}}]}\n'"#,
+            "the read returned a.thing 1 without its key field `name`",
         ),
         (
             shape_case(
-                "read-required-attr-missing",
+                "read-required-field-missing",
                 thing_with(json!({ "status": { "type": "string", "required": true } })),
                 None,
             ),
-            r#"cat >/dev/null; printf '{"ok":true,"result":[{"type_name":"a.thing","key":{"name":"x"},"backend_id":1}]}\n'"#,
-            "missing attr field a.thing.status",
+            r#"cat >/dev/null; printf '{"ok":true,"result":[{"type":"a.thing","backend_id":1,"fields":{"name":{"str":"x"}}}]}\n'"#,
+            "a.thing.status",
         ),
-        // an object needs a key whatever its type, though a type the schema does
-        // not declare passes otherwise.
+        // an object needs a key whatever its type: the schema names none for a
+        // type it does not declare, so the object has to.
         (
             shape_case(
                 "read-keyless",
                 json!({
-                    "version": 1, "setup": {}, "method": "read",
+                    "version": 2, "setup": {}, "method": "read",
                     "schema": { "types": {} }, "types": [], "state": {}
                 }),
                 None,
             ),
-            r#"cat >/dev/null; printf '{"ok":true,"result":[{"type_name":"dcim.site","key":{}}]}\n'"#,
-            "missing key on object",
+            r#"cat >/dev/null; printf '{"ok":true,"result":[{"type":"dcim.site","fields":{"slug":{"str":"fra1"}}}]}\n'"#,
+            "the read returned dcim.site with no key fields named",
         ),
-        // refs in observed attrs are uids; a backend id there fails conformance the
-        // way `plan` would refuse it.
+        // an object keyed on a ref answers to no uid unless the target does, and
+        // `plan` refuses one it cannot identify.
         (
             shape_case(
-                "read-backend-id-ref",
-                thing_with(json!({ "peer": { "type": "ref", "target": "a.thing" } })),
+                "read-key-ref-outside-the-read",
+                json!({
+                    "version": 2, "setup": {}, "method": "read",
+                    "schema": { "types": { "a.thing": {
+                        "key": ["parent", "name"],
+                        "fields": {
+                            "parent": { "type": "ref", "target": "a.thing" },
+                            "name": { "type": "string" }
+                        }
+                    }}},
+                    "types": ["a.thing"], "state": { "mappings": {} }
+                }),
                 None,
             ),
-            r#"cat >/dev/null; printf '{"ok":true,"result":[{"type_name":"a.thing","key":{"name":"x"},"attrs":{"peer":7}}]}\n'"#,
-            "reference(s) as backend ids",
+            r#"cat >/dev/null; printf '{"ok":true,"result":[{"type":"a.thing","backend_id":1,"fields":{"name":{"str":"x"},"parent":{"ref":{"type":"a.thing","id":7}}}}]}\n'"#,
+            "a.thing.parent -> a.thing 7",
+        ),
+        // a value is null or one tag over its value; a bare one is refused, as is
+        // an object in any other shape.
+        (
+            shape_case("read-untagged-value", thing_with(json!({})), None),
+            r#"cat >/dev/null; printf '{"ok":true,"result":[{"type":"a.thing","fields":{"name":"x"}}]}\n'"#,
+            "bad read result",
+        ),
+        (
+            shape_case("read-unknown-object-key", thing_with(json!({})), None),
+            r#"cat >/dev/null; printf '{"ok":true,"result":[{"type":"a.thing","fields":{"name":{"str":"x"}},"bakcend_id":1}]}\n'"#,
+            "unknown field `bakcend_id`",
         ),
         // the check has to reach inside `applied`: a typo'd backend_id deserializes
         // to None, which apply reads as remove rather than unchanged.
@@ -193,7 +229,7 @@ fn a_case_answer_outside_the_protocol_fails_naming_why() {
             shape_case(
                 "pinned vs null",
                 json!({
-                    "version": 1, "setup": {}, "method": "preview_schema",
+                    "version": 2, "setup": {}, "method": "preview_schema",
                     "schema": { "types": {} }
                 }),
                 Some(json!({
@@ -217,18 +253,9 @@ fn a_case_answer_outside_the_protocol_fails_naming_why() {
 
 #[test]
 fn a_case_answer_inside_the_protocol_passes() {
-    // a ref naming its target by the target's `(type, key)`-derived uid resolves.
-    let peer_uid = alembic_core::uid_v5(
-        "a.thing",
-        &alembic_core::key_string(&{
-            let mut key = std::collections::BTreeMap::new();
-            key.insert("name".to_string(), serde_json::Value::String("y".into()));
-            alembic_core::Key(key)
-        }),
-    );
-    let good_read = format!(
-        r#"cat >/dev/null; printf '{{"ok":true,"result":[{{"type_name":"a.thing","key":{{"name":"x"}},"attrs":{{"peer":"{peer_uid}"}}}},{{"type_name":"a.thing","key":{{"name":"y"}},"attrs":{{}}}}]}}\n'"#,
-    );
+    // a ref names its target by the backend id the read returned it under.
+    let good_read = r#"cat >/dev/null; printf '{"ok":true,"result":[{"type":"a.thing","backend_id":1,"fields":{"name":{"str":"x"},"peer":{"ref":{"type":"a.thing","id":2}}}},{"type":"a.thing","backend_id":2,"fields":{"name":{"str":"y"}}}]}\n'"#
+        .to_string();
     let rows = [
         // a null result is the canonical "cannot preview schema" signal; the host's
         // call_optional maps it to Ok(None), so conformance must accept it too.
@@ -236,7 +263,7 @@ fn a_case_answer_inside_the_protocol_passes() {
             shape_case(
                 "preview-null",
                 json!({
-                    "version": 1, "setup": {}, "method": "preview_schema",
+                    "version": 2, "setup": {}, "method": "preview_schema",
                     "schema": { "types": {} }
                 }),
                 None,
@@ -247,10 +274,13 @@ fn a_case_answer_inside_the_protocol_passes() {
             shape_case(
                 "read-good",
                 json!({
-                    "version": 1, "setup": {}, "method": "read",
+                    "version": 2, "setup": {}, "method": "read",
                     "schema": { "types": { "a.thing": {
-                        "key": { "name": { "type": "string" } },
-                        "fields": { "peer": { "type": "ref", "target": "a.thing" } }
+                        "key": ["name"],
+                        "fields": {
+                            "name": { "type": "string" },
+                            "peer": { "type": "ref", "target": "a.thing" }
+                        }
                     }}},
                     "types": ["a.thing"], "state": { "mappings": {} }
                 }),
@@ -264,7 +294,7 @@ fn a_case_answer_inside_the_protocol_passes() {
             shape_case(
                 "empty-lists",
                 json!({
-                    "version": 1, "setup": {}, "method": "ensure_schema",
+                    "version": 2, "setup": {}, "method": "ensure_schema",
                     "schema": { "types": {} }
                 }),
                 None,
@@ -272,18 +302,18 @@ fn a_case_answer_inside_the_protocol_passes() {
             r#"cat >/dev/null; printf '{"ok":true,"result":{"created_fields":[],"created_tags":[]}}\n'"#
                 .to_string(),
         ),
-        // `key` and `attrs` are the adapter's maps, not protocol fields, so the
-        // check must not reach into them.
+        // an object of a type the schema does not declare names its own key, and
+        // its fields are held to nothing.
         (
             shape_case(
                 "free-form",
                 json!({
-                    "version": 1, "setup": {}, "method": "read",
+                    "version": 2, "setup": {}, "method": "read",
                     "schema": { "types": {} }, "types": [], "state": {}
                 }),
                 None,
             ),
-            r#"cat >/dev/null; printf '{"ok":true,"result":[{"type_name":"dcim.site","key":{"site":"fra1"},"attrs":{"name":"FRA1","slug":"fra1"}}]}\n'"#
+            r#"cat >/dev/null; printf '{"ok":true,"result":[{"type":"dcim.site","key":["slug"],"fields":{"name":{"str":"FRA1"},"slug":{"str":"fra1"},"rack_count":{"json":{"total":4}}}}]}\n'"#
                 .to_string(),
         ),
     ];
@@ -302,49 +332,68 @@ fn a_case_answer_inside_the_protocol_passes() {
 /// each of these reads.
 #[test]
 fn a_read_alembic_takes_passes() {
-    let elsewhere = "0198d3f0-0000-8000-8000-000000000000";
-    let other = alembic_core::uid_v5(
-        "b.other",
-        &alembic_core::key_string(&serde_json::from_value(json!({ "name": "y" })).unwrap()),
-    );
     let rows = [
         // key ambiguity is the backend's to hold; only dereferencing it fails.
         (
             "one key twice",
             thing_with(json!({})),
-            r#"[{"type_name":"a.thing","key":{"name":"x"},"backend_id":1},{"type_name":"a.thing","key":{"name":"x"},"backend_id":2}]"#.to_string(),
+            r#"[{"type":"a.thing","backend_id":1,"fields":{"name":{"str":"x"}}},{"type":"a.thing","backend_id":2,"fields":{"name":{"str":"x"}}}]"#,
         ),
-        // the target may be one this read did not return.
+        // outside a key, the target may be one this read did not return.
         (
             "ref outside the read",
             thing_with(json!({ "peer": { "type": "ref", "target": "a.thing" } })),
-            format!(
-                r#"[{{"type_name":"a.thing","key":{{"name":"x"}},"attrs":{{"peer":"{elsewhere}"}},"backend_id":1}}]"#
-            ),
+            r#"[{"type":"a.thing","backend_id":1,"fields":{"name":{"str":"x"},"peer":{"ref":{"type":"a.thing","id":7}}}}]"#,
         ),
-        // a ref is held to being a uid, not to the type of what it names.
+        // a ref is held to naming a backend id, not to the type of what it names.
         (
             "ref to another type",
             json!({
-                "version": 1, "setup": {}, "method": "read",
+                "version": 2, "setup": {}, "method": "read",
                 "schema": { "types": {
                     "a.thing": {
-                        "key": { "name": { "type": "string" } },
-                        "fields": { "peer": { "type": "ref", "target": "a.thing" } }
+                        "key": ["name"],
+                        "fields": {
+                            "name": { "type": "string" },
+                            "peer": { "type": "ref", "target": "a.thing" }
+                        }
                     },
-                    "b.other": { "key": { "name": { "type": "string" } } }
+                    "b.other": { "key": ["name"], "fields": { "name": { "type": "string" } } }
                 }},
                 "types": ["a.thing", "b.other"], "state": { "mappings": {} }
             }),
-            format!(
-                r#"[{{"type_name":"a.thing","key":{{"name":"x"}},"attrs":{{"peer":"{other}"}},"backend_id":1}},{{"type_name":"b.other","key":{{"name":"y"}},"backend_id":2}}]"#
-            ),
+            r#"[{"type":"a.thing","backend_id":1,"fields":{"name":{"str":"x"},"peer":{"ref":{"type":"b.other","id":2}}}},{"type":"b.other","backend_id":2,"fields":{"name":{"str":"y"}}}]"#,
         ),
         // plan diffs declared fields only, and import drops the rest.
         (
             "undeclared field",
             thing_with(json!({})),
-            r#"[{"type_name":"a.thing","key":{"name":"x"},"attrs":{"color":"red"},"backend_id":1}]"#.to_string(),
+            r#"[{"type":"a.thing","backend_id":1,"fields":{"name":{"str":"x"},"color":{"str":"red"}}}]"#,
+        ),
+        // the schema keys the object, so repeating the key it declares is fine.
+        (
+            "the schema's key repeated",
+            thing_with(json!({})),
+            r#"[{"type":"a.thing","key":["name"],"backend_id":1,"fields":{"name":{"str":"x"}}}]"#,
+        ),
+        // a chain keyed parent to child derives whatever order it is read in.
+        (
+            "a key ref read child first",
+            json!({
+                "version": 2, "setup": {}, "method": "read",
+                "schema": { "types": {
+                    "a.thing": { "key": ["name"], "fields": { "name": { "type": "string" } } },
+                    "a.part": {
+                        "key": ["thing", "name"],
+                        "fields": {
+                            "thing": { "type": "ref", "target": "a.thing" },
+                            "name": { "type": "string" }
+                        }
+                    }
+                }},
+                "types": ["a.thing", "a.part"], "state": { "mappings": {} }
+            }),
+            r#"[{"type":"a.part","backend_id":2,"fields":{"name":{"str":"p"},"thing":{"ref":{"type":"a.thing","id":1}}}},{"type":"a.thing","backend_id":1,"fields":{"name":{"str":"x"}}}]"#,
         ),
     ];
     for (name, request, result) in rows {
@@ -364,7 +413,7 @@ fn a_read_alembic_takes_passes() {
 #[test]
 fn a_read_alembic_refuses_fails() {
     let case = shape_case("one backend id twice", thing_with(json!({})), None);
-    let script = r#"cat >/dev/null; printf '{"ok":true,"result":[{"type_name":"a.thing","key":{"name":"x"},"backend_id":1},{"type_name":"a.thing","key":{"name":"y"},"backend_id":1}]}\n'"#;
+    let script = r#"cat >/dev/null; printf '{"ok":true,"result":[{"type":"a.thing","backend_id":1,"fields":{"name":{"str":"x"}}},{"type":"a.thing","backend_id":1,"fields":{"name":{"str":"y"}}}]}\n'"#;
     let outcomes = run_cases(&sh(script), TIMEOUT, std::slice::from_ref(&case));
     assert!(!outcomes[0].passed(), "one backend id twice was certified");
     let msg = message(&outcomes[0]);
@@ -379,7 +428,7 @@ fn an_unknown_key_is_named_by_line_and_column() {
     let case = shape_case(
         "nested",
         json!({
-            "version": 1, "setup": {}, "method": "write",
+            "version": 2, "setup": {}, "method": "write",
             "schema": { "types": {} }, "ops": [], "state": {}
         }),
         None,
@@ -430,7 +479,7 @@ fn oversized_request_does_not_outlast_the_timeout() {
     let case = Case {
         name: "oversized".into(),
         request: json!({
-            "version": 1,
+            "version": 2,
             "setup": {},
             "method": "read",
             "schema": {"types": {}},
@@ -492,7 +541,7 @@ fn declared_emitter_with_erroring_read_passes() {
     // would fail the version probe, which rides its `preview_schema`.
     let script = r#"req=$(cat)
     case "$req" in
-      *'"version":1'*) ;;
+      *'"version":2'*) ;;
       *) printf '{"ok":false,"error":"unsupported protocol version"}'; exit 0 ;;
     esac
     case "$req" in
@@ -522,7 +571,7 @@ fn a_full_adapter_with_a_broken_write_is_caught() {
     // checks; an adapter answering read and garbling write fails the write.
     let script = r#"req=$(cat)
     case "$req" in
-      *'"version":1'*) ;;
+      *'"version":2'*) ;;
       *) printf '{"ok":false,"error":"unsupported protocol version"}'; exit 0 ;;
     esac
     case "$req" in
@@ -558,7 +607,7 @@ fn an_emitter_that_leaves_ensure_schema_to_unknown_method_fails() {
     // every other method and dropping this one is certified into a failing run.
     let script = r#"req=$(cat)
     case "$req" in
-      *'"version":1'*) ;;
+      *'"version":2'*) ;;
       *) printf '{"ok":false,"error":"unsupported protocol version"}'; exit 0 ;;
     esac
     case "$req" in
@@ -589,7 +638,7 @@ fn ensure_schema_check_follows_the_declared_role() {
     // cost it the certification; the emitter arm keeps that absence meaningful.
     let script = r#"req=$(cat)
     case "$req" in
-      *'"version":1'*) ;;
+      *'"version":2'*) ;;
       *) printf '{"ok":false,"error":"unsupported protocol version"}'; exit 0 ;;
     esac
     case "$req" in
@@ -625,7 +674,7 @@ fn preview_schema_check_follows_the_declared_role() {
     // conformant: the host reaches preview_schema through the emitter only.
     let script = r#"req=$(cat)
     case "$req" in
-      *'"version":1'*) ;;
+      *'"version":2'*) ;;
       *) printf '{"ok":false,"error":"unsupported protocol version"}'; exit 0 ;;
     esac
     case "$req" in
@@ -776,12 +825,12 @@ fn case_result_mismatch_reported() {
     let case = Case {
         name: "wrong expectation".into(),
         request: json!({
-            "version": 1, "setup": {}, "method": "read",
+            "version": 2, "setup": {}, "method": "read",
             "schema": { "types": {} }, "types": [], "state": { "mappings": {} }
         }),
         expect: Expect {
             ok: true,
-            result: Some(json!([{ "type_name": "dcim.site", "key": {}, "attrs": {} }])),
+            result: Some(json!([{ "type": "dcim.site", "key": ["slug"], "fields": {} }])),
             error: None,
         },
     };
@@ -810,7 +859,7 @@ fn fixtures_match_the_protocol_types() {
         match (response.ok, response.result, response.error) {
             (true, Some(result), None) => match method {
                 "read" => drop(
-                    serde_json::from_value::<Vec<ExternalObject>>(result)
+                    serde_json::from_value::<Vec<alembic_core::Observed>>(result)
                         .unwrap_or_else(|e| panic!("{name}: bad read result: {e}")),
                 ),
                 "write" => drop(
@@ -963,7 +1012,7 @@ fn emitter_writing(path: &str) -> String {
     format!(
         r#"req=$(cat)
     case "$req" in
-      *'"version":1'*) ;;
+      *'"version":2'*) ;;
       *) printf '{{"ok":false,"error":"unsupported protocol version"}}'; exit 0 ;;
     esac
     case "$req" in
@@ -983,7 +1032,7 @@ fn emitter_logging(log: &str) -> String {
     format!(
         r#"req=$(cat)
     case "$req" in
-      *'"version":1'*) ;;
+      *'"version":2'*) ;;
       *) printf '{{"ok":false,"error":"unsupported protocol version"}}'; exit 0 ;;
     esac
     case "$req" in
@@ -1076,7 +1125,7 @@ fn the_version_probe_catches_an_emitter_without_writing() {
 fn an_emitter_whose_write_errors_still_fails_with_the_gate_on() {
     let script = r#"req=$(cat)
     case "$req" in
-      *'"version":1'*) ;;
+      *'"version":2'*) ;;
       *) printf '{"ok":false,"error":"unsupported protocol version"}'; exit 0 ;;
     esac
     case "$req" in
@@ -1100,7 +1149,7 @@ fn an_emitter_whose_write_errors_still_fails_with_the_gate_on() {
 fn the_gate_leaves_a_non_writing_liveness_check_alone() {
     let script = r#"req=$(cat)
     case "$req" in
-      *'"version":1'*) ;;
+      *'"version":2'*) ;;
       *) printf '{"ok":false,"error":"unsupported protocol version"}'; exit 0 ;;
     esac
     case "$req" in
@@ -1129,7 +1178,7 @@ fn the_gate_leaves_a_non_writing_liveness_check_alone() {
 fn the_gate_turns_off_a_full_adapters_write_and_leaves_its_read() {
     let script = r#"req=$(cat)
     case "$req" in
-      *'"version":1'*) ;;
+      *'"version":2'*) ;;
       *) printf '{"ok":false,"error":"unsupported protocol version"}'; exit 0 ;;
     esac
     case "$req" in
@@ -1163,7 +1212,7 @@ fn emitter_reporting_deletes(envelope: &str, key: &str) -> String {
     format!(
         r#"req=$(cat)
     case "$req" in
-      *'"version":1'*) ;;
+      *'"version":2'*) ;;
       *) printf '{{"ok":false,"error":"unsupported protocol version"}}'; exit 0 ;;
     esac
     case "$req" in
@@ -1252,7 +1301,7 @@ case "$req" in
   *) printf '{"ok":false,"error":"invalid setup: missing url"}'; exit 0 ;;
 esac
 case "$req" in
-  *'"version":1'*) ;;
+  *'"version":2'*) ;;
   *) printf '{"ok":false,"error":"unsupported protocol version"}'; exit 0 ;;
 esac
 case "$req" in
