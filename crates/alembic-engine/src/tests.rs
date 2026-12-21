@@ -3447,6 +3447,19 @@ impl alembic_adapter_sdk::apply_retry::RetryApplyDriver for TwinDriver {
 }
 
 #[async_trait::async_trait]
+impl crate::ApplyDriver for TwinDriver {
+    fn record_applied(&mut self, _applied: &[AppliedOp]) {}
+
+    fn missing_refs(&self, _pending: &[Op]) -> String {
+        String::new()
+    }
+
+    async fn apply_delete(&mut self, _op: &Op) -> anyhow::Result<AppliedOp> {
+        unreachable!("the plan holds no delete")
+    }
+}
+
+#[async_trait::async_trait]
 impl Emitter for TwinEmitter {
     async fn write(
         &self,
@@ -3454,13 +3467,7 @@ impl Emitter for TwinEmitter {
         ops: &[Op],
         state: &StateStore,
     ) -> anyhow::Result<ApplyReport> {
-        let (result, _, journal) =
-            crate::apply_non_delete_journaled(state, "twin", ops, &mut TwinDriver).await?;
-        journal.finish().await?;
-        Ok(ApplyReport {
-            applied: result.applied,
-            ..Default::default()
-        })
+        crate::apply_journaled(state, "twin", ops, &mut TwinDriver).await
     }
 }
 
