@@ -1,0 +1,1 @@
+- **breaking** identity: a uid derived from a key holding a whole float derives from `3.0` instead of `3`, so such an object is minted a different uid than an earlier version gave it

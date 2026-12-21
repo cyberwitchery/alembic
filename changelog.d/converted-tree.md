@@ -1,1 +1,1 @@
-- `alembic-core`: `tree::Tree::join` joins an inventory with its schema into a tree of typed values, each read once by its field's type, with a key field held once among the fields; it fails with the report `validate_inventory` gives
+- **breaking** `alembic-core`: an `Object` holds one `fields` map and `TypeSchema.key` is a list of field names; the new `tree` module joins an inventory with its schema once (`Tree::join`) into `Node`s of typed `Value`s, with `Ref`, `Key`, `Type`, `Observed` and `Scope`; `key_string`, the `Key` map and `Object.key`/`Object.attrs` are gone

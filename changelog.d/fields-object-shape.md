@@ -1,0 +1,1 @@
+- **breaking** inventory, map: an object is `uid`, `type` and `fields`, and a schema `key` is a list of names of fields declared under `fields`; `key:` and `attrs:` on an object and a `key:` map in a schema are refused; a map spec's emits and `objects:` take `fields:`, and its templates, predicates and lookups read `fields.<name>`

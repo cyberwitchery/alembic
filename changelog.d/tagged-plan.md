@@ -1,0 +1,1 @@
+- **breaking** plan: a plan file writes each value with its type (`{"int": 1}`, `{"str": "fra1"}`, `{"ref": {"type": ..., "id": ...}}`), and an op's `desired` is `uid`, `type`, `key` (the key field names) and `fields`; a drift report writes its keys and changed values the same way; a plan an earlier version wrote does not load, so plan again

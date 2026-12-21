@@ -1,0 +1,1 @@
+- plan, import: a ref to an object the read did not return no longer fails `plan` unless it sits in the key of an object state does not bind: the field plans as a change and a warning names the ref; `import` still refuses it, naming the field, the target type and the backend id

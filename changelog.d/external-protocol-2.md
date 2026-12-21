@@ -1,0 +1,1 @@
+- **breaking** external adapters: protocol version 2; `read` answers `type`, `backend_id` and `fields` with typed values and each ref as the backend id it points at, `write` ops carry typed nodes whose refs are uids, and the host derives every uid (`docs/external-adapters.md`)
