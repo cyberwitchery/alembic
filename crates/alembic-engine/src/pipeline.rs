@@ -1,7 +1,7 @@
-use crate::lift::lift;
+use crate::lift::{lift, UnresolvedRef};
 use crate::pretty_printing::bullet_list;
 use crate::sort_ops_for_apply;
-use crate::types::{Backend, Effects, ObservedState, Observer, Plan, CANNOT_OBSERVE};
+use crate::types::{Backend, Effects, Observation, ObservedState, Observer, Plan, CANNOT_OBSERVE};
 use crate::StateStore;
 use alembic_adapter_sdk::{ApplyReport, Op, ProvisionReport, Tense};
 use alembic_core::{Node, Schema, TypeName, Uid};
@@ -47,13 +47,13 @@ pub(crate) async fn observe(
     // does every ref to it. adoption binds declared uids, so lift again after
     // each round that adopted: a ref-keyed child only matches its declared key
     // once its parent's ref names the declared parent.
-    let mut observed = lift(&observation, state)?.identified()?;
+    let (mut observed, mut unresolved) = identified(&observation, state)?;
     let mut bootstrap =
         crate::bootstrap_state_from_observed(state, desired, &observed, adopt_by_key)?;
     let mut adopted = !bootstrap.adoptions.is_empty();
     let mut rebound = !bootstrap.is_empty();
     while adopted {
-        observed = lift(&observation, state)?.identified()?;
+        (observed, unresolved) = identified(&observation, state)?;
         let more = crate::bootstrap_state_from_observed(state, desired, &observed, adopt_by_key)?;
         adopted = !more.adoptions.is_empty();
         rebound = !more.is_empty();
@@ -63,9 +63,23 @@ pub(crate) async fn observe(
     // the last round adopted nothing, but settling a backend id two uids were
     // bound to moves the uid it answers to.
     if rebound {
-        observed = lift(&observation, state)?.identified()?;
+        (observed, unresolved) = identified(&observation, state)?;
+    }
+    // such a field equals no declared value, and the plan alone does not say why.
+    for entry in &unresolved {
+        tracing::warn!("plan: a reference the read returned has no uid, so its field differs from any declared value: {entry}");
     }
     Ok((observed, bootstrap))
+}
+
+/// `observation` in uid space, with the refs outside a key that have no uid.
+fn identified(
+    observation: &Observation,
+    state: &StateStore,
+) -> Result<(ObservedState, Vec<UnresolvedRef>)> {
+    let lifted = lift(observation, state)?;
+    let unresolved = lifted.unresolved.clone();
+    Ok((lifted.identified()?, unresolved))
 }
 
 /// gate provisioning on the adapter's schema preview, for `apply`. `None` is the adapter reporting

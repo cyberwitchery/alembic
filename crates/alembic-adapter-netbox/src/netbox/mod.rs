@@ -729,7 +729,12 @@ mod tests {
             .unwrap_err()
             .to_string();
 
-        assert!(err.contains("alembic cannot identify every object the read returned: 1 key reference(s)"), "{err}");
+        assert!(
+            err.contains(
+                "alembic cannot identify every object the read returned: 1 key reference(s)"
+            ),
+            "{err}"
+        );
         assert!(
             err.contains("dcim.interface.device -> dcim.device 123"),
             "{err}"

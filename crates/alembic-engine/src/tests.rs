@@ -1294,13 +1294,21 @@ fn build_plan_plans_a_ref_outside_the_key_with_no_uid_as_a_change() {
         json!({ "cid": "c1", "site": 1 }),
     )]);
     let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
-    let plan = futures::executor::block_on(build_plan(
-        &adapter,
-        &attr_ref_inventory(),
-        &mut state,
-        false,
-    ))
-    .unwrap();
+    let (plan, logged) = crate::test_log::capture(|| {
+        futures::executor::block_on(build_plan(
+            &adapter,
+            &attr_ref_inventory(),
+            &mut state,
+            false,
+        ))
+        .unwrap()
+    });
+    // the plan shows a change from a bare id; the warning says where it came from.
+    assert_eq!(logged.matches("has no uid").count(), 1, "{logged}");
+    assert!(
+        logged.contains("circuits.termination.site -> dcim.site 1"),
+        "{logged}"
+    );
     assert_eq!(
         state.backend_id(t("circuits.termination"), uid(2)),
         Some(BackendId::Int(7))
