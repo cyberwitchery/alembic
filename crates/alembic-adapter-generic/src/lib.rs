@@ -1,15 +1,15 @@
 //! generic rest adapter for alembic.
 
 use alembic_adapter_sdk::apply_retry::{is_missing_ref_error, RetryApplyDriver};
-use alembic_adapter_sdk::{http_unavailable, AppliedOp, ApplyReport, BackendId, Op, StateMappings};
-use alembic_core::{key_string, JsonMap, Key, Schema, TypeName, TypeSchema, Uid};
-use alembic_engine::{
-    apply_journaled, build_key_from_schema, bullet_list, describe_missing_refs,
-    normalize_attrs_refs, resolve_ref_keyed_identity, resolved_ids_identity,
-    state_mappings_from_state, Adapter, ApplyDriver, Emitter, ObservedState, Observer, RawNode,
-    ResolvedIds,
+use alembic_adapter_sdk::{http_unavailable, AppliedOp, ApplyReport, BackendId, Op};
+use alembic_core::{
+    Fields, JsonMap, Key, Node, Observed, Ref, Schema, Type, TypeName, TypeSchema, Uid, Value,
 };
-use anyhow::{anyhow, Context, Result};
+use alembic_engine::{
+    apply_journaled, bullet_list, describe_missing_refs, resolved_ids_identity, Adapter,
+    ApplyDriver, Emitter, Observation, Observer, ResolvedIds,
+};
+use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -132,9 +132,8 @@ impl GenericAdapter {
         &self,
         uid: Uid,
         type_name: &TypeName,
-        desired: &alembic_core::Object,
+        desired: &Node,
         schema: &Schema,
-        mappings: &StateMappings,
         resolved: &mut ResolvedIds<BackendId>,
     ) -> Result<AppliedOp> {
         let endpoint = self
@@ -152,7 +151,7 @@ impl GenericAdapter {
             self.config.base_url.trim_end_matches('/'),
             endpoint.path.trim_start_matches('/')
         );
-        let body = resolve_attrs(&desired.attrs, type_schema, resolved)?;
+        let body = request_body(desired, resolved)?;
 
         let resp = self.client.post(&url).json(&body).send().await?;
         let resp = match resp.error_for_status() {
@@ -161,9 +160,8 @@ impl GenericAdapter {
                 // a prior (possibly interrupted) run may already have created this
                 // object; report the existing one as adopted, and the engine decides
                 // whether the plan allows that.
-                let key = key_from_inventory(type_schema, desired, type_name)?;
                 if let Some(existing) = self
-                    .lookup_backend_id(type_name, endpoint, type_schema, mappings, &key)
+                    .lookup_backend_id(desired, endpoint, type_schema, resolved)
                     .await?
                 {
                     resolved.insert(type_name.as_str(), uid, existing.clone());
@@ -192,16 +190,19 @@ impl GenericAdapter {
         })
     }
 
-    /// list the endpoint and return the backend id of the object whose key matches,
-    /// or `None` when no such object exists. used to recover from a create conflict.
+    /// list the endpoint and return the backend id of the object holding
+    /// `desired`'s key, or `None` when no such object exists. used to recover
+    /// from a create conflict.
     async fn lookup_backend_id(
         &self,
-        type_name: &TypeName,
+        desired: &Node,
         endpoint: &EndpointConfig,
         type_schema: &TypeSchema,
-        mappings: &StateMappings,
-        key: &Key,
+        resolved: &ResolvedIds<BackendId>,
     ) -> Result<Option<BackendId>> {
+        let type_name = desired.type_name();
+        let key = desired.key();
+        let wanted = key_as_held(&key, resolved)?;
         let results =
             list_endpoint_results(&self.client, &self.config.base_url, endpoint, type_name).await?;
 
@@ -209,22 +210,25 @@ impl GenericAdapter {
         // an error naming them all, never a pick among candidates.
         let mut matches: Vec<BackendId> = Vec::new();
         for item in results {
-            let attrs: JsonMap = match &item {
-                serde_json::Value::Object(map) => {
-                    map.clone().into_iter().collect::<BTreeMap<_, _>>().into()
-                }
-                _ => return Err(anyhow!("expected object in results")),
-            };
-            let attrs = normalize_attrs_refs(&attrs, type_schema, mappings);
-            let listed = key_from_response(
-                type_schema,
-                &attrs,
-                type_name,
-                endpoint.path.trim_end_matches('/'),
-            )?;
-            if listed == *key {
-                let id_val = resolve_path(&item, &endpoint.id_path)?;
-                matches.push(parse_backend_id(id_val)?);
+            let id_val = resolve_path(&item, &endpoint.id_path)?;
+            let id = parse_backend_id(id_val)?;
+            let listed = observed(&desired.ty, type_schema, id.clone(), item)?;
+            // an object listed without a key field would never match and leave
+            // the conflict unexplained.
+            if let Some(field) = desired
+                .ty
+                .key
+                .iter()
+                .find(|field| !listed.fields.contains_key(*field))
+            {
+                return Err(anyhow!(
+                    "{} lists {type_name} {id} without its key field `{field}`: a key field \
+                     must be declared in `fields:` and returned by the backend",
+                    endpoint.path.trim_end_matches('/')
+                ));
+            }
+            if listed.key() == wanted {
+                matches.push(id);
             }
         }
         match matches.as_slice() {
@@ -237,7 +241,7 @@ impl GenericAdapter {
                      scopes uniqueness",
                     many.len(),
                     type_name,
-                    alembic_core::key_string(key),
+                    key,
                     many.iter()
                         .map(|id| id.to_string())
                         .collect::<Vec<_>>()
@@ -252,9 +256,8 @@ impl GenericAdapter {
         &self,
         uid: Uid,
         type_name: &TypeName,
-        desired: &alembic_core::Object,
+        desired: &Node,
         backend_id: Option<&BackendId>,
-        schema: &Schema,
         resolved: &ResolvedIds<BackendId>,
     ) -> Result<AppliedOp> {
         let endpoint = self
@@ -262,10 +265,6 @@ impl GenericAdapter {
             .types
             .get(type_name.as_str())
             .ok_or_else(|| anyhow!("no config for {}", type_name))?;
-        let type_schema = schema
-            .types
-            .get(type_name.as_str())
-            .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
 
         // an update without a backend id follows a create of the same object in this
         // write (a ref deferred to break a cycle), so the id is the one it just got
@@ -273,7 +272,7 @@ impl GenericAdapter {
             .or_else(|| resolved.get(type_name.as_str(), &uid))
             .ok_or_else(|| anyhow!("update requires backend id"))?;
         let url = self.backend_id_to_url(endpoint, id);
-        let body = resolve_attrs(&desired.attrs, type_schema, resolved)?;
+        let body = request_body(desired, resolved)?;
 
         let req = match endpoint.update_method.as_str() {
             "PUT" => self.client.put(&url),
@@ -356,8 +355,7 @@ impl GenericAdapter {
             }
             if backend_id.is_none() {
                 unidentified.insert(format!(
-                    "delete requires backend id for {type_name} {}; re-plan against the backend",
-                    key_string(key)
+                    "delete requires backend id for {type_name} {key}; re-plan against the backend"
                 ));
             }
         }
@@ -398,8 +396,8 @@ impl Observer for GenericAdapter {
         &self,
         schema: &Schema,
         types: &[TypeName],
-        state_store: &alembic_engine::StateStore,
-    ) -> Result<ObservedState> {
+        _state: &alembic_engine::StateStore,
+    ) -> Result<Observation> {
         let requested: BTreeSet<TypeName> = if types.is_empty() {
             self.config
                 .types
@@ -418,10 +416,12 @@ impl Observer for GenericAdapter {
                 .get(type_name.as_str())
                 .ok_or_else(|| anyhow!("no generic config for type {}", type_name))?
                 .clone();
-            schema
+            let type_schema = schema
                 .types
                 .get(type_name.as_str())
-                .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
+                .ok_or_else(|| anyhow!("missing schema for {}", type_name))?
+                .clone();
+            let ty = Type::of(type_name.as_str(), &type_schema);
 
             let client = self.client.clone();
             let base_url = self.config.base_url.clone();
@@ -430,61 +430,21 @@ impl Observer for GenericAdapter {
                 let results =
                     list_endpoint_results(&client, &base_url, &endpoint, &type_name).await?;
 
-                let mut raw = Vec::new();
+                let mut objects = Vec::new();
                 for item in results {
                     let id_val = resolve_path(&item, &endpoint.id_path)?;
                     let backend_id = parse_backend_id(id_val)?;
-
-                    let attrs = match item {
-                        serde_json::Value::Object(map) => {
-                            map.into_iter().collect::<BTreeMap<_, _>>().into()
-                        }
-                        _ => return Err(anyhow!("expected object in results")),
-                    };
-
-                    raw.push(RawNode {
-                        type_name: type_name.clone(),
-                        backend_id,
-                        attrs,
-                    });
+                    objects.push(observed(&ty, &type_schema, backend_id, item)?);
                 }
-                Ok::<Vec<RawNode>, anyhow::Error>(raw)
+                Ok::<Vec<Observed>, anyhow::Error>(objects)
             }));
         }
 
-        let mut raw = Vec::new();
+        let mut objects = Vec::new();
         for result in futures::future::join_all(tasks).await {
-            raw.extend(result??);
+            objects.extend(result??);
         }
-
-        let mut mappings = state_mappings_from_state(state_store);
-        let observed = resolve_ref_keyed_identity(
-            &raw,
-            schema,
-            &mut mappings,
-            |node, type_schema, mappings| normalize_attrs_refs(&node.attrs, type_schema, mappings),
-            |node, type_schema, attrs| {
-                let path = self
-                    .config
-                    .types
-                    .get(node.type_name.as_str())
-                    .map(|e| e.path.trim_end_matches('/'))
-                    .unwrap_or_default();
-                key_from_response(
-                    type_schema,
-                    attrs,
-                    &node.type_name,
-                    &format!("{}/{}", path, node.backend_id),
-                )
-            },
-        )?;
-
-        let mut state = ObservedState::default();
-        for object in observed {
-            state.insert(object)?;
-        }
-
-        Ok(state)
+        Observation::from_objects(objects)
     }
 }
 
@@ -504,13 +464,11 @@ impl Emitter for GenericAdapter {
                 resolved.remove(type_name.as_str(), uid);
             }
         }
-        let mappings = state_mappings_from_state(state);
 
         struct Driver<'a> {
             adapter: &'a GenericAdapter,
             resolved: ResolvedIds<BackendId>,
             schema: &'a Schema,
-            mappings: &'a StateMappings,
         }
 
         #[async_trait]
@@ -525,14 +483,7 @@ impl Emitter for GenericAdapter {
                         desired,
                     } => {
                         self.adapter
-                            .apply_create(
-                                *uid,
-                                type_name,
-                                desired,
-                                self.schema,
-                                self.mappings,
-                                &mut self.resolved,
-                            )
+                            .apply_create(*uid, type_name, desired, self.schema, &mut self.resolved)
                             .await
                     }
                     Op::Update {
@@ -548,7 +499,6 @@ impl Emitter for GenericAdapter {
                                 type_name,
                                 desired,
                                 backend_id.as_ref(),
-                                self.schema,
                                 &self.resolved,
                             )
                             .await
@@ -574,7 +524,7 @@ impl Emitter for GenericAdapter {
             }
 
             fn missing_refs(&self, pending: &[Op]) -> String {
-                describe_missing_refs(pending, self.schema, &self.resolved)
+                describe_missing_refs(pending, &self.resolved)
             }
 
             async fn apply_delete(&mut self, op: &Op) -> Result<AppliedOp> {
@@ -604,7 +554,6 @@ impl Emitter for GenericAdapter {
             adapter: self,
             resolved,
             schema,
-            mappings: &mappings,
         };
         apply_journaled(state, "generic", ops, &mut driver).await
     }
@@ -833,50 +782,40 @@ fn parse_backend_id(id_val: serde_json::Value) -> Result<BackendId> {
     }
 }
 
-/// build an object's key from what the api returned, naming where it came from.
-fn key_from_response(
+/// one listed item as the read returns it.
+fn observed(
+    ty: &std::sync::Arc<Type>,
     type_schema: &TypeSchema,
-    attrs: &JsonMap,
-    type_name: &TypeName,
-    at: &str,
-) -> Result<Key> {
-    build_key_from_schema(type_schema, attrs).with_context(|| {
-        format!(
-            "build key for {type_name} at {at}: a key field must be declared in `fields:` \
-             and carried in `attrs:` to be sent on create, unless the backend derives it \
-             and returns it"
-        )
-    })
+    backend_id: BackendId,
+    item: serde_json::Value,
+) -> Result<Observed> {
+    let serde_json::Value::Object(map) = item else {
+        return Err(anyhow!("expected object in results"));
+    };
+    let raw: JsonMap = map.into_iter().collect::<BTreeMap<_, _>>().into();
+    Ok(Observed::read(ty, type_schema, Some(backend_id), &raw))
 }
 
-/// build an object's key from the inventory's own attrs, naming the object.
-fn key_from_inventory(
-    type_schema: &TypeSchema,
-    desired: &alembic_core::Object,
-    type_name: &TypeName,
-) -> Result<Key> {
-    build_key_from_schema(type_schema, &desired.attrs).with_context(|| {
-        format!(
-            "build key for {type_name} {}: a key field declared in `key:` must also be \
-             carried in `attrs:` to be sent on create",
-            key_string(&desired.key)
-        )
-    })
+/// `key` as the backend holds it, each ref as the backend id of its target.
+fn key_as_held(key: &Key, resolved: &ResolvedIds<BackendId>) -> Result<Fields<BackendId>> {
+    key.iter()
+        .map(|(field, value)| {
+            let held = value.clone().try_map_refs(&mut |reference: Ref| {
+                let id = resolved.require(reference.target.as_str(), &reference.id)?;
+                anyhow::Ok(Value::Ref(Ref {
+                    target: reference.target,
+                    id: id.clone(),
+                }))
+            })?;
+            Ok((field.clone(), held))
+        })
+        .collect()
 }
 
-/// builds the generic api request body from an object's attrs, encoding a
-/// resolved ref as the backend id (number or string) the generic api expects.
-///
-/// delegates to the shared engine `build_request_body`, which passes a null
-/// value straight through (clearing a nullable field) and recurses into refs
-/// nested inside `List` and `Map` fields, matching the netbox and nautobot
-/// adapters.
-fn resolve_attrs(
-    attrs: &JsonMap,
-    type_schema: &alembic_core::TypeSchema,
-    resolved: &ResolvedIds<BackendId>,
-) -> Result<serde_json::Value> {
-    alembic_engine::build_request_body(type_schema, attrs, resolved, |id| match id {
+/// the body of a write: every field of `desired`, a ref as the backend id
+/// (number or string) of its target.
+fn request_body(desired: &Node, resolved: &ResolvedIds<BackendId>) -> Result<serde_json::Value> {
+    alembic_engine::build_request_body(&desired.fields, resolved, |id| match id {
         BackendId::Int(n) => serde_json::Value::Number((*n).into()),
         BackendId::String(s) => serde_json::Value::String(s.clone()),
     })

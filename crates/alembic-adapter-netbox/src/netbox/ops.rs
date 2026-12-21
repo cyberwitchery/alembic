@@ -7,19 +7,18 @@ use super::mapping::{
     tags_from_value, validation_regex_for_schema, ExistingCustomField,
 };
 use super::registry::ObjectTypeRegistry;
-use super::state::{resolved_from_state, state_mappings};
+use super::state::resolved_from_state;
 use super::NetBoxAdapter;
 use alembic_adapter_sdk::apply_retry::{is_missing_ref_error, RetryApplyDriver};
 use alembic_adapter_sdk::{
     AdapterApplyError, AppliedOp, ApplyReport, BackendId, Op, ProvisionReport,
 };
 use alembic_core::{
-    key_string, FieldSchema, FieldType, JsonMap, Key, Schema, TypeName, TypeSchema, Uid,
+    FieldSchema, FieldType, JsonMap, Key, Observed, Ref, Schema, Type, TypeName, TypeSchema,
 };
 use alembic_engine::{
-    apply_journaled, build_key_from_schema, collect_tag_names, describe_missing_refs,
-    query_filters_from_key, resolve_nested_ref_uid, resolve_ref_keyed_identity, Adapter,
-    ApplyDriver, Emitter, ObservedState, Observer, RawNode, ResolvedIds,
+    apply_journaled, collect_tag_names, describe_missing_refs, query_filters_from_key,
+    resolve_value, Adapter, ApplyDriver, Emitter, Observation, Observer, ResolvedIds,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -40,7 +39,7 @@ impl Observer for NetBoxAdapter {
         schema: &Schema,
         types: &[TypeName],
         state_store: &alembic_engine::StateStore,
-    ) -> Result<ObservedState> {
+    ) -> Result<Observation> {
         self.read_listing(schema, types, state_store, false).await
     }
 
@@ -49,7 +48,7 @@ impl Observer for NetBoxAdapter {
         schema: &Schema,
         types: &[TypeName],
         state_store: &alembic_engine::StateStore,
-    ) -> Result<ObservedState> {
+    ) -> Result<Observation> {
         self.read_listing(schema, types, state_store, true).await
     }
 }
@@ -158,9 +157,8 @@ impl NetBoxAdapter {
         types: &[TypeName],
         state_store: &alembic_engine::StateStore,
         bound_only: bool,
-    ) -> Result<ObservedState> {
+    ) -> Result<Observation> {
         let registry: ObjectTypeRegistry = build_registry_for_schema(self, schema).await?;
-        let mut mappings = state_mappings(state_store);
 
         let requested: BTreeSet<TypeName> = if types.is_empty() {
             // empty means every schema-declared type; skip backend types the schema omits.
@@ -173,7 +171,7 @@ impl NetBoxAdapter {
             types.iter().cloned().collect()
         };
 
-        let mut raw = Vec::new();
+        let mut observed = Vec::new();
         let mut custom_fields = None;
         for type_name in requested {
             let info = registry
@@ -213,40 +211,28 @@ impl NetBoxAdapter {
                 }
                 Err(err) => return Err(err),
             };
+            let ty = Type::of(type_name.as_str(), type_schema);
             for object in objects {
-                let (backend_id, attrs) = extract_attrs(object)?;
-                raw.push(RawNode {
-                    type_name: type_name.clone(),
-                    backend_id: BackendId::Int(backend_id),
-                    attrs,
-                });
+                let (backend_id, mut raw) = extract_attrs(object)?;
+                // generic FKs first: they carry a content type the schema's
+                // field type does not, so they are not read by it.
+                let generic = take_generic_fks(&mut raw, &type_name, schema, &registry);
+                for value in raw.values_mut() {
+                    flatten_choices(value);
+                }
+                let mut object = Observed::read_with(
+                    &ty,
+                    type_schema,
+                    Some(BackendId::Int(backend_id)),
+                    &raw,
+                    &|target, raw| read_ref(target, raw, &registry),
+                );
+                object.fields.extend(generic);
+                observed.push(object);
             }
         }
 
-        let observed = resolve_ref_keyed_identity(
-            &raw,
-            schema,
-            &mut mappings,
-            |node, type_schema, mappings| {
-                let mut attrs = node.attrs.clone();
-                // decode generic FKs first: they carry a nested object brief that
-                // `normalize_attrs` would otherwise mangle as an ordinary ref.
-                decode_generic_fks(&mut attrs, &node.type_name, schema, &registry, mappings);
-                normalize_attrs(&mut attrs, type_schema, schema, &registry, mappings);
-                attrs
-            },
-            |node, type_schema, attrs| {
-                build_key_from_schema(type_schema, attrs)
-                    .with_context(|| format!("build key for {}", node.type_name))
-            },
-        )?;
-
-        let mut state = ObservedState::default();
-        for object in observed {
-            state.insert(object)?;
-        }
-
-        Ok(state)
+        Observation::from_objects(observed)
     }
 }
 
@@ -389,12 +375,12 @@ impl Emitter for NetBoxAdapter {
             }
 
             fn missing_refs(&self, pending: &[Op]) -> String {
-                describe_missing_refs(pending, self.schema, self.resolved)
+                describe_missing_refs(pending, self.resolved)
             }
 
             async fn apply_delete(&mut self, op: &Op) -> Result<AppliedOp> {
                 self.adapter
-                    .apply_delete(op, self.registry, self.schema, self.resolved)
+                    .apply_delete(op, self.registry, self.resolved)
                     .await?;
                 Ok(deleted(op))
             }
@@ -684,99 +670,88 @@ impl Emitter for NetBoxAdapter {
 
 impl Adapter for NetBoxAdapter {}
 
-/// decodes every generic foreign key on `type_name` from its NetBox read shape
-/// into the alembic uid(s) it references. both wire forms expose a content type
-/// and a backend id -- a nested `{ object_type, object_id }` (single or array) or
-/// a split `<field>_type` / `<field>_id` pair -- which the recorded id->uid
-/// mappings turn back into uids. a reference to an object alembic does not manage
-/// (no mapping) is dropped rather than surfaced as an opaque id.
-fn decode_generic_fks(
-    attrs: &mut JsonMap,
+/// takes every generic foreign key of `type_name` out of `raw` and answers
+/// each as the ref it is. both wire forms expose a content type and a backend
+/// id: a nested `{ object_type, object_id }` (single or array) or a split
+/// `<field>_type` / `<field>_id` pair. a reference to a type the schema does
+/// not declare is dropped: nothing alembic reads could be its target.
+fn take_generic_fks(
+    raw: &mut JsonMap,
     type_name: &TypeName,
     schema: &Schema,
     registry: &ObjectTypeRegistry,
-    mappings: &super::state::StateMappings,
-) {
+) -> Vec<(String, alembic_core::Value<BackendId>)> {
     let content_type = content_type_of(registry, type_name.as_str());
+    let mut taken = Vec::new();
     for (_, field, encoding) in netbox::GENERIC_FK_FIELDS
         .iter()
         .filter(|(model, _, _)| *model == content_type)
     {
+        let field = (*field).to_string();
         match encoding {
             netbox::GenericFkEncoding::Split => {
-                let kind = attrs.remove(&format!("{field}_type"));
-                let id = attrs.remove(&format!("{field}_id"));
+                let kind = raw.remove(&format!("{field}_type"));
+                let id = raw.remove(&format!("{field}_id"));
+                raw.remove(&field);
                 if let (Some(Value::String(kind)), Some(id)) = (kind, id) {
-                    if let Some(uid) = resolve_generic_uid(&kind, &id, registry, mappings) {
-                        attrs.insert((*field).to_string(), Value::String(uid));
+                    if let Some(reference) = generic_ref(&kind, &id, schema, registry) {
+                        taken.push((field, alembic_core::Value::Ref(reference)));
                     }
                 }
             }
             netbox::GenericFkEncoding::Nested => {
-                if let Some(value) = attrs.get(*field).cloned() {
-                    match decode_nested_generic_ref(&value, schema, registry, mappings) {
-                        Some(uid) => {
-                            attrs.insert((*field).to_string(), Value::String(uid));
-                        }
-                        None => {
-                            attrs.remove(*field);
-                        }
+                if let Some(value) = raw.remove(&field) {
+                    if let Some(reference) = nested_generic_ref(&value, schema, registry) {
+                        taken.push((field, alembic_core::Value::Ref(reference)));
                     }
                 }
             }
             netbox::GenericFkEncoding::NestedList => {
-                if let Some(Value::Array(items)) = attrs.get(*field).cloned() {
-                    let uids = items
+                if let Some(Value::Array(items)) = raw.remove(&field) {
+                    let refs = items
                         .iter()
-                        .filter_map(|item| {
-                            decode_nested_generic_ref(item, schema, registry, mappings)
-                        })
-                        .map(Value::String)
+                        .filter_map(|item| nested_generic_ref(item, schema, registry))
+                        .map(alembic_core::Value::Ref)
                         .collect();
-                    attrs.insert((*field).to_string(), Value::Array(uids));
+                    taken.push((field, alembic_core::Value::List(refs)));
                 }
             }
         }
     }
+    taken
 }
 
-/// resolves a `(content_type, backend_id)` pair to the alembic uid it maps to,
-/// using the recorded id->uid mappings.
-fn resolve_generic_uid(
+/// the ref a `(content_type, backend_id)` pair names, when the schema declares
+/// its type.
+fn generic_ref(
     content_type: &str,
     id: &Value,
+    schema: &Schema,
     registry: &ObjectTypeRegistry,
-    mappings: &super::state::StateMappings,
-) -> Option<String> {
+) -> Option<Ref<BackendId>> {
     let id = as_u64(id)?;
     let type_name = registry
         .info_for(&TypeName::new(content_type))
         .map(|info| info.type_name.as_str().to_string())
         .unwrap_or_else(|| content_type.to_string());
-    mappings.uid_for(&type_name, id).map(|uid| uid.to_string())
+    schema
+        .types
+        .contains_key(&type_name)
+        .then(|| Ref::new(type_name, BackendId::Int(id)))
 }
 
-/// resolves a nested generic FK payload (`{ object_type, object_id, object }`)
-/// to a uid. like a normal reference, it recomputes the uid from the embedded
-/// `object` brief's key fields when present (so it round-trips without prior
-/// state), falling back to the recorded id->uid mappings.
-fn decode_nested_generic_ref(
+/// the ref a nested generic FK payload (`{ object_type, object_id }`) names.
+fn nested_generic_ref(
     value: &Value,
     schema: &Schema,
     registry: &ObjectTypeRegistry,
-    mappings: &super::state::StateMappings,
-) -> Option<String> {
-    let content_type = value.get("object_type")?.as_str()?;
-    let type_name = registry
-        .info_for(&TypeName::new(content_type))
-        .map(|info| info.type_name.as_str().to_string())
-        .unwrap_or_else(|| content_type.to_string());
-    if let Some(Value::Object(brief)) = value.get("object") {
-        if let Some(uid) = resolve_ref_uid(brief, Some(&type_name), schema, registry, mappings) {
-            return Some(uid.to_string());
-        }
-    }
-    resolve_generic_uid(content_type, value.get("object_id")?, registry, mappings)
+) -> Option<Ref<BackendId>> {
+    generic_ref(
+        value.get("object_type")?.as_str()?,
+        value.get("object_id")?,
+        schema,
+        registry,
+    )
 }
 
 impl NetBoxAdapter {
@@ -796,14 +771,13 @@ impl NetBoxAdapter {
             } => (*uid, type_name, desired),
             _ => return Err(anyhow!("expected create operation")),
         };
-        let (info, type_schema, body) =
-            write_body(op, resolved, registry, schema, custom_fields_by_type)?;
+        let (info, body) = write_body(op, resolved, registry, schema, custom_fields_by_type)?;
         let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
         let response: Value = match resource.create(&body).await {
             Ok(response) => response,
             Err(err) if is_conflict_error(&err) => {
                 if let Some(existing) = self
-                    .lookup_backend_id(type_name, &info, &type_schema, &desired.key, resolved)
+                    .lookup_backend_id(type_name, &info, &desired.key(), resolved)
                     .await?
                 {
                     resolved.insert(type_name.as_str(), uid, existing);
@@ -846,23 +820,17 @@ impl NetBoxAdapter {
             }
             _ => return Err(anyhow!("expected update operation")),
         };
-        let (info, type_schema, body) =
-            write_body(op, resolved, registry, schema, custom_fields_by_type)?;
+        let (info, body) = write_body(op, resolved, registry, schema, custom_fields_by_type)?;
         let id = if let Some(id) = backend_id {
             id
         } else if let Some(id) = resolved.get(type_name.as_str(), &uid).copied() {
             id
         } else {
-            self.lookup_backend_id(type_name, &info, &type_schema, &desired.key, resolved)
+            let key = desired.key();
+            self.lookup_backend_id(type_name, &info, &key, resolved)
                 .await
                 .and_then(|found| {
-                    found.ok_or_else(|| {
-                        anyhow!(
-                            "{} not found for key {}",
-                            type_name,
-                            key_string(&desired.key)
-                        )
-                    })
+                    found.ok_or_else(|| anyhow!("{} not found for key {}", type_name, key))
                 })
                 .with_context(|| format!("resolve backend id for {}", type_name))?
         };
@@ -908,7 +876,6 @@ impl NetBoxAdapter {
         &self,
         op: &Op,
         registry: &ObjectTypeRegistry,
-        schema: &Schema,
         resolved: &ResolvedIds<u64>,
     ) -> Result<()> {
         let Op::Delete {
@@ -929,18 +896,12 @@ impl NetBoxAdapter {
             let info = registry
                 .info_for(type_name)
                 .ok_or_else(|| anyhow!("unsupported type {}", type_name))?;
-            let type_schema = schema
-                .types
-                .get(type_name.as_str())
-                .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
-            self.lookup_backend_id(type_name, &info, type_schema, key, resolved)
+            self.lookup_backend_id(type_name, &info, key, resolved)
                 .await
                 .and_then(|found| {
-                    found.ok_or_else(|| {
-                        anyhow!("{} not found for key {}", type_name, key_string(key))
-                    })
+                    found.ok_or_else(|| anyhow!("{} not found for key {}", type_name, key))
                 })
-                .with_context(|| format!("resolve backend id for delete: {}", key_string(key)))?
+                .with_context(|| format!("resolve backend id for delete: {key}"))?
         };
         let info = registry
             .info_for(type_name)
@@ -969,8 +930,7 @@ impl NetBoxAdapter {
         let mut endpoint = None;
         let mut bodies = Vec::with_capacity(ops.len());
         for op in ops {
-            let (info, _, body) =
-                write_body(op, resolved, registry, schema, custom_fields_by_type)?;
+            let (info, body) = write_body(op, resolved, registry, schema, custom_fields_by_type)?;
             endpoint.get_or_insert(info.endpoint);
             bodies.push(body);
         }
@@ -1024,7 +984,7 @@ impl NetBoxAdapter {
                     .ok_or_else(|| anyhow!("{} has no known backend id", op.type_name()))?,
                 _ => return Err(anyhow!("expected update operation")),
             };
-            let (info, _, mut body) =
+            let (info, mut body) =
                 write_body(op, resolved, registry, schema, custom_fields_by_type)?;
             endpoint.get_or_insert(info.endpoint);
             if let Value::Object(fields) = &mut body {
@@ -1047,11 +1007,10 @@ impl NetBoxAdapter {
         &self,
         type_name: &TypeName,
         info: &super::registry::ObjectTypeInfo,
-        type_schema: &TypeSchema,
         key: &Key,
         resolved: &ResolvedIds<u64>,
     ) -> Result<Option<u64>> {
-        let query = query_from_key(type_schema, key, resolved)?;
+        let query = query_from_key(key, resolved)?;
         let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
         let page = resource.list(Some(query)).await?;
         if page.count > 1 {
@@ -1060,7 +1019,7 @@ impl NetBoxAdapter {
                  resolve the collision or key the type the way the backend scopes uniqueness",
                 page.count,
                 type_name,
-                alembic_core::key_string(key)
+                key
             ));
         }
         let Some(item) = page.results.into_iter().next() else {
@@ -1445,19 +1404,21 @@ impl NetBoxAdapter {
                 .unwrap_or_default();
 
             let mut fields = Vec::new();
-            let mut seen = BTreeSet::new();
-            for (field_name, field_schema) in type_schema.key.iter().chain(&type_schema.fields) {
-                if !seen.insert(field_name.as_str()) {
-                    continue;
-                }
-                let is_key = type_schema.key.contains_key(field_name);
+            // key fields first, in key order.
+            let rest = type_schema
+                .fields
+                .iter()
+                .filter(|(name, _)| !type_schema.is_key(name))
+                .map(|(name, field)| (name.as_str(), field));
+            for (field_name, field_schema) in type_schema.key_fields().chain(rest) {
+                let is_key = type_schema.is_key(field_name);
                 match custom_object_field_action(
                     field_name,
                     existing_field_ids.contains_key(field_name),
                 )? {
                     CustomObjectFieldAction::Skip => continue,
                     CustomObjectFieldAction::Create => fields.push(PlannedObjectField {
-                        field_name: field_name.as_str(),
+                        field_name,
                         field_schema,
                         is_key,
                     }),
@@ -1519,7 +1480,7 @@ impl NetBoxAdapter {
                     let desired: BTreeSet<String> = schema
                         .types
                         .get(type_name.as_str())
-                        .map(|ts| ts.key.keys().chain(ts.fields.keys()).cloned().collect())
+                        .map(|ts| ts.fields.keys().cloned().collect())
                         .unwrap_or_default();
                     if let Some(existing_fields) = existing_fields {
                         for (field_name, field) in existing_fields {
@@ -1665,85 +1626,33 @@ fn extract_attrs(value: Value) -> Result<(u64, JsonMap)> {
     Ok((backend_id, attrs))
 }
 
-fn normalize_attrs(
-    attrs: &mut JsonMap,
-    type_schema: &TypeSchema,
-    schema: &Schema,
-    registry: &ObjectTypeRegistry,
-    mappings: &super::state::StateMappings,
-) {
-    let keys: Vec<String> = attrs.keys().cloned().collect();
-    for key in keys {
-        if let Some(value) = attrs.get(&key).cloned() {
-            // ref-typed key fields resolve to their canonical uid on read too, so
-            // consult `.key` alongside `.fields` (the adapter-side counterpart of
-            // the engine's `normalize_attrs_refs`, which walks `key.chain(fields)`).
-            // a field in both resolves from `.fields`.
-            let target_hint = type_schema
-                .fields
-                .get(&key)
-                .or_else(|| type_schema.key.get(&key))
-                .map(|fs| &fs.r#type)
-                .and_then(|ft| match ft {
-                    FieldType::Ref { target } => Some(target.as_str()),
-                    FieldType::ListRef { target } => Some(target.as_str()),
-                    _ => None,
-                });
-            let normalized = normalize_value(value, target_hint, schema, registry, mappings);
-            attrs.insert(key, normalized);
+/// a choice arrives as `{ value, label }`; the value is what the field holds.
+fn flatten_choices(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(flatten_choices),
+        Value::Object(map) => {
+            let label_only = map.keys().all(|key| key == "value" || key == "label");
+            match map.get("value") {
+                Some(Value::String(choice)) if label_only => *value = Value::String(choice.clone()),
+                _ => map.values_mut().for_each(flatten_choices),
+            }
         }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
     }
-    // generic foreign keys (`assigned_object`, `scope`, terminations, ...) are
-    // decoded uniformly from the schema-derived metadata in `decode_generic_fks`.
 }
 
-fn normalize_value(
-    value: Value,
-    target_hint: Option<&str>,
-    schema: &Schema,
-    registry: &ObjectTypeRegistry,
-    mappings: &super::state::StateMappings,
-) -> Value {
-    match value {
-        Value::Array(items) => Value::Array(
-            items
-                .into_iter()
-                .map(|item| normalize_value(item, target_hint, schema, registry, mappings))
-                .collect(),
-        ),
-        Value::Object(map) => {
-            if let Some(id) = map.get("id").and_then(as_u64) {
-                // resolve the nested brief back to its canonical uid via recorded
-                // mappings or the target's key fields.
-                if let Some(uid) = resolve_ref_uid(&map, target_hint, schema, registry, mappings) {
-                    return Value::String(uid.to_string());
-                }
-
-                // a nested object that couldn't be matched to a uid is kept as a netbox
-                // integer id. desired state holds uids in ref fields, so the
-                // engine rejects it instead of treating it as a match.
-                if map.contains_key("url") || map.contains_key("display") {
-                    return Value::Number(id.into());
-                }
-            }
-            if let Some(value) = map.get("value").and_then(Value::as_str) {
-                let label_only = map.keys().all(|key| key == "value" || key == "label");
-                if label_only {
-                    return Value::String(value.to_string());
-                }
-            }
-            // recurse into nested objects without a target hint
-            let mut normalized = Map::new();
-            for (key, value) in map {
-                normalized.insert(
-                    key,
-                    normalize_value(value, None, schema, registry, mappings),
-                );
-            }
-            Value::Object(normalized)
-        }
-        other => other,
-    }
+/// the ref a raw value names: a bare id, or a nested brief, whose `url` names
+/// the type it is an object of ahead of the target the schema declares.
+fn read_ref(target: &str, raw: &Value, registry: &ObjectTypeRegistry) -> Option<Ref<BackendId>> {
+    let (id, url) = match raw {
+        Value::Object(brief) => (brief.get("id")?, brief.get("url").and_then(Value::as_str)),
+        Value::Number(_) | Value::String(_) => (raw, None),
+        Value::Null | Value::Bool(_) | Value::Array(_) => return None,
+    };
+    let target = url
+        .and_then(|url| registry.type_name_for_endpoint(url))
+        .unwrap_or(target);
+    Some(Ref::new(target, BackendId::Int(as_u64(id)?)))
 }
 
 /// netbox's client takes ids as `i64`; alembic keeps them as `u64`.
@@ -1757,27 +1666,6 @@ fn as_u64(value: &Value) -> Option<u64> {
         Value::String(raw) => raw.parse().ok(),
         _ => None,
     }
-}
-
-/// resolve a nested reference brief to its canonical uid, binding netbox's
-/// integer id-space to the shared engine resolver.
-fn resolve_ref_uid(
-    map: &Map<String, Value>,
-    target_hint: Option<&str>,
-    schema: &Schema,
-    registry: &ObjectTypeRegistry,
-    mappings: &super::state::StateMappings,
-) -> Option<Uid> {
-    resolve_nested_ref_uid(
-        map,
-        target_hint,
-        schema,
-        |type_name, backend_id| match backend_id {
-            BackendId::Int(id) => mappings.uid_for(type_name, *id),
-            BackendId::String(_) => None,
-        },
-        |url| registry.type_name_for_endpoint(url).map(str::to_string),
-    )
 }
 
 /// the report entry for a delete.
@@ -1797,7 +1685,7 @@ fn write_body(
     registry: &ObjectTypeRegistry,
     schema: &Schema,
     custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
-) -> Result<(super::registry::ObjectTypeInfo, TypeSchema, Value)> {
+) -> Result<(super::registry::ObjectTypeInfo, Value)> {
     let (type_name, desired) = match op {
         Op::Create {
             type_name, desired, ..
@@ -1821,19 +1709,19 @@ fn write_body(
     let body = build_request_body(
         type_name,
         type_schema,
-        &desired.attrs,
+        &desired.fields,
         resolved,
         &custom_fields,
         &info.features,
         registry,
     )?;
-    Ok((info, type_schema.clone(), body))
+    Ok((info, body))
 }
 
 fn build_request_body(
     type_name: &TypeName,
     type_schema: &TypeSchema,
-    attrs: &JsonMap,
+    fields: &alembic_core::Fields,
     resolved: &ResolvedIds<u64>,
     custom_fields: &BTreeSet<String>,
     features: &BTreeSet<String>,
@@ -1844,44 +1732,31 @@ fn build_request_body(
     let mut body = Map::new();
     let mut custom = Map::new();
 
-    for (key, value) in attrs.iter() {
+    for (key, value) in fields {
         if key == "tags" {
             if !supports_feature(features, &["tags"]) {
                 return Err(anyhow!("{} does not support tags", type_name));
             }
-            let tags = tags_from_value(value)?;
+            let tags = tags_from_value(&value.to_json())?;
             let tag_inputs = build_tag_inputs(&tags);
             body.insert(key.clone(), serde_json::to_value(tag_inputs)?);
             continue;
         }
 
-        let field_schema = type_schema
-            .fields
-            .get(key)
-            .ok_or_else(|| anyhow!("missing schema for field {key}"))?;
+        if !type_schema.fields.contains_key(key) {
+            return Err(anyhow!("missing schema for field {key}"));
+        }
 
         // generic foreign keys are encoded from the schema-derived metadata: a
         // nested `{ object_type, object_id }` (single or array) or a split
         // `<field>_type` / `<field>_id` pair, depending on how NetBox models it.
         if let Some(encoding) = netbox::generic_fk_encoding(content_type, key) {
-            encode_generic_fk(
-                &mut body,
-                key.as_str(),
-                encoding,
-                &field_schema.r#type,
-                value.clone(),
-                resolved,
-                registry,
-            )?;
+            encode_generic_fk(&mut body, key.as_str(), encoding, value, resolved, registry)?;
             continue;
         }
 
         // a null clears the field
-        let encoded = if value.is_null() {
-            Value::Null
-        } else {
-            resolve_value_for_type(&field_schema.r#type, value.clone(), resolved)?
-        };
+        let encoded = backend_value(value, resolved)?;
 
         if custom_fields.contains(key) {
             if !supports_feature(features, &["custom-fields"]) {
@@ -1911,86 +1786,77 @@ fn content_type_of(registry: &ObjectTypeRegistry, type_name: &str) -> String {
         .unwrap_or_else(|| type_name.to_string())
 }
 
-/// encodes a generic foreign key into `body` per its [`GenericFkEncoding`]. the
-/// referenced object's content type comes from the schema field's target; its id
-/// from the resolved uid->id map.
+/// encodes a generic foreign key into `body` per its [`GenericFkEncoding`].
+/// each ref names its own target, whose content type goes beside the id.
 fn encode_generic_fk(
     body: &mut Map<String, Value>,
     key: &str,
     encoding: netbox::GenericFkEncoding,
-    field_type: &FieldType,
-    value: Value,
+    value: &alembic_core::Value,
     resolved: &ResolvedIds<u64>,
     registry: &ObjectTypeRegistry,
 ) -> Result<()> {
-    if value.is_null() {
-        // clear the generic fk
-        match encoding {
-            netbox::GenericFkEncoding::Split => {
-                body.insert(format!("{key}_type"), Value::Null);
-                body.insert(format!("{key}_id"), Value::Null);
-            }
-            netbox::GenericFkEncoding::Nested => {
-                body.insert(key.to_string(), Value::Null);
-            }
-            netbox::GenericFkEncoding::NestedList => {
-                body.insert(key.to_string(), Value::Array(Vec::new()));
-            }
-        }
-        return Ok(());
-    }
-    let target = match field_type {
-        FieldType::Ref { target } | FieldType::ListRef { target } => target.as_str(),
-        other => {
+    let pair = |value: &alembic_core::Value| -> Result<(Value, Value)> {
+        let alembic_core::Value::Ref(reference) = value else {
             return Err(anyhow!(
-                "generic foreign key {key} must be a ref, got {other:?}"
-            ))
-        }
+                "generic foreign key {key} must be a ref, got {value}"
+            ));
+        };
+        Ok((
+            Value::String(content_type_of(registry, reference.target.as_str())),
+            backend_value(value, resolved)?,
+        ))
     };
-    let object_type = content_type_of(registry, target);
-    let id = resolve_value_for_type(field_type, value, resolved)?;
     match encoding {
         netbox::GenericFkEncoding::Split => {
-            body.insert(format!("{key}_type"), Value::String(object_type));
+            let (object_type, id) = match value {
+                alembic_core::Value::Null => (Value::Null, Value::Null),
+                value => pair(value)?,
+            };
+            body.insert(format!("{key}_type"), object_type);
             body.insert(format!("{key}_id"), id);
         }
         netbox::GenericFkEncoding::Nested => {
-            body.insert(
-                key.to_string(),
-                json!({ "object_type": object_type, "object_id": id }),
-            );
+            let nested = match value {
+                alembic_core::Value::Null => Value::Null,
+                value => {
+                    let (object_type, id) = pair(value)?;
+                    json!({ "object_type": object_type, "object_id": id })
+                }
+            };
+            body.insert(key.to_string(), nested);
         }
         netbox::GenericFkEncoding::NestedList => {
-            let ids = id
-                .as_array()
-                .ok_or_else(|| anyhow!("generic foreign key {key} expected an array of ids"))?;
-            let wrapped = ids
+            let items = match value {
+                alembic_core::Value::Null => &[][..],
+                alembic_core::Value::List(items) => items.as_slice(),
+                other => {
+                    return Err(anyhow!(
+                        "generic foreign key {key} expected a list of refs, got {other}"
+                    ))
+                }
+            };
+            let wrapped = items
                 .iter()
-                .map(|id| json!({ "object_type": object_type, "object_id": id }))
-                .collect();
+                .map(|item| {
+                    let (object_type, id) = pair(item)?;
+                    Ok(json!({ "object_type": object_type, "object_id": id }))
+                })
+                .collect::<Result<Vec<_>>>()?;
             body.insert(key.to_string(), Value::Array(wrapped));
         }
     }
     Ok(())
 }
 
-fn resolve_value_for_type(
-    field_type: &alembic_core::FieldType,
-    value: Value,
-    resolved: &ResolvedIds<u64>,
-) -> Result<Value> {
-    alembic_engine::resolve_value_for_type(field_type, value, resolved, |id| {
-        Value::Number((*id).into())
-    })
+/// `value` as netbox takes it, a ref as the integer id of its target.
+fn backend_value(value: &alembic_core::Value, resolved: &ResolvedIds<u64>) -> Result<Value> {
+    resolve_value(value, resolved, |id| Value::Number((*id).into()))
 }
 
-fn query_from_key(
-    type_schema: &TypeSchema,
-    key: &Key,
-    resolved: &ResolvedIds<u64>,
-) -> Result<QueryBuilder> {
+fn query_from_key(key: &Key, resolved: &ResolvedIds<u64>) -> Result<QueryBuilder> {
     let mut query = QueryBuilder::new();
-    for (field, value) in query_filters_from_key(type_schema, key, resolved)? {
+    for (field, value) in query_filters_from_key(key, resolved)? {
         query = query.filter(field, value);
     }
     Ok(query)
@@ -2244,7 +2110,7 @@ async fn native_fields_for_type(
     info: &super::registry::ObjectTypeInfo,
     type_schema: &TypeSchema,
 ) -> Result<NativeFields> {
-    let mut native: BTreeSet<String> = type_schema.key.keys().cloned().collect();
+    let mut native: BTreeSet<String> = type_schema.key.iter().cloned().collect();
     let options = adapter.client.endpoint_fields(&info.endpoint).await;
     let answered_options = options.is_some();
     if let Some(fields) = options {
@@ -2691,7 +2557,8 @@ mod tests {
 #[cfg(test)]
 mod test_normalization {
     use super::*;
-    use alembic_core::{format_regex, FieldFormat, FieldSchema};
+    use alembic_core::{format_regex, FieldFormat, FieldSchema, Fields, Uid, Value as Typed};
+    use netbox::models::ObjectType;
     use serde_json::json;
 
     fn resolved_ids(entries: &[(&str, u128, u64)]) -> ResolvedIds<u64> {
@@ -2702,72 +2569,167 @@ mod test_normalization {
         resolved
     }
 
-    #[test]
-    fn test_normalize_value_netbox() {
-        let registry = ObjectTypeRegistry::default();
-        let mappings = super::super::state::StateMappings::default();
-        let schema = Schema {
-            types: BTreeMap::new(),
-        };
+    fn schema(types: Value) -> Schema {
+        serde_json::from_value(json!({ "types": types })).unwrap()
+    }
 
-        // test summary object to integer ID normalization
-        let summary = json!({
+    /// a registry of native types, each `(app_label, model, endpoint)`.
+    fn registry(types: &[(&str, &str, &str)]) -> ObjectTypeRegistry {
+        ObjectTypeRegistry::from_object_types(
+            types
+                .iter()
+                .map(|(app_label, model, endpoint)| ObjectType {
+                    app_label: app_label.to_string(),
+                    model: model.to_string(),
+                    rest_api_endpoint: Some(endpoint.to_string()),
+                    ..Default::default()
+                })
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    fn uid_ref(target: &str, n: u128) -> Typed {
+        Typed::Ref(Ref::new(target, Uid::from_u128(n)))
+    }
+
+    fn id_ref(target: &str, id: u64) -> Typed<BackendId> {
+        Typed::Ref(Ref::new(target, BackendId::Int(id)))
+    }
+
+    fn raw(value: Value) -> JsonMap {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn a_choice_reads_as_its_value() {
+        let mut status = json!({ "value": "active", "label": "Active" });
+        flatten_choices(&mut status);
+        assert_eq!(status, json!("active"));
+
+        // inside a list too, and a brief is left as it is.
+        let mut nested = json!([
+            { "value": "a", "label": "A" },
+            { "id": 5, "url": "http://localhost/api/dcim/sites/5/", "display": "FRA1" }
+        ]);
+        flatten_choices(&mut nested);
+        assert_eq!(
+            nested,
+            json!([
+                "a",
+                { "id": 5, "url": "http://localhost/api/dcim/sites/5/", "display": "FRA1" }
+            ])
+        );
+    }
+
+    #[test]
+    fn a_brief_or_a_bare_id_reads_as_a_ref_to_the_declared_target() {
+        let registry = ObjectTypeRegistry::default();
+        let brief = json!({
             "id": 5,
             "url": "http://localhost/api/dcim/sites/5/",
             "display": "FRA1"
         });
-        let normalized = normalize_value(summary, None, &schema, &registry, &mappings);
-        assert_eq!(normalized, json!(5));
+        let site = Ref::new("dcim.site", BackendId::Int(5));
+        assert_eq!(read_ref("dcim.site", &brief, &registry), Some(site.clone()));
+        assert_eq!(read_ref("dcim.site", &json!(5), &registry), Some(site));
+        assert_eq!(read_ref("dcim.site", &json!("fra1"), &registry), None);
+        assert_eq!(read_ref("dcim.site", &json!([5]), &registry), None);
+    }
 
-        // test value/label normalization
-        let status = json!({
-            "value": "active",
-            "label": "Active"
+    #[test]
+    fn a_brief_names_the_type_its_url_is_an_endpoint_of() {
+        // the schema declares a device; netbox answers with a virtual machine,
+        // whose id 5 is not device 5.
+        let registry = registry(&[
+            ("dcim", "device", "/api/dcim/devices/"),
+            (
+                "virtualization",
+                "virtualmachine",
+                "/api/virtualization/virtual-machines/",
+            ),
+        ]);
+        let brief = json!({
+            "id": 5,
+            "url": "https://netbox.example.com/api/virtualization/virtual-machines/5/",
+            "name": "vm01"
         });
-        let normalized = normalize_value(status, None, &schema, &registry, &mappings);
-        assert_eq!(normalized, json!("active"));
+        assert_eq!(
+            read_ref("dcim.device", &brief, &registry),
+            Some(Ref::new("virtualization.virtualmachine", BackendId::Int(5)))
+        );
+
+        // a url of no known endpoint leaves the declared target standing.
+        let unknown = json!({ "id": 5, "url": "https://netbox.example.com/api/else/5/" });
+        assert_eq!(
+            read_ref("dcim.device", &unknown, &registry),
+            Some(Ref::new("dcim.device", BackendId::Int(5)))
+        );
+    }
+
+    #[test]
+    fn a_brief_in_a_field_that_is_not_a_ref_stays_json() {
+        let registry = ObjectTypeRegistry::default();
+        let schema = schema(json!({
+            "dcim.device": {
+                "key": ["name"],
+                "fields": { "name": { "type": "string" }, "meta": { "type": "json" } }
+            }
+        }));
+        let type_schema = &schema.types["dcim.device"];
+        let brief = json!({ "id": 5, "url": "http://localhost/api/dcim/sites/5/" });
+        let observed = Observed::read_with(
+            &Type::of("dcim.device", type_schema),
+            type_schema,
+            Some(BackendId::Int(1)),
+            &raw(json!({ "name": "leaf01", "meta": brief, "site": brief })),
+            &|target, raw| read_ref(target, raw, &registry),
+        );
+        // declared json, and not declared at all.
+        assert_eq!(observed.fields["meta"], Typed::Json(brief.clone()));
+        assert_eq!(observed.fields["site"], Typed::Json(brief));
     }
 
     #[test]
     fn test_interface_type_round_trips_literally() {
         let registry = ObjectTypeRegistry::default();
-        let mappings = super::super::state::StateMappings::default();
-        let mut fields = BTreeMap::new();
-        fields.insert(
-            "type".to_string(),
-            FieldSchema {
-                r#type: alembic_core::FieldType::String,
-                required: false,
-                nullable: false,
-                description: None,
-                format: None,
-                pattern: None,
-            },
-        );
-        let type_schema = TypeSchema {
-            key: BTreeMap::new(),
-            fields,
-        };
-        let schema = Schema {
-            types: BTreeMap::new(),
-        };
-        let mut attrs = JsonMap::default();
-        attrs.insert("type".to_string(), json!("1000base-t"));
+        let schema = schema(json!({
+            "dcim.interface": {
+                "key": ["name"],
+                "fields": { "name": { "type": "string" }, "type": { "type": "string" } }
+            }
+        }));
+        let type_schema = &schema.types["dcim.interface"];
 
         // read: a `dcim.interface` `type` stays `type`.
-        normalize_attrs(&mut attrs, &type_schema, &schema, &registry, &mappings);
-        assert_eq!(attrs.get("type").unwrap(), &json!("1000base-t"));
-        assert!(!attrs.contains_key("if_type"));
+        let mut read = raw(json!({
+            "name": "eth0",
+            "type": { "value": "1000base-t", "label": "1G" }
+        }));
+        read.values_mut().for_each(flatten_choices);
+        let observed = Observed::read_with(
+            &Type::of("dcim.interface", type_schema),
+            type_schema,
+            Some(BackendId::Int(1)),
+            &read,
+            &|target, raw| read_ref(target, raw, &registry),
+        );
+        assert_eq!(observed.fields["type"], Typed::str("1000base-t"));
+        assert!(!observed.fields.contains_key("if_type"));
 
         // write: it goes back out under its own name, with no `if_type` remap.
+        let fields: Fields = Fields::from([
+            ("name".to_string(), Typed::str("eth0")),
+            ("type".to_string(), Typed::str("1000base-t")),
+        ]);
         let body = build_request_body(
             &TypeName::new("dcim.interface"),
-            &type_schema,
-            &attrs,
+            type_schema,
+            &fields,
             &ResolvedIds::default(),
             &BTreeSet::new(),
             &BTreeSet::new(),
-            &ObjectTypeRegistry::default(),
+            &registry,
         )
         .unwrap();
         assert_eq!(body.get("type").unwrap(), &json!("1000base-t"));
@@ -2775,97 +2737,81 @@ mod test_normalization {
     }
 
     #[test]
-    fn test_normalize_attrs_resolves_ref_typed_key_field() {
-        // a ref-typed field declared only in `.key` (not `.fields`) must resolve
-        // to its target's canonical uid on read, exactly like a ref-typed `.fields`
-        // field. this exercises the production `normalize_attrs` hint computation.
-        let registry = ObjectTypeRegistry::default();
-        let mappings = super::super::state::StateMappings::default();
+    fn a_body_carries_the_key_fields_and_resolves_each_ref() {
+        let schema = schema(json!({
+            "dcim.interface": {
+                "key": ["device", "name"],
+                "fields": {
+                    "device": { "type": "ref", "target": "dcim.device" },
+                    "name": { "type": "string" },
+                    "mtu": { "type": "int" }
+                }
+            }
+        }));
+        let fields: Fields = Fields::from([
+            ("device".to_string(), uid_ref("dcim.device", 1)),
+            ("name".to_string(), Typed::str("eth0")),
+            ("mtu".to_string(), Typed::int(9000)),
+        ]);
+        let body = build_request_body(
+            &TypeName::new("dcim.interface"),
+            &schema.types["dcim.interface"],
+            &fields,
+            &resolved_ids(&[("dcim.device", 1, 42)]),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &ObjectTypeRegistry::default(),
+        )
+        .unwrap();
+        assert_eq!(body, json!({ "device": 42, "name": "eth0", "mtu": 9000 }));
+    }
 
-        // target: dcim.device, keyed by `name`.
-        let mut device_schema = TypeSchema {
-            key: BTreeMap::new(),
-            fields: BTreeMap::new(),
-        };
-        device_schema.key.insert(
-            "name".to_string(),
-            FieldSchema {
-                r#type: FieldType::String,
-                required: true,
-                nullable: false,
-                description: None,
-                format: None,
-                pattern: None,
-            },
-        );
-        let mut schema = Schema {
-            types: BTreeMap::new(),
-        };
-        schema
-            .types
-            .insert("dcim.device".to_string(), device_schema);
-
-        // parent object: a ref-typed key field `device` -> dcim.device, not
-        // duplicated into `.fields`.
-        let mut parent_schema = TypeSchema {
-            key: BTreeMap::new(),
-            fields: BTreeMap::new(),
-        };
-        parent_schema.key.insert(
-            "device".to_string(),
-            FieldSchema {
-                r#type: FieldType::Ref {
-                    target: "dcim.device".to_string(),
-                },
-                required: true,
-                nullable: false,
-                description: None,
-                format: None,
-                pattern: None,
-            },
-        );
-
-        // unmanaged brief: a resource summary (id + display) carrying the target's
-        // key, but no recognized url, so the mappings lookup misses and only the
-        // key-derivation stage can resolve it.
-        let brief = json!({ "id": 123, "display": "router-01", "name": "router-01" });
-        let mut attrs = JsonMap::default();
-        attrs.insert("device".to_string(), brief.clone());
-
-        normalize_attrs(&mut attrs, &parent_schema, &schema, &registry, &mappings);
-
-        // the target's identity: the uid dcim.device keyed name=router-01 mints, pinned.
-        let expected = "7a51777d-8570-58e8-9a41-ba0da285f7b6";
-        assert_eq!(attrs.get("device").unwrap(), &json!(expected));
+    #[test]
+    fn a_body_refuses_a_ref_whose_target_has_no_backend_id() {
+        let schema = schema(json!({
+            "dcim.interface": {
+                "key": ["name"],
+                "fields": {
+                    "name": { "type": "string" },
+                    "device": { "type": "ref", "target": "dcim.device" }
+                }
+            }
+        }));
+        let fields: Fields = Fields::from([
+            ("name".to_string(), Typed::str("eth0")),
+            ("device".to_string(), uid_ref("dcim.device", 1)),
+        ]);
+        // the uid is bound, but under another type.
+        let err = build_request_body(
+            &TypeName::new("dcim.interface"),
+            &schema.types["dcim.interface"],
+            &fields,
+            &resolved_ids(&[("dcim.site", 1, 42)]),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &ObjectTypeRegistry::default(),
+        )
+        .unwrap_err();
+        assert!(is_missing_ref_error(err.as_ref()), "{err}");
     }
 
     #[test]
     fn test_build_request_body_passes_null_ref_through_to_clear_it() {
-        let mut fields = BTreeMap::new();
-        fields.insert(
-            "rack".to_string(),
-            FieldSchema {
-                r#type: alembic_core::FieldType::Ref {
-                    target: "dcim.rack".to_string(),
-                },
-                required: false,
-                nullable: true,
-                description: None,
-                format: None,
-                pattern: None,
-            },
-        );
-        let type_schema = TypeSchema {
-            key: BTreeMap::new(),
-            fields,
-        };
-        let mut attrs = JsonMap::default();
-        attrs.insert("rack".to_string(), json!(null));
+        let schema = schema(json!({
+            "dcim.device": {
+                "key": ["name"],
+                "fields": {
+                    "name": { "type": "string" },
+                    "rack": { "type": "ref", "target": "dcim.rack", "nullable": true }
+                }
+            }
+        }));
+        let fields: Fields = Fields::from([("rack".to_string(), Typed::Null)]);
 
         let body = build_request_body(
             &TypeName::new("dcim.device"),
-            &type_schema,
-            &attrs,
+            &schema.types["dcim.device"],
+            &fields,
             &ResolvedIds::default(),
             &BTreeSet::new(),
             &BTreeSet::new(),
@@ -2877,31 +2823,21 @@ mod test_normalization {
 
     #[test]
     fn test_build_request_body_null_custom_field_clears_via_custom_data() {
-        let mut fields = BTreeMap::new();
-        fields.insert(
-            "owner".to_string(),
-            FieldSchema {
-                r#type: alembic_core::FieldType::Ref {
-                    target: "dcim.device".to_string(),
-                },
-                required: false,
-                nullable: true,
-                description: None,
-                format: None,
-                pattern: None,
-            },
-        );
-        let type_schema = TypeSchema {
-            key: BTreeMap::new(),
-            fields,
-        };
-        let mut attrs = JsonMap::default();
-        attrs.insert("owner".to_string(), json!(null));
+        let schema = schema(json!({
+            "dcim.device": {
+                "key": ["name"],
+                "fields": {
+                    "name": { "type": "string" },
+                    "owner": { "type": "ref", "target": "dcim.device", "nullable": true }
+                }
+            }
+        }));
+        let fields: Fields = Fields::from([("owner".to_string(), Typed::Null)]);
 
         let body = build_request_body(
             &TypeName::new("dcim.device"),
-            &type_schema,
-            &attrs,
+            &schema.types["dcim.device"],
+            &fields,
             &ResolvedIds::default(),
             &BTreeSet::from(["owner".to_string()]),
             &BTreeSet::from(["custom-fields".to_string()]),
@@ -2916,12 +2852,6 @@ mod test_normalization {
         assert!(body.get("owner").is_none());
     }
 
-    fn mappings_with(type_name: &str, id: u64, uid: Uid) -> super::super::state::StateMappings {
-        let mut by_type = BTreeMap::new();
-        by_type.insert(type_name.to_string(), BTreeMap::from([(id, uid)]));
-        super::super::state::StateMappings { by_type }
-    }
-
     #[test]
     fn test_encode_generic_fk_split() {
         // an ip address's `assigned_object` is written as a split
@@ -2933,10 +2863,7 @@ mod test_normalization {
             &mut body,
             "assigned_object",
             netbox::GenericFkEncoding::Split,
-            &FieldType::Ref {
-                target: "dcim.interface".to_string(),
-            },
-            json!(Uid::from_u128(1).to_string()),
+            &uid_ref("dcim.interface", 1),
             &resolved,
             &registry,
         )
@@ -2949,22 +2876,99 @@ mod test_normalization {
     }
 
     #[test]
-    fn test_encode_generic_fk_null_clears() {
-        // a null generic fk clears: both split components null, the nested field
-        // null, or an empty array for a nested list.
+    fn a_generic_fk_takes_its_content_type_from_the_ref_it_holds() {
+        // one uid bound under two types: the ref says which object it means,
+        // and each entry of a list says so for itself.
         let registry = ObjectTypeRegistry::default();
-        let resolved = ResolvedIds::<u64>::default();
-        let ref_type = FieldType::Ref {
-            target: "dcim.interface".to_string(),
-        };
+        let resolved = resolved_ids(&[
+            ("dcim.interface", 1, 42),
+            ("virtualization.vminterface", 1, 7),
+            ("dcim.frontport", 2, 1000),
+        ]);
 
         let mut body = Map::new();
         encode_generic_fk(
             &mut body,
             "assigned_object",
             netbox::GenericFkEncoding::Split,
-            &ref_type,
-            json!(null),
+            &uid_ref("virtualization.vminterface", 1),
+            &resolved,
+            &registry,
+        )
+        .unwrap();
+        assert_eq!(
+            Value::Object(body),
+            json!({
+                "assigned_object_type": "virtualization.vminterface",
+                "assigned_object_id": 7
+            })
+        );
+
+        let mut body = Map::new();
+        encode_generic_fk(
+            &mut body,
+            "a_terminations",
+            netbox::GenericFkEncoding::NestedList,
+            &Typed::List(vec![
+                uid_ref("dcim.interface", 1),
+                uid_ref("dcim.frontport", 2),
+            ]),
+            &resolved,
+            &registry,
+        )
+        .unwrap();
+        assert_eq!(
+            body.get("a_terminations").unwrap(),
+            &json!([
+                {"object_type": "dcim.interface", "object_id": 42},
+                {"object_type": "dcim.frontport", "object_id": 1000}
+            ])
+        );
+    }
+
+    #[test]
+    fn a_generic_fk_that_is_not_a_ref_is_refused() {
+        let registry = ObjectTypeRegistry::default();
+        let resolved = ResolvedIds::<u64>::default();
+        let mut body = Map::new();
+        let err = encode_generic_fk(
+            &mut body,
+            "assigned_object",
+            netbox::GenericFkEncoding::Split,
+            &Typed::str("eth0"),
+            &resolved,
+            &registry,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("assigned_object must be a ref"), "{err}");
+
+        let err = encode_generic_fk(
+            &mut body,
+            "a_terminations",
+            netbox::GenericFkEncoding::NestedList,
+            &uid_ref("dcim.interface", 1),
+            &resolved,
+            &registry,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("expected a list of refs"), "{err}");
+    }
+
+    #[test]
+    fn test_encode_generic_fk_null_clears() {
+        // a null generic fk clears: both split components null, the nested field
+        // null, or an empty array for a nested list.
+        let registry = ObjectTypeRegistry::default();
+        let resolved = ResolvedIds::<u64>::default();
+
+        let mut body = Map::new();
+        encode_generic_fk(
+            &mut body,
+            "assigned_object",
+            netbox::GenericFkEncoding::Split,
+            &Typed::Null,
             &resolved,
             &registry,
         )
@@ -2977,8 +2981,7 @@ mod test_normalization {
             &mut body,
             "scope",
             netbox::GenericFkEncoding::Nested,
-            &ref_type,
-            json!(null),
+            &Typed::Null,
             &resolved,
             &registry,
         )
@@ -2990,10 +2993,7 @@ mod test_normalization {
             &mut body,
             "a_terminations",
             netbox::GenericFkEncoding::NestedList,
-            &FieldType::ListRef {
-                target: "dcim.interface".to_string(),
-            },
-            json!(null),
+            &Typed::Null,
             &resolved,
             &registry,
         )
@@ -3012,10 +3012,10 @@ mod test_normalization {
             &mut body,
             "a_terminations",
             netbox::GenericFkEncoding::NestedList,
-            &FieldType::ListRef {
-                target: "dcim.interface".to_string(),
-            },
-            json!([Uid::from_u128(2).to_string(), Uid::from_u128(1).to_string()]),
+            &Typed::List(vec![
+                uid_ref("dcim.interface", 2),
+                uid_ref("dcim.interface", 1),
+            ]),
             &resolved,
             &registry,
         )
@@ -3029,99 +3029,105 @@ mod test_normalization {
         );
     }
 
-    #[test]
-    fn test_decode_generic_fks_nested_list() {
-        // a cable termination read back as `{ object_type, object_id }` resolves
-        // to the interface uid via the recorded mappings.
-        let registry = ObjectTypeRegistry::default();
-        let uid = Uid::from_u128(7);
-        let mappings = mappings_with("dcim.interface", 1, uid);
-        let mut map = Map::new();
-        map.insert(
-            "a_terminations".to_string(),
-            json!([{ "object_type": "dcim.interface", "object_id": 1 }]),
-        );
-        let mut attrs: JsonMap = map.into_iter().collect::<BTreeMap<_, _>>().into();
-        let schema = Schema {
-            types: BTreeMap::new(),
-        };
-        decode_generic_fks(
-            &mut attrs,
-            &TypeName::new("dcim.cable"),
-            &schema,
-            &registry,
-            &mappings,
-        );
-        assert_eq!(attrs["a_terminations"], json!([uid.to_string()]));
+    /// a schema declaring `dcim.interface` and `dcim.site`, each keyed on `name`.
+    fn generic_targets() -> Schema {
+        let named = json!({ "key": ["name"], "fields": { "name": { "type": "string" } } });
+        schema(json!({ "dcim.interface": named, "dcim.site": named }))
     }
 
     #[test]
-    fn test_decode_generic_fks_split() {
-        // a prefix's split `scope_type` / `scope_id` resolves to the site uid and
+    fn test_take_generic_fks_nested_list() {
+        // a cable termination read back as `{ object_type, object_id }` is a ref
+        // to that interface.
+        let registry = ObjectTypeRegistry::default();
+        let mut attrs = raw(json!({
+            "a_terminations": [{ "object_type": "dcim.interface", "object_id": 1 }]
+        }));
+        let taken = take_generic_fks(
+            &mut attrs,
+            &TypeName::new("dcim.cable"),
+            &generic_targets(),
+            &registry,
+        );
+        assert_eq!(
+            taken,
+            vec![(
+                "a_terminations".to_string(),
+                Typed::List(vec![id_ref("dcim.interface", 1)])
+            )]
+        );
+        assert!(attrs.get("a_terminations").is_none());
+    }
+
+    #[test]
+    fn test_take_generic_fks_split() {
+        // a prefix's split `scope_type` / `scope_id` is a ref to that site, and
         // the wire fields are removed in favor of the `scope` ref.
         let registry = ObjectTypeRegistry::default();
-        let uid = Uid::from_u128(9);
-        let mappings = mappings_with("dcim.site", 3, uid);
-        let mut map = Map::new();
-        map.insert("scope_type".to_string(), json!("dcim.site"));
-        map.insert("scope_id".to_string(), json!(3));
-        let mut attrs: JsonMap = map.into_iter().collect::<BTreeMap<_, _>>().into();
-        let schema = Schema {
-            types: BTreeMap::new(),
-        };
-        decode_generic_fks(
+        let mut attrs = raw(json!({
+            "scope_type": "dcim.site",
+            "scope_id": 3,
+            "scope": { "id": 3, "url": "http://localhost/api/dcim/sites/3/", "name": "FRA1" }
+        }));
+        let taken = take_generic_fks(
             &mut attrs,
             &TypeName::new("ipam.prefix"),
-            &schema,
+            &generic_targets(),
             &registry,
-            &mappings,
         );
-        assert_eq!(attrs["scope"], json!(uid.to_string()));
-        assert!(attrs.get("scope_type").is_none());
-        assert!(attrs.get("scope_id").is_none());
+        assert_eq!(taken, vec![("scope".to_string(), id_ref("dcim.site", 3))]);
+        assert!(attrs.is_empty());
+    }
+
+    #[test]
+    fn a_generic_fk_to_a_type_the_schema_does_not_declare_is_dropped() {
+        let registry = ObjectTypeRegistry::default();
+        let mut attrs = raw(json!({
+            "scope_type": "dcim.region",
+            "scope_id": 3,
+            "scope": { "id": 3, "url": "http://localhost/api/dcim/regions/3/" }
+        }));
+        let taken = take_generic_fks(
+            &mut attrs,
+            &TypeName::new("ipam.prefix"),
+            &generic_targets(),
+            &registry,
+        );
+        assert!(taken.is_empty());
+        // nothing of it is left to be read as an ordinary field.
+        assert!(attrs.is_empty());
+
+        // in a list, only the entries of undeclared types go.
+        let mut attrs = raw(json!({
+            "a_terminations": [
+                { "object_type": "dcim.interface", "object_id": 1 },
+                { "object_type": "circuits.circuittermination", "object_id": 9 }
+            ]
+        }));
+        let taken = take_generic_fks(
+            &mut attrs,
+            &TypeName::new("dcim.cable"),
+            &generic_targets(),
+            &registry,
+        );
+        assert_eq!(
+            taken,
+            vec![(
+                "a_terminations".to_string(),
+                Typed::List(vec![id_ref("dcim.interface", 1)])
+            )]
+        );
     }
 
     #[test]
     fn test_query_from_key() {
-        let mut key_fields = BTreeMap::new();
-        key_fields.insert(
-            "name".to_string(),
-            FieldSchema {
-                r#type: alembic_core::FieldType::String,
-                required: true,
-                nullable: false,
-                description: None,
-                format: None,
-                pattern: None,
-            },
-        );
-        key_fields.insert(
-            "site".to_string(),
-            FieldSchema {
-                r#type: alembic_core::FieldType::Ref {
-                    target: "dcim.site".to_string(),
-                },
-                required: true,
-                nullable: false,
-                description: None,
-                format: None,
-                pattern: None,
-            },
-        );
-        let type_schema = TypeSchema {
-            key: key_fields,
-            fields: BTreeMap::new(),
-        };
-
-        let site_uid = Uid::from_u128(1);
-        let mut key_map = BTreeMap::new();
-        key_map.insert("name".to_string(), json!("leaf01"));
-        key_map.insert("site".to_string(), json!(site_uid.to_string()));
-        let key = Key::from(key_map);
-
+        let key = Key(Fields::from([
+            ("name".to_string(), Typed::str("leaf01")),
+            ("site".to_string(), uid_ref("dcim.site", 1)),
+        ]));
         let resolved = resolved_ids(&[("dcim.site", 1, 5)]);
 
-        let query = query_from_key(&type_schema, &key, &resolved).unwrap();
+        let query = query_from_key(&key, &resolved).unwrap();
         let json = serde_json::to_value(&query).unwrap();
         let pairs = json.as_array().unwrap();
         assert_eq!(pairs.len(), 2);

@@ -419,8 +419,8 @@ fn run_manage_loaddata(runner: &dyn Runner, output_dir: &Path, python: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alembic_core::{FieldSchema, FieldType, Key, Object, Schema, TypeName, TypeSchema};
-    use serde_json::{json, Value};
+    use alembic_core::{FieldSchema, FieldType, Object, Schema, TypeName, TypeSchema};
+    use serde_json::json;
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use tempfile::tempdir;
@@ -483,8 +483,11 @@ mod tests {
         types.insert(
             "dcim.site".to_string(),
             TypeSchema {
-                key: BTreeMap::from([("slug".to_string(), field(FieldType::Slug))]),
-                fields: BTreeMap::from([("name".to_string(), field(FieldType::String))]),
+                key: vec!["slug".to_string()],
+                fields: BTreeMap::from([
+                    ("slug".to_string(), field(FieldType::Slug)),
+                    ("name".to_string(), field(FieldType::String)),
+                ]),
             },
         );
         Inventory {
@@ -498,11 +501,10 @@ mod tests {
         Object::new(
             uuid::Uuid::from_u128(1),
             TypeName::new("dcim.site"),
-            Key::from(BTreeMap::from([(
-                "slug".to_string(),
-                Value::String("fra1".to_string()),
-            )])),
-            alembic_core::JsonMap::from(BTreeMap::from([("name".to_string(), json!("FRA1"))])),
+            alembic_core::JsonMap::from(BTreeMap::from([
+                ("slug".to_string(), json!("fra1")),
+                ("name".to_string(), json!("FRA1")),
+            ])),
         )
         .unwrap()
     }
