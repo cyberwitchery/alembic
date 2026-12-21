@@ -396,21 +396,15 @@ impl JournalBackend for PostgresJournalBackend {
 mod tests {
     use super::*;
     use crate::journal::Journal;
+    use crate::types::test_node;
     use crate::Op;
-    use alembic_core::Object;
     use uuid::Uuid;
 
     fn create_op(n: u128) -> Op {
         Op::Create {
             uid: Uid::from_u128(n),
             type_name: TypeName::new("test.item"),
-            desired: Object {
-                uid: Uid::from_u128(n),
-                type_name: TypeName::new("test.item"),
-                key: Default::default(),
-                attrs: Default::default(),
-                source: None,
-            },
+            desired: test_node(Uid::from_u128(n), "test.item"),
         }
     }
 

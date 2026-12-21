@@ -12,7 +12,7 @@ pub mod types;
 pub mod yaml;
 
 pub use errors::{http_unavailable, AdapterApplyError};
-pub use external::{ExternalAdapter, ExternalCapabilities, ExternalObject, ExternalRole};
+pub use external::{ExternalAdapter, ExternalCapabilities, ExternalRole};
 pub use state::StateData;
 pub use state_mappings::StateMappings;
 pub use types::{AppliedOp, ApplyReport, BackendId, FieldChange, Op, ProvisionReport, Tense};

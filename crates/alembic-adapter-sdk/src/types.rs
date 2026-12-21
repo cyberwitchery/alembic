@@ -1,36 +1,8 @@
-use alembic_core::{Key, Object, TypeName, Uid};
+pub use alembic_core::BackendId;
+use alembic_core::{Key, Node, TypeName, Uid, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
-
-/// generic backend identifier (integer or string/uuid).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum BackendId {
-    Int(u64),
-    String(String),
-}
-
-impl fmt::Display for BackendId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            BackendId::Int(id) => write!(f, "{}", id),
-            BackendId::String(id) => write!(f, "{}", id),
-        }
-    }
-}
-
-impl From<u64> for BackendId {
-    fn from(id: u64) -> Self {
-        BackendId::Int(id)
-    }
-}
-
-impl From<String> for BackendId {
-    fn from(id: String) -> Self {
-        BackendId::String(id)
-    }
-}
 
 /// plan operation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Hash, Eq)]
@@ -40,13 +12,13 @@ pub enum Op {
     Create {
         uid: Uid,
         type_name: TypeName,
-        desired: Object,
+        desired: Node,
     },
     /// update an existing backend object.
     Update {
         uid: Uid,
         type_name: TypeName,
-        desired: Object,
+        desired: Node,
         changes: Vec<FieldChange>,
         #[serde(skip_serializing_if = "Option::is_none")]
         backend_id: Option<BackendId>,
@@ -59,7 +31,6 @@ pub enum Op {
         #[serde(skip_serializing_if = "Option::is_none")]
         backend_id: Option<BackendId>,
         /// the uids the object references outside its key, which must outlive it.
-        /// a plan written without them orders the delete by its key alone.
         #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
         refs: BTreeSet<Uid>,
     },
@@ -106,12 +77,12 @@ pub(crate) fn stable_json_hash<T: Serialize>(value: &T) -> u64 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Hash, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FieldChange {
-    /// field name within attrs.
+    /// the field that changes.
     pub field: String,
     /// previous value from observed state.
-    pub from: serde_json::Value,
+    pub from: Value,
     /// desired value from the ir.
-    pub to: serde_json::Value,
+    pub to: Value,
 }
 
 /// result for a single applied operation.
@@ -350,9 +321,211 @@ pub enum Tense {
     Would,
 }
 
+/// a node of `type_name` keyed on `name`, holding no fields, for tests that
+/// need an op and nothing of what it writes.
+#[cfg(test)]
+pub(crate) fn test_node(uid: Uid, type_name: &str) -> Node {
+    Node::new(
+        uid,
+        std::sync::Arc::new(alembic_core::Type::new(type_name, ["name"])),
+        Default::default(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alembic_core::{Fields, Ref, Type};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    const SITE: Uid = Uid::from_u128(0x11111111_1111_1111_1111_111111111111);
+    const DEVICE: Uid = Uid::from_u128(0x22222222_2222_2222_2222_222222222222);
+
+    /// a device keyed on `name`, holding one value of each kind an op's wire
+    /// form has to tell apart.
+    fn device() -> Node {
+        let fields: Fields = [
+            ("name".to_string(), Value::str("leaf1")),
+            ("site".to_string(), Value::Ref(Ref::new("dcim.site", SITE))),
+            ("units".to_string(), Value::int(2)),
+            ("weight".to_string(), Value::Float(1.5)),
+        ]
+        .into();
+        Node::new(DEVICE, Arc::new(Type::new("dcim.device", ["name"])), fields)
+    }
+
+    fn device_json() -> serde_json::Value {
+        json!({
+            "uid": "22222222-2222-2222-2222-222222222222",
+            "type": "dcim.device",
+            "key": ["name"],
+            "fields": {
+                "name": {"str": "leaf1"},
+                "site": {"ref": {
+                    "type": "dcim.site",
+                    "id": "11111111-1111-1111-1111-111111111111"
+                }},
+                "units": {"int": 2},
+                "weight": {"float": 1.5}
+            }
+        })
+    }
+
+    /// `op` writes as `wire` and reads back from it unchanged.
+    fn assert_wire(op: &Op, wire: serde_json::Value) {
+        assert_eq!(serde_json::to_value(op).unwrap(), wire);
+        let from_value: Op = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(&from_value, op);
+        // through text, which is how a plan file and the adapter pipe carry it.
+        let from_text: Op = serde_json::from_str(&wire.to_string()).unwrap();
+        assert_eq!(&from_text, op);
+    }
+
+    #[test]
+    fn a_create_is_written_as_its_tagged_node() {
+        let op = Op::Create {
+            uid: DEVICE,
+            type_name: TypeName::new("dcim.device"),
+            desired: device(),
+        };
+        assert_wire(
+            &op,
+            json!({
+                "op": "create",
+                "uid": "22222222-2222-2222-2222-222222222222",
+                "type_name": "dcim.device",
+                "desired": device_json()
+            }),
+        );
+    }
+
+    #[test]
+    fn an_update_is_written_with_tagged_changes() {
+        let op = Op::Update {
+            uid: DEVICE,
+            type_name: TypeName::new("dcim.device"),
+            desired: device(),
+            changes: vec![
+                FieldChange {
+                    field: "units".to_string(),
+                    from: Value::int(1),
+                    to: Value::int(2),
+                },
+                FieldChange {
+                    field: "weight".to_string(),
+                    from: Value::Null,
+                    to: Value::Float(1.5),
+                },
+                FieldChange {
+                    field: "site".to_string(),
+                    from: Value::Ref(Ref::new("dcim.site", DEVICE)),
+                    to: Value::Ref(Ref::new("dcim.site", SITE)),
+                },
+            ],
+            backend_id: Some(BackendId::Int(7)),
+        };
+        assert_wire(
+            &op,
+            json!({
+                "op": "update",
+                "uid": "22222222-2222-2222-2222-222222222222",
+                "type_name": "dcim.device",
+                "desired": device_json(),
+                "changes": [
+                    {"field": "units", "from": {"int": 1}, "to": {"int": 2}},
+                    {"field": "weight", "from": null, "to": {"float": 1.5}},
+                    {
+                        "field": "site",
+                        "from": {"ref": {
+                            "type": "dcim.site",
+                            "id": "22222222-2222-2222-2222-222222222222"
+                        }},
+                        "to": {"ref": {
+                            "type": "dcim.site",
+                            "id": "11111111-1111-1111-1111-111111111111"
+                        }}
+                    }
+                ],
+                "backend_id": 7
+            }),
+        );
+    }
+
+    #[test]
+    fn a_delete_is_written_with_its_tagged_key() {
+        let op = Op::Delete {
+            uid: DEVICE,
+            type_name: TypeName::new("dcim.device"),
+            key: Key([
+                ("name".to_string(), Value::str("leaf1")),
+                ("site".to_string(), Value::Ref(Ref::new("dcim.site", SITE))),
+            ]
+            .into()),
+            backend_id: Some(BackendId::String("abc".to_string())),
+            refs: [SITE].into(),
+        };
+        assert_wire(
+            &op,
+            json!({
+                "op": "delete",
+                "uid": "22222222-2222-2222-2222-222222222222",
+                "type_name": "dcim.device",
+                "key": {
+                    "name": {"str": "leaf1"},
+                    "site": {"ref": {
+                        "type": "dcim.site",
+                        "id": "11111111-1111-1111-1111-111111111111"
+                    }}
+                },
+                "backend_id": "abc",
+                "refs": ["11111111-1111-1111-1111-111111111111"]
+            }),
+        );
+    }
+
+    #[test]
+    fn an_op_keeps_an_int_above_i64_and_a_float_that_looks_whole() {
+        // `Op` is internally tagged, so serde buffers it before the value is
+        // read: a u64 above i64::MAX has to survive the buffer, and `2.0` has
+        // to come back a float under its own tag.
+        let fields: Fields = [
+            ("name".to_string(), Value::str("leaf1")),
+            ("asn".to_string(), Value::Int(u64::MAX.into())),
+            ("weight".to_string(), Value::Float(2.0)),
+        ]
+        .into();
+        let op = Op::Create {
+            uid: DEVICE,
+            type_name: TypeName::new("dcim.device"),
+            desired: Node::new(DEVICE, Arc::new(Type::new("dcim.device", ["name"])), fields),
+        };
+        let text = serde_json::to_string(&op).unwrap();
+        assert!(
+            text.contains(r#""asn":{"int":18446744073709551615}"#),
+            "{text}"
+        );
+        assert!(text.contains(r#""weight":{"float":2.0}"#), "{text}");
+        let back: Op = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, op);
+    }
+
+    #[test]
+    fn an_untagged_value_in_an_op_is_refused() {
+        let err = serde_json::from_value::<Op>(json!({
+            "op": "create",
+            "uid": "22222222-2222-2222-2222-222222222222",
+            "type_name": "dcim.device",
+            "desired": {
+                "uid": "22222222-2222-2222-2222-222222222222",
+                "type": "dcim.device",
+                "key": ["name"],
+                "fields": {"name": "leaf1"}
+            }
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("value tag"), "{err}");
+    }
 
     #[test]
     fn backend_id_serialization() {

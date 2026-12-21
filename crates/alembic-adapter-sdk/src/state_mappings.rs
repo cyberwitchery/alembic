@@ -1,5 +1,4 @@
-use crate::types::BackendId;
-use alembic_core::Uid;
+use alembic_core::{BackendId, Uid};
 use std::collections::BTreeMap;
 
 /// per-type `backend-id -> uid` map for read-side ref normalization.

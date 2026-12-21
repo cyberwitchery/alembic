@@ -2,15 +2,15 @@
 
 use crate::journal::JournalSpec;
 use crate::state::StateData;
-use crate::types::{ApplyReport, BackendId, Op, ProvisionReport};
-use alembic_core::{JsonMap, Key, Schema, TypeName};
+use crate::types::{ApplyReport, Op, ProvisionReport};
+use alembic_core::{Observed, Schema, TypeName};
 use serde::de::{DeserializeOwned, Visitor};
 use serde::{de, Deserialize, Deserializer, Serialize};
 use std::fmt;
 use std::io::{self, BufReader, Read, Write};
 
 /// current external adapter protocol version.
-pub const EXTERNAL_PROTOCOL_VERSION: u8 = 1;
+pub const EXTERNAL_PROTOCOL_VERSION: u8 = 2;
 
 /// request envelope sent to external adapters.
 #[derive(Debug, Serialize, Deserialize)]
@@ -127,22 +127,6 @@ pub struct ExternalCapabilities {
     pub journal: bool,
 }
 
-/// observed object representation for external adapters.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExternalObject {
-    /// object type.
-    pub type_name: TypeName,
-    /// natural key for matching.
-    pub key: Key,
-    /// observed attributes.
-    #[serde(default)]
-    pub attrs: JsonMap,
-    /// backend id when known.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub backend_id: Option<BackendId>,
-}
-
 /// response wrapper for external adapters.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -209,7 +193,7 @@ pub trait ExternalAdapter {
         schema: &Schema,
         types: &[TypeName],
         state: &StateData,
-    ) -> Result<Vec<ExternalObject>, Self::Error> {
+    ) -> Result<Vec<Observed>, Self::Error> {
         let _ = (schema, types, state);
         unimplemented!(
             "this adapter does not implement read; a write-only adapter reports the emitter role"
@@ -480,15 +464,17 @@ macro_rules! alembic_external_main {
 #[cfg(test)]
 mod tests {
     use super::{
-        run_external_adapter, ExternalAdapter, ExternalCapabilities, ExternalEnvelope,
-        ExternalObject, ExternalRequest, ExternalRequestRef, ExternalResponse, ExternalRole,
-        EXTERNAL_PROTOCOL_VERSION,
+        run_external_adapter, struct_fields, ExternalAdapter, ExternalCapabilities,
+        ExternalEnvelope, ExternalEnvelopeRef, ExternalRequest, ExternalRequestRef,
+        ExternalResponse, ExternalRole, EXTERNAL_PROTOCOL_VERSION,
     };
     use crate::apply_retry::{apply_non_delete_with_requested_journal, RetryApplyDriver};
     use crate::journal::{JournalSpec, PostgresTlsMode};
     use crate::state::StateData;
-    use crate::types::{AppliedOp, ApplyReport, BackendId, FieldChange, Op, ProvisionReport};
-    use alembic_core::{Key, Object, Schema, TypeName, TypeSchema, Uid};
+    use crate::types::{
+        test_node, AppliedOp, ApplyReport, BackendId, FieldChange, Op, ProvisionReport,
+    };
+    use alembic_core::{Observed, Schema, Type, TypeName, TypeSchema, Uid};
     use serde_json::json;
     use serde_json::Value;
     use std::cell::RefCell;
@@ -502,11 +488,11 @@ mod tests {
             let err = serde_json::from_str::<T>(json).unwrap_err();
             assert!(err.to_string().contains(typo), "{typo}: {err}");
         }
-        // `attrs` defaults, so a typo would otherwise observe the object with no
-        // attributes and replan every one of them as a change, forever.
-        rejects::<ExternalObject>(
-            r#"{"type_name":"device","key":{"name":"fra1"},"atrs":{"name":"FRA1"}}"#,
-            "atrs",
+        // a typo'd id reads as the object having none, so nothing could ever
+        // bind it and every run would plan it again.
+        rejects::<Observed>(
+            r#"{"type":"device","key":["name"],"fields":{"name":{"str":"fra1"}},"bakcend_id":7}"#,
+            "bakcend_id",
         );
         rejects::<ExternalCapabilities>(r#"{"rol":"adapter"}"#, "rol");
         rejects::<ApplyReport>(r#"{"aplied":[]}"#, "aplied");
@@ -531,10 +517,13 @@ mod tests {
         // a create carries no backend id; one spelled onto it was dropped, and the
         // plan the operator read named a backend object the run never looked at.
         rejects::<Op>(
-            r#"{"op":"create","uid":"11111111-1111-1111-1111-111111111111","type_name":"device","desired":{"uid":"11111111-1111-1111-1111-111111111111","type":"device","key":{},"attrs":{}},"backend_id":"7"}"#,
+            r#"{"op":"create","uid":"11111111-1111-1111-1111-111111111111","type_name":"device","desired":{"uid":"11111111-1111-1111-1111-111111111111","type":"device","key":["name"],"fields":{}},"backend_id":"7"}"#,
             "backend_id",
         );
-        rejects::<FieldChange>(r#"{"field":"tier","form":1,"from":1,"to":2}"#, "form");
+        rejects::<FieldChange>(
+            r#"{"field":"tier","form":{"int":1},"from":{"int":1},"to":{"int":2}}"#,
+            "form",
+        );
     }
 
     #[test]
@@ -655,14 +644,45 @@ mod tests {
     }
 
     #[test]
-    fn external_object_defaults_omitted_attrs() {
-        // a key-only object has nothing to put in attrs, and a non-Rust adapter
-        // answers that by leaving the key out.
-        let object: ExternalObject =
-            serde_json::from_value(json!({"type_name": "dcim.site", "key": {"site": "fra1"}}))
-                .unwrap();
-        assert!(object.attrs.is_empty());
+    fn an_observed_object_may_omit_its_backend_id_but_not_its_fields() {
+        let object: Observed = serde_json::from_value(json!({
+            "type": "dcim.site",
+            "key": ["site"],
+            "fields": {"site": {"str": "fra1"}},
+        }))
+        .unwrap();
         assert!(object.backend_id.is_none());
+        assert_eq!(object.fields["site"].as_str(), Some("fra1"));
+
+        // the key is among the fields, so an object with none has no key.
+        let err = serde_json::from_value::<Observed>(json!({"type": "dcim.site", "key": ["site"]}))
+            .unwrap_err();
+        assert!(err.to_string().contains("fields"), "{err}");
+    }
+
+    #[test]
+    fn a_read_result_is_written_with_backend_id_refs() {
+        // what an adapter's `read` answers: refs name backend ids, values are
+        // tagged, and the type travels as its name and key field names.
+        let wire = json!({
+            "type": "dcim.device",
+            "key": ["name"],
+            "backend_id": 12,
+            "fields": {
+                "name": {"str": "leaf1"},
+                "site": {"ref": {"type": "dcim.site", "id": 3}},
+                "tags": {"list": [{"str": "edge"}]},
+                "units": {"int": 2}
+            }
+        });
+        let object: Observed = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(object.ty.as_ref(), &Type::new("dcim.device", ["name"]));
+        assert_eq!(object.backend_id, Some(BackendId::Int(12)));
+        assert_eq!(
+            object.fields["site"].as_ref().map(|r| &r.id),
+            Some(&BackendId::Int(3))
+        );
+        assert_eq!(serde_json::to_value(&object).unwrap(), wire);
     }
 
     #[derive(Debug, Default)]
@@ -706,14 +726,13 @@ mod tests {
             _schema: &Schema,
             _types: &[TypeName],
             _state: &StateData,
-        ) -> anyhow::Result<Vec<ExternalObject>> {
+        ) -> anyhow::Result<Vec<Observed>> {
             let mut result = vec![];
             for _ in 0..self.x {
-                result.push(ExternalObject {
-                    type_name: TypeName::new(""),
-                    key: Default::default(),
-                    attrs: Default::default(),
+                result.push(Observed {
+                    ty: std::sync::Arc::new(Type::new("", ["name"])),
                     backend_id: None,
+                    fields: Default::default(),
                 })
             }
             Ok(result)
@@ -891,7 +910,7 @@ mod tests {
             _schema: &Schema,
             _types: &[TypeName],
             _state: &StateData,
-        ) -> anyhow::Result<Vec<ExternalObject>> {
+        ) -> anyhow::Result<Vec<Observed>> {
             Ok(Vec::new())
         }
 
@@ -926,13 +945,7 @@ mod tests {
         Op::Create {
             uid: Uid::from_u128(n),
             type_name: TypeName::new("dcim.site"),
-            desired: Object {
-                uid: Uid::from_u128(n),
-                type_name: TypeName::new("dcim.site"),
-                key: Key::default(),
-                attrs: Default::default(),
-                source: None,
-            },
+            desired: test_node(Uid::from_u128(n), "dcim.site"),
         }
     }
 
@@ -1010,7 +1023,7 @@ mod tests {
             _schema: &Schema,
             _types: &[TypeName],
             _state: &StateData,
-        ) -> Result<Vec<ExternalObject>, String> {
+        ) -> Result<Vec<Observed>, String> {
             Ok(Vec::new())
         }
 
@@ -1049,7 +1062,7 @@ mod tests {
             schema: &Schema,
             types: &[TypeName],
             state: &StateData,
-        ) -> Result<Vec<ExternalObject>, String> {
+        ) -> Result<Vec<Observed>, String> {
             self.0.read(schema, types, state)
         }
 
@@ -1261,7 +1274,7 @@ mod tests {
             },
         };
 
-        let response: ExternalResponse<Vec<ExternalObject>> = send_to_test_adapter(&envelope);
+        let response: ExternalResponse<Vec<Observed>> = send_to_test_adapter(&envelope);
         assert!(!response.ok);
 
         let error = response.error.unwrap();
@@ -1283,7 +1296,7 @@ mod tests {
             },
         };
 
-        let response: ExternalResponse<Vec<ExternalObject>> = send_to_test_adapter(&envelope);
+        let response: ExternalResponse<Vec<Observed>> = send_to_test_adapter(&envelope);
         assert!(!response.ok);
         let error = response.error.unwrap();
         assert!(
@@ -1313,7 +1326,7 @@ mod tests {
             _schema: &Schema,
             _types: &[TypeName],
             _state: &StateData,
-        ) -> Result<Vec<ExternalObject>, Self::Error> {
+        ) -> Result<Vec<Observed>, Self::Error> {
             unreachable!()
         }
 
@@ -1342,7 +1355,7 @@ mod tests {
         assert!(!error.contains("missing field"), "{error}");
     }
 
-    fn read_with_setup(setup: Value) -> ExternalResponse<Vec<ExternalObject>> {
+    fn read_with_setup(setup: Value) -> ExternalResponse<Vec<Observed>> {
         send_to_test_adapter(&ExternalEnvelope {
             version: EXTERNAL_PROTOCOL_VERSION,
             setup,
@@ -1438,7 +1451,7 @@ mod tests {
             request,
         };
 
-        let response: ExternalResponse<Vec<ExternalObject>> = send_to_test_adapter(&envelope);
+        let response: ExternalResponse<Vec<Observed>> = send_to_test_adapter(&envelope);
         assert!(response.ok);
         assert_eq!(response.result.unwrap().len(), MAGIC_NUMBER,);
     }
@@ -1527,7 +1540,7 @@ mod tests {
             _schema: &Schema,
             _types: &[TypeName],
             _state: &StateData,
-        ) -> Result<Vec<ExternalObject>, Self::Error> {
+        ) -> Result<Vec<Observed>, Self::Error> {
             unreachable!()
         }
 
@@ -1598,7 +1611,7 @@ mod tests {
             _schema: &Schema,
             _types: &[TypeName],
             _state: &StateData,
-        ) -> Result<Vec<ExternalObject>, Self::Error> {
+        ) -> Result<Vec<Observed>, Self::Error> {
             unreachable!()
         }
 
@@ -1667,7 +1680,7 @@ mod tests {
                 state: Default::default(),
             },
         };
-        let response: ExternalResponse<Vec<ExternalObject>> = send_to_adapter(EmitOnly, &envelope);
+        let response: ExternalResponse<Vec<Observed>> = send_to_adapter(EmitOnly, &envelope);
         assert!(!response.ok);
         assert!(response.result.is_none());
         assert_eq!(
