@@ -309,7 +309,6 @@ mod tests {
     #[derive(Clone, Copy)]
     enum Mode {
         RetryThenOk,
-        AlwaysRetryUid(Uid),
         Fatal,
     }
 
@@ -328,11 +327,8 @@ mod tests {
                 Mode::RetryThenOk if self.attempts == 1 => {
                     Err(anyhow!("missing referenced uid {}", op.uid()))
                 }
-                Mode::AlwaysRetryUid(uid) if op.uid() == uid => {
-                    Err(anyhow!("missing referenced uid {uid}"))
-                }
                 Mode::Fatal => Err(anyhow!("boom")),
-                Mode::AlwaysRetryUid(_) | Mode::RetryThenOk => Ok(AppliedOp {
+                Mode::RetryThenOk => Ok(AppliedOp {
                     uid: op.uid(),
                     type_name: op.type_name().clone(),
                     backend_id: Some(BackendId::Int(1)),
@@ -904,25 +900,23 @@ mod tests {
         ];
         let dir = tempdir().unwrap();
         let journal_path = Journal::stable_file_name(dir.path(), "notice", &ops);
+        let mut driver = ErraticDriver {
+            countdown_to_crash: 2,
+            applied_ops: vec![],
+        };
+        let mut journal = block_on(Journal::load_or_create_with_file(
+            dir.path(),
+            "notice",
+            &ops,
+        ))
+        .unwrap();
 
-        let (err, logged) = crate::test_log::capture(|| {
-            let mut driver = ErraticDriver {
-                countdown_to_crash: 2,
-                applied_ops: vec![],
-            };
-            let mut journal = block_on(Journal::load_or_create_with_file(
-                dir.path(),
-                "notice",
-                &ops,
-            ))
-            .unwrap();
-            block_on(apply_non_delete_with_retries(
-                &ops,
-                Some(&mut journal),
-                &mut driver,
-            ))
-            .expect_err("should fail on the second op")
-        });
+        let err = block_on(apply_non_delete_with_retries(
+            &ops,
+            Some(&mut journal),
+            &mut driver,
+        ))
+        .expect_err("should fail on the second op");
 
         // the error says it, typed so a caller can tell a resumable apply apart, and
         // the op's own failure stays underneath
@@ -948,98 +942,78 @@ mod tests {
             message.contains("planned error"),
             "the cause stays: {message}"
         );
-        assert!(!logged.contains("apply stopped"), "said once: {logged}");
     }
 
     #[test]
-    fn stuck_with_no_progress_reports_the_journal_too() {
+    fn a_failure_before_any_op_applied_is_returned_unchanged() {
         let _guard = journal_guard();
-        // the retry loop exits without an error here, but the adapters turn leftover
-        // pending ops into one, so the user is in the same failed-apply spot.
-        let stuck = Uid::from_u128(2);
-        let ops = vec![create_op(Uid::from_u128(1)), create_op(stuck)];
+        // an unreachable backend fails on the first op: there is no progress to describe.
+        let ops = vec![create_op(Uid::from_u128(1)), create_op(Uid::from_u128(2))];
         let dir = tempdir().unwrap();
+        let mut driver = TestDriver {
+            attempts: 0,
+            mode: Mode::Fatal,
+        };
+        let mut journal =
+            block_on(Journal::load_or_create_with_file(dir.path(), "cold", &ops)).unwrap();
 
-        let (result, logged) = crate::test_log::capture(|| {
-            let mut driver = TestDriver {
-                attempts: 0,
-                mode: Mode::AlwaysRetryUid(stuck),
-            };
-            let mut journal =
-                block_on(Journal::load_or_create_with_file(dir.path(), "stuck", &ops)).unwrap();
-            let (result, _) = block_on(apply_non_delete_with_retries(
-                &ops,
-                Some(&mut journal),
-                &mut driver,
-            ))
-            .unwrap();
-            result
+        let err = block_on(apply_non_delete_with_retries(
+            &ops,
+            Some(&mut journal),
+            &mut driver,
+        ))
+        .expect_err("should fail on the first op");
+
+        assert_eq!(format!("{err:#}"), "boom");
+    }
+
+    #[test]
+    fn a_failed_create_says_so_in_its_error_and_not_in_the_log() {
+        let _guard = journal_guard();
+        let (site, device) = (Uid::from_u128(1), Uid::from_u128(2));
+        let ops = vec![create_op(site), create_op(device)];
+        let dir = tempdir().unwrap();
+        let state = crate::StateStore::new(None, StateData::default())
+            .with_journal_dir(dir.path().to_path_buf());
+
+        let (err, logged) = crate::test_log::capture(|| {
+            let mut driver = RefDriver::new(Some(device));
+            block_on(run_journaled_apply(&state, &ops, &mut driver))
+                .expect_err("should fail on the device")
         });
 
-        assert_eq!(result.pending.len(), 1);
-        assert!(
-            logged.contains("apply stopped after 1 of 2 create/update operations"),
-            "got: {logged}"
-        );
+        assert!(err.to_string().contains("apply stopped"), "got: {err:#}");
+        assert!(!logged.contains("apply stopped"), "said once: {logged}");
     }
 
     #[test]
     fn a_failure_before_any_op_applied_says_nothing_about_the_journal() {
         let _guard = journal_guard();
-        // an unreachable backend fails on the first op: there is no progress to describe.
-        let ops = vec![create_op(Uid::from_u128(1)), create_op(Uid::from_u128(2))];
-        let dir = tempdir().unwrap();
+        // there is no progress to describe, whether the backend refuses the first op or
+        // that op's reference never resolves.
+        let (device, ghost) = (Uid::from_u128(1), Uid::from_u128(2));
+        let ops = vec![create_op_referencing(device, ghost)];
+        for fatal_on in [Some(device), None] {
+            let dir = tempdir().unwrap();
+            let state = crate::StateStore::new(None, StateData::default())
+                .with_journal_dir(dir.path().to_path_buf());
 
-        let logged = crate::test_log::capture(|| {
-            let mut driver = TestDriver {
-                attempts: 0,
-                mode: Mode::Fatal,
-            };
-            let mut journal =
-                block_on(Journal::load_or_create_with_file(dir.path(), "cold", &ops)).unwrap();
-            block_on(apply_non_delete_with_retries(
-                &ops,
-                Some(&mut journal),
-                &mut driver,
-            ))
-            .expect_err("should fail on the first op");
-        })
-        .1;
+            let (err, logged) = crate::test_log::capture(|| {
+                let mut driver = RefDriver::new(fatal_on);
+                block_on(run_journaled_apply(&state, &ops, &mut driver))
+                    .expect_err("should fail on the first op")
+            });
 
-        assert!(!logged.contains("apply stopped"), "got: {logged}");
-    }
-
-    #[tokio::test]
-    async fn a_successful_apply_says_nothing_about_the_journal() {
-        let _guard = journal_guard();
-        let ops = vec![create_op(Uid::from_u128(1))];
-        let dir = tempdir().unwrap();
-
-        let logged = crate::test_log::capture(|| {
-            let mut driver = ErraticDriver {
-                countdown_to_crash: 99999,
-                applied_ops: vec![],
-            };
-            let mut journal =
-                block_on(Journal::load_or_create_with_file(dir.path(), "clean", &ops)).unwrap();
-            let (_, journal) = block_on(apply_non_delete_with_retries(
-                &ops,
-                Some(&mut journal),
-                &mut driver,
-            ))
-            .unwrap();
-            block_on(journal.finish()).unwrap();
-        })
-        .1;
-
-        assert!(!logged.contains("apply stopped"), "got: {logged}");
+            assert!(!err.to_string().contains("apply stopped"), "got: {err:#}");
+            assert!(!logged.contains("apply stopped"), "got: {logged}");
+        }
     }
 
     #[test]
     fn a_successful_journaled_apply_says_nothing_about_the_journal() {
         let _guard = journal_guard();
-        // the same rule through the other entry point: the borrow guard covers the engine's
-        // local journal only, so on the success path the owned one is all that may speak.
+        // the sdk's borrow guard covers its local journal only, so on the success path the
+        // owned one is all that may speak.
         let ops = vec![create_op(Uid::from_u128(1))];
         let dir = tempdir().unwrap();
         let state = crate::StateStore::new(None, StateData::default())
@@ -1108,6 +1082,10 @@ mod tests {
         .1;
 
         assert_eq!(logged.matches("apply stopped").count(), 1, "got: {logged}");
+        assert!(
+            logged.contains("apply stopped after 1 of 2 create/update operations"),
+            "got: {logged}"
+        );
         assert!(!logged.contains("delete phase"), "got: {logged}");
     }
 
@@ -1171,39 +1149,31 @@ mod tests {
     #[test]
     fn a_retry_loop_journal_dropped_without_finish_stays_for_the_re_run() {
         let _guard = journal_guard();
-        // the same caller, its deletes not through: one rule, so the notice and the file
-        // left behind are the ones `apply_journaled` gives an internal adapter.
+        // the same caller, its deletes not through.
         let ops = vec![create_op(Uid::from_u128(1))];
         let dir = tempdir().unwrap();
         let journal_path = Journal::stable_file_name(dir.path(), "external", &ops);
+        let mut driver = ErraticDriver {
+            countdown_to_crash: 99999,
+            applied_ops: vec![],
+        };
+        let mut journal = block_on(Journal::load_or_create_with_file(
+            dir.path(),
+            "external",
+            &ops,
+        ))
+        .unwrap();
 
-        let logged = crate::test_log::capture(|| {
-            let mut driver = ErraticDriver {
-                countdown_to_crash: 99999,
-                applied_ops: vec![],
-            };
-            let mut journal = block_on(Journal::load_or_create_with_file(
-                dir.path(),
-                "external",
+        drop(
+            block_on(apply_non_delete_with_retries(
                 &ops,
+                Some(&mut journal),
+                &mut driver,
             ))
-            .unwrap();
-            drop(
-                block_on(apply_non_delete_with_retries(
-                    &ops,
-                    Some(&mut journal),
-                    &mut driver,
-                ))
-                .unwrap(),
-            );
-        })
-        .1;
+            .unwrap(),
+        );
 
         assert!(journal_path.exists(), "a re-run has to find it");
-        assert!(
-            logged.contains("apply stopped during the delete phase"),
-            "got: {logged}"
-        );
     }
 
     #[tokio::test]
