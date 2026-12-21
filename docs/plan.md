@@ -110,6 +110,7 @@ a plan over the two types of `fixtures/agent/schema.yaml`, written by `plan --al
 
 - `type_name` may be any custom string.
 - `desired` is the object as the tree holds it (`docs/ir.md`, the tree): `key` lists the names of its key fields, and `fields` holds every value, key fields included, each written with its type. a ref names its target type and the target's uid.
+- reading a plan holds every `desired` to the plan's own `schema`: its type is declared and keyed as `key` says, and each value sits under the tag its field's type gives it and passes that type's checks. a plan that does not hold is refused, naming the op (`ops[0]: invalid value for dcim.device.units: expected int, got string`).
 - a delete's `key` holds the deleted object's key fields, and a change's `from` and `to` are values, all written the same way. `from` is what the backend held, read by the field's type; a value its type cannot read is `json`.
 - `changes` is the plan-time diff, for review and drift reporting; apply writes an update's full declared projection, not only the listed changes (`docs/engine.md`, diff rules).
 - creates carry no `backend_id`; on updates and deletes it is optional and may be absent when not known.

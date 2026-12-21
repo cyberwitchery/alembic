@@ -1,0 +1,1 @@
+- **breaking** plan: reading a plan holds each op's `desired` to the plan's schema, so one whose value sits under a tag its field's type does not give it, or fails that type's checks, is refused naming the op (`ops[0]: invalid value for dcim.device.units: expected int, got string`); `alembic-core` gains `validation::check_nodes`

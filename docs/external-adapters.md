@@ -86,7 +86,10 @@ declare, which the sdk keeps as json:
 
 the tag is the value's type, so nothing is read into it from the schema:
 `{ "int": 7 }` under a `string` field is a number, not the string `"7"`. a value
-holding two tags, or a tag outside this list, is an error.
+holding two tags, or a tag outside this list, is an error. so is a read that
+answers a field the schema declares under another tag than its type gives it:
+`{ "str": "7" }` under an `int` field is refused, and a value the type cannot
+read at all goes under `json`. a `ref` may name any type.
 
 what a ref's `id` holds depends on the direction. a [read](#read) answers with the
 id the backend itself holds for the target, and a [write](#write) names the
