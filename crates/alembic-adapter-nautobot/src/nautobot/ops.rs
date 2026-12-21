@@ -12,8 +12,8 @@ use alembic_core::{
     key_string, FieldSchema, FieldType, JsonMap, Key, Schema, TypeName, TypeSchema, Uid,
 };
 use alembic_engine::{
-    apply_non_delete_journaled, build_key_from_schema, describe_missing_refs,
-    query_filters_from_key, resolve_nested_ref_uid, resolve_ref_keyed_identity, Adapter, Emitter,
+    apply_journaled, build_key_from_schema, describe_missing_refs, query_filters_from_key,
+    resolve_nested_ref_uid, resolve_ref_keyed_identity, Adapter, ApplyDriver, Emitter,
     ObservedState, Observer, RawNode, ResolvedIds,
 };
 use anyhow::{anyhow, Context, Result};
@@ -198,7 +198,6 @@ impl Emitter for NautobotAdapter {
     ) -> Result<ApplyReport> {
         let registry: ObjectTypeRegistry = self.client.fetch_object_types().await?;
         let custom_fields_by_type = self.client.fetch_custom_fields().await?;
-        let mut applied = Vec::new();
         let mut resolved = resolved_from_state(state);
 
         for op in ops {
@@ -217,25 +216,16 @@ impl Emitter for NautobotAdapter {
             }
         }
 
-        let mut creates_updates = Vec::new();
-        let mut deletes = Vec::new();
-        for op in ops {
-            match op {
-                Op::Delete { .. } => deletes.push(op.clone()),
-                _ => creates_updates.push(op.clone()),
-            }
-        }
-
-        struct ApplyDriver<'a> {
+        struct Driver<'a> {
             adapter: &'a NautobotAdapter,
-            resolved: &'a mut ResolvedIds<String>,
+            resolved: ResolvedIds<String>,
             registry: &'a ObjectTypeRegistry,
             schema: &'a Schema,
             custom_fields_by_type: &'a BTreeMap<String, BTreeSet<String>>,
         }
 
         #[async_trait]
-        impl RetryApplyDriver for ApplyDriver<'_> {
+        impl RetryApplyDriver for Driver<'_> {
             type Error = anyhow::Error;
 
             async fn apply_non_delete(&mut self, op: &Op) -> Result<AppliedOp> {
@@ -244,7 +234,7 @@ impl Emitter for NautobotAdapter {
                         .adapter
                         .apply_create(
                             op,
-                            self.resolved,
+                            &mut self.resolved,
                             self.registry,
                             self.schema,
                             self.custom_fields_by_type,
@@ -260,7 +250,7 @@ impl Emitter for NautobotAdapter {
                         .adapter
                         .apply_update(
                             op,
-                            self.resolved,
+                            &self.resolved,
                             self.registry,
                             self.schema,
                             self.custom_fields_by_type,
@@ -279,80 +269,61 @@ impl Emitter for NautobotAdapter {
             fn is_retryable(&self, err: &anyhow::Error) -> bool {
                 is_missing_ref_error(err.as_ref())
             }
+        }
 
-            fn resume(&mut self, resumed: &[AppliedOp]) {
-                for op in resumed {
+        #[async_trait]
+        impl ApplyDriver for Driver<'_> {
+            fn record_applied(&mut self, applied: &[AppliedOp]) {
+                for op in applied {
                     if let Some(BackendId::String(id)) = &op.backend_id {
                         self.resolved
                             .insert(op.type_name.as_str(), op.uid, id.clone());
                     }
                 }
             }
-        }
 
-        let mut driver = ApplyDriver {
-            adapter: self,
-            resolved: &mut resolved,
-            registry: &registry,
-            schema,
-            custom_fields_by_type: &custom_fields_by_type,
-        };
-        let (retry_result, previously_applied_count, journal) =
-            apply_non_delete_journaled(state, "nautobot", &creates_updates, &mut driver).await?;
-
-        if !retry_result.pending.is_empty() {
-            let missing = describe_missing_refs(&retry_result.pending, schema, &resolved);
-            return Err(anyhow!("unresolved references: {missing}"));
-        }
-
-        let resumed = retry_result.resumed;
-        for applied_op in retry_result.applied {
-            if let Some(BackendId::String(backend_id)) = &applied_op.backend_id {
-                resolved.insert(
-                    applied_op.type_name.as_str(),
-                    applied_op.uid,
-                    backend_id.clone(),
-                );
+            fn missing_refs(&self, pending: &[Op]) -> String {
+                describe_missing_refs(pending, self.schema, &self.resolved)
             }
-            applied.push(applied_op);
-        }
 
-        for op in deletes {
-            if let Op::Delete {
-                uid,
-                type_name,
-                key,
-                backend_id,
-                ..
-            } = op
-            {
+            async fn apply_delete(&mut self, op: &Op) -> Result<AppliedOp> {
+                let Op::Delete {
+                    uid,
+                    type_name,
+                    key,
+                    backend_id,
+                    ..
+                } = op
+                else {
+                    return Err(anyhow!("expected delete op"));
+                };
+                let info = self
+                    .registry
+                    .info_for(type_name)
+                    .ok_or_else(|| anyhow!("unsupported type {}", type_name))?;
                 let id = if let Some(BackendId::String(id)) = backend_id {
                     id.clone()
-                } else if let Some(id) = resolved.get(type_name.as_str(), &uid) {
+                } else if let Some(id) = self.resolved.get(type_name.as_str(), uid) {
                     id.clone()
                 } else {
-                    let info = registry
-                        .info_for(&type_name)
-                        .ok_or_else(|| anyhow!("unsupported type {}", type_name))?;
-                    let type_schema = schema
+                    let type_schema = self
+                        .schema
                         .types
                         .get(type_name.as_str())
                         .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
-                    self.lookup_backend_id(&type_name, &info, type_schema, &key, &resolved)
+                    self.adapter
+                        .lookup_backend_id(type_name, &info, type_schema, key, &self.resolved)
                         .await
                         .and_then(|found| {
                             found.ok_or_else(|| {
-                                anyhow!("{} not found for key {}", type_name, key_string(&key))
+                                anyhow!("{} not found for key {}", type_name, key_string(key))
                             })
                         })
                         .with_context(|| {
-                            format!("resolve backend id for delete: {}", key_string(&key))
+                            format!("resolve backend id for delete: {}", key_string(key))
                         })?
                 };
-                let info = registry
-                    .info_for(&type_name)
-                    .ok_or_else(|| anyhow!("unsupported type {}", type_name))?;
-                let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
+                let resource: Resource<Value> = self.adapter.client.resource(info.endpoint.clone());
                 match resource.delete(&id).await {
                     Ok(_) => {}
                     Err(err) if is_404_error(&err) => {
@@ -360,25 +331,25 @@ impl Emitter for NautobotAdapter {
                     }
                     Err(err) => return Err(err.into()),
                 }
-                applied.push(AppliedOp {
-                    uid,
+                Ok(AppliedOp {
+                    uid: *uid,
                     type_name: type_name.clone(),
                     backend_id: None,
                     adopted: false,
-                });
+                })
             }
         }
-        journal.finish().await?;
 
-        Ok(ApplyReport {
-            applied,
-            resumed,
-            previously_applied_count,
-            provision: ProvisionReport {
-                created_tags,
-                ..Default::default()
-            },
-        })
+        let mut driver = Driver {
+            adapter: self,
+            resolved,
+            registry: &registry,
+            schema,
+            custom_fields_by_type: &custom_fields_by_type,
+        };
+        let mut report = apply_journaled(state, "nautobot", ops, &mut driver).await?;
+        report.provision.created_tags = created_tags;
+        Ok(report)
     }
 
     async fn ensure_schema(&self, schema: &Schema) -> Result<ProvisionReport> {
