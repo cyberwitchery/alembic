@@ -6,7 +6,7 @@
 //! carry the source object's uid unchanged, a multi-emit declares each emitted
 //! object's uid explicitly, and a group emit keeps value identity, minted from
 //! the rendered target `(type, key)`. only explicitly re-identified objects and
-//! group emits move refs, so the rewrite passes are quiet for the common case.
+//! group emits move refs, so the remap is empty for the common case.
 //!
 //! a rule selects source objects by a type-name pattern with optional field
 //! predicates and emits one or more target objects per match (fan-out), or -- with
@@ -404,7 +404,7 @@ fn key_text(type_schema: Option<&TypeSchema>, fields: &JsonMap) -> String {
 }
 
 /// an emitted object plus whether its uid was derived from its key (the
-/// default), which decides whether the key-ref rewrite pass re-derives it
+/// default), which decides whether `derive_key_uids` re-derives it
 /// after rewiring the key.
 struct Emitted {
     object: Object,
@@ -456,7 +456,7 @@ pub fn compile_map(input: &Inventory, spec: &MapSpec) -> Result<Inventory> {
         schemas: [&spec.schema, &input.schema],
     };
     let mut emitted: Vec<Emitted> = Vec::new();
-    // source uid -> emitted uid, used to re-derive ref values in pass 2.
+    // source uid -> emitted uid: what the join reads each ref through.
     let mut remap: BTreeMap<Uid, Uid> = BTreeMap::new();
     // source objects a non-passthrough rule matched, each with the rule's name
     // and whether it was a single emit. passthrough only covers the rest, so a
@@ -725,7 +725,7 @@ fn emit_objects(
                 remap.insert(source, uid);
             }
         }
-        // only a value-identified uid tracks its key through the rewrite pass:
+        // only a value-identified uid tracks its key through `derive_key_uids`:
         // the group-emit default and the explicit `uid: target`.
         let uid_from_key = match &emit.uid {
             None => remap_source.is_none(),
@@ -1669,7 +1669,63 @@ rules:
         );
     }
 
-    /// a key-ref cycle is an error naming the cycle (see rewrite_key_refs).
+    #[test]
+    fn an_explicit_uid_breaks_a_key_ref_cycle() {
+        let a_src = Uuid::from_u128(1);
+        let b_src = Uuid::from_u128(2);
+        let input = input_inventory(json!([
+            { "uid": a_src.to_string(), "type": "src.thing",
+              "fields": { "peer": b_src.to_string(), "name": "a" } },
+            { "uid": b_src.to_string(), "type": "src.thing",
+              "fields": { "peer": a_src.to_string(), "name": "b" } }
+        ]));
+        let out = compile_map(
+            &input,
+            &spec(
+                r#"
+schema:
+  types:
+    net.thing:
+      key: [peer, name]
+      fields:
+        peer: { type: ref, target: net.thing }
+        name: { type: slug }
+rules:
+  - name: pinned
+    match: "src.thing[fields.name=a]"
+    emit:
+      type: net.thing
+      fields: { peer: "${fields.peer}", name: "${fields.name}" }
+      uid: "${uid}"
+  - name: derived
+    match: "src.thing[fields.name=b]"
+    emit:
+      type: net.thing
+      fields: { peer: "${fields.peer}", name: "${fields.name}" }
+      uid: target
+"#,
+            ),
+        )
+        .unwrap();
+
+        // `a` keeps its uid, so `b` derives from a key that is final, and the
+        // ref `a` holds follows `b` to the uid it derived.
+        let by_name = |name: &str| {
+            out.objects
+                .iter()
+                .find(|object| object.fields.get("name") == Some(&json!(name)))
+                .unwrap()
+        };
+        let (a, b) = (by_name("a"), by_name("b"));
+        assert_eq!(a.uid, a_src);
+        assert_eq!(
+            b.uid,
+            uid_v5("net.thing", &format!(r#"{{"name":"b","peer":"{a_src}"}}"#))
+        );
+        assert_eq!(a.fields.get("peer"), Some(&json!(b.uid.to_string())));
+    }
+
+    /// a key-ref cycle is an error naming the cycle (see derive_key_uids).
     #[test]
     fn key_ref_cycle_is_a_clear_error() {
         let a_src = Uuid::from_u128(1).to_string();

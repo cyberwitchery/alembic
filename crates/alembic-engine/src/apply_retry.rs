@@ -1988,6 +1988,8 @@ mod tests {
         calls: Vec<String>,
         next_id: u64,
         refuse_creates: bool,
+        // a type whose creates fail outright
+        down_for: Option<&'static str>,
         // what `find` answers, or an error when it is to fail
         found: Option<BackendId>,
         find_fails: bool,
@@ -2013,6 +2015,9 @@ mod tests {
                 .push(format!("create {type_name} {}", plain(fields)));
             if self.refuse_creates {
                 return Ok(Created::Conflict(anyhow!("the key is taken")));
+            }
+            if self.down_for == Some(type_name.as_str()) {
+                return Err(anyhow!("the backend went away"));
             }
             self.next_id += 1;
             Ok(Created::New(BackendId::Int(self.next_id)))
@@ -2188,6 +2193,32 @@ mod tests {
                 r#"create dcim.device {"name":"leaf01","site":1}"#,
             ]
         );
+    }
+
+    #[test]
+    fn a_resumed_apply_writes_refs_into_what_the_interrupted_run_created() {
+        let _guard = journal_guard();
+        let dir = tempdir().unwrap();
+        let state = state_binding(&[]).with_journal_dir(dir.path().to_path_buf());
+        let ops = [create(site(1, "FRA1")), create(device(2, "leaf01", 1))];
+
+        // run 1 creates the site as 1, then dies on the device.
+        let mut first = Recorder {
+            down_for: Some("dcim.device"),
+            ..Recorder::default()
+        };
+        write(&state, &ops, &mut first).expect_err("the device fails");
+
+        // run 2 starts cold and state was never saved, so the site's id comes
+        // from the journal alone.
+        let mut second = Recorder::default();
+        let report = write(&state, &ops, &mut second).unwrap();
+
+        assert_eq!(
+            second.calls,
+            [r#"create dcim.device {"name":"leaf01","site":1}"#]
+        );
+        assert_eq!(report.previously_applied_count, Some(1));
     }
 
     #[test]

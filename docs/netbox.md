@@ -47,6 +47,7 @@ which is the version it is validated against. use that pin when reporting a comp
 - keys are used to bootstrap state when no mapping exists.
 - a key is the object's key fields, as netbox returned them when observing.
 - key fields are used as query filters when resolving backend ids for updates/deletes.
+  a delete whose key matches no object has nothing left to delete.
 - key matching uses the canonical JSON form of the key map.
 
 ## custom fields and tags

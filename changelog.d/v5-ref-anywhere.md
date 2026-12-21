@@ -1,0 +1,1 @@
+- inventory, map: a `v5:` mapping names a uid wherever a ref goes, in a rule's emit as in `objects:`, and a malformed one is a validation error, `invalid uid expression in <type>.<field>`

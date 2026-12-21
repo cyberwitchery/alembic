@@ -144,10 +144,10 @@ literal uuid. its type must be in the target `schema`, like any emit's.
 
 two `objects:` entries can reference each other without hand-deriving that uuid:
 on a schema-declared ref field (including `list_ref` and refs nested in
-`list`/`map` fields), the same `{ v5: { type, stable } }` expression is resolved
-to the uid string before the output inventory is validated. a literal uuid
-works too. the interpretation is ref-typed only, so a `json` field whose value
-happens to contain a `v5` key stays ordinary json:
+`list`/`map` fields), the same `{ v5: { type, stable } }` expression names the
+uid it derives, and the output holds that uid. a rule's emit reads it the same
+way, and a literal uuid works too. the interpretation is ref-typed only, so a
+`json` field whose value happens to contain a `v5` key stays ordinary json:
 
 ```yaml
 objects:
@@ -285,10 +285,10 @@ refs stay valid untouched. when an emit declares a different identity, map
 rewrites the references that point at it.
 
 for a 1:1 rule (one emit per matched source), this is automatic: map records
-the source-to-target uid for every re-identified object and rewrites `ref` /
-`list_ref` fields outside the key through that map in a second pass. under the
-inherit default nothing moves and the pass is a no-op; it earns its keep when
-an emit declares a different identity (`uid: target`, a v5 expression).
+the source-to-target uid for every re-identified object, and a ref in the
+output that names a source uid is written as the uid its target became. under
+the inherit default nothing moves; it earns its keep when an emit declares a
+different identity (`uid: target`, a v5 expression).
 
 ## lookups
 
