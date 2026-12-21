@@ -10,8 +10,8 @@ mod version;
 use alembic_adapter_registry::{create_backend, Plugin};
 use alembic_engine::{
     guard_drift_report, guard_unprovisioned_schema, load_inventory, load_inventory_unvalidated,
-    render_plan, run_apply, run_plan, select_ops, DriftReport, InputError, Plan, SchemaPreview,
-    StateLock, StateSettings, StateStore,
+    load_tree, render_plan, run_apply, run_plan, select_ops, DriftReport, InputError, Plan,
+    SchemaPreview, StateLock, StateSettings, StateStore,
 };
 use anyhow::{anyhow, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
@@ -372,7 +372,7 @@ pub(crate) async fn run(
             // is what leaves a report to write.
             let inventory = load_inventory_unvalidated(&file)?;
             let report = alembic_engine::validate(&inventory);
-            let located = report.clone().located(&inventory.objects);
+            let located = report.clone().located(&inventory);
             // written on both outcomes: a ci gate wants an artifact either way,
             // and an absent file would be indistinguishable from a crash.
             if let Some(output) = &output {
@@ -384,7 +384,7 @@ pub(crate) async fn run(
                 println!("ok");
             }
             // the human half stays the loader's own error, verbatim
-            alembic_engine::report_to_result_with_sources(report, &inventory.objects)?;
+            alembic_engine::report_to_result_with_sources(report, &inventory)?;
         }
         Command::Plan {
             file,
@@ -396,7 +396,7 @@ pub(crate) async fn run(
             allow_delete,
             no_adopt,
         } => {
-            let inventory = load_inventory(&file)?;
+            let tree = load_tree(&file)?;
             let plugins = search_for_plugins(&config)?;
             let (backend, backend_identity) =
                 create_backend(&plugins, backend.as_deref(), backend_config)?;
@@ -416,7 +416,7 @@ pub(crate) async fn run(
             }
             let (plan, bootstrap) = run_plan(
                 &backend,
-                &inventory,
+                &tree,
                 &mut state,
                 state_context,
                 should_detect_deletes(allow_delete, report),
@@ -499,26 +499,18 @@ pub(crate) async fn run(
                         backend.emitter()?.preview_schema(&plan.schema).await?,
                     )?;
                 }
-                let ordered = alembic_engine::sort_ops_for_apply(&plan.ops, &plan.schema);
+                let ordered = alembic_engine::sort_ops_for_apply(&plan.ops);
                 let mut approved = Vec::new();
                 for op in ordered {
                     let description = match &op {
                         Op::Create {
                             type_name, desired, ..
-                        } => format!(
-                            "create {} {}",
-                            type_name,
-                            alembic_core::key_string(&desired.key)
-                        ),
+                        } => format!("create {} {}", type_name, desired.key()),
                         Op::Update {
                             type_name, desired, ..
-                        } => format!(
-                            "update {} {}",
-                            type_name,
-                            alembic_core::key_string(&desired.key)
-                        ),
+                        } => format!("update {} {}", type_name, desired.key()),
                         Op::Delete { type_name, key, .. } => {
-                            format!("delete {} {}", type_name, alembic_core::key_string(key))
+                            format!("delete {} {}", type_name, key)
                         }
                     };
                     if confirm(&description)? {
@@ -538,7 +530,7 @@ pub(crate) async fn run(
             };
             let (plan, skipped) = match &only {
                 Some(only) => {
-                    let (selected, skipped) = select_ops(&plan.ops, &plan.schema, only)?;
+                    let (selected, skipped) = select_ops(&plan.ops, only)?;
                     let plan = Plan {
                         ops: selected,
                         summary: None,
@@ -686,9 +678,7 @@ fn print_bootstrap(report: &alembic_engine::BootstrapReport) {
         for adoption in report.adoptions.iter().take(MAX_LISTED) {
             eprintln!(
                 "  {} {} -> backend id {}",
-                adoption.type_name,
-                alembic_core::key_string(&adoption.key),
-                adoption.backend_id
+                adoption.type_name, adoption.key, adoption.backend_id
             );
         }
         if report.adoptions.len() > MAX_LISTED {
@@ -745,7 +735,7 @@ fn apply_adoption_lines(report: &ApplyReport, plan: &Plan) -> Vec<String> {
             .iter()
             .find_map(|op| match op {
                 Op::Create { uid, desired, .. } if *uid == applied.uid => {
-                    Some(alembic_core::key_string(&desired.key))
+                    Some(desired.key().to_string())
                 }
                 _ => None,
             })

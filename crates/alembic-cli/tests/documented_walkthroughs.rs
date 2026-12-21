@@ -64,7 +64,7 @@ fn object<'a>(ir: &'a Value, ty: &str, field: &str, value: &str) -> &'a Value {
         .as_array()
         .expect("ir carries objects")
         .iter()
-        .filter(|o| o["type"] == ty && o["key"][field] == value)
+        .filter(|o| o["type"] == ty && o["fields"][field] == value)
         .collect();
     assert_eq!(
         matches.len(),
@@ -158,8 +158,8 @@ fn example_01_maps_the_neutral_model_to_netbox_names() {
     // identity you authored": eth0, not eth1, under the authored uid.
     let eth0 = object(&ir, "dcim.interface", "name", "eth0");
     let ip = object(&ir, "ipam.ipaddress", "address", "10.0.0.10/24");
-    assert_eq!(ip["attrs"]["assigned_object"], uid(eth0));
-    assert!(ip["attrs"].get("assigned_interface").is_none());
+    assert_eq!(ip["fields"]["assigned_object"], uid(eth0));
+    assert!(ip["fields"].get("assigned_interface").is_none());
     let authored = object(&source, "dcim.interface", "name", "eth0");
     assert_eq!(uid(eth0), uid(authored), "a 1:1 map inherits identity");
 }
@@ -174,7 +174,7 @@ fn case_study_01_stands_one_model_up_into_two_backends() {
 
     // netbox keeps `dcim.site` and renames the ip's assignment.
     let site = object(&netbox, "dcim.site", "slug", "fra1");
-    assert_eq!(site["attrs"]["name"], "Frankfurt DC1");
+    assert_eq!(site["fields"]["name"], "Frankfurt DC1");
     assert_eq!(
         netbox["objects"]
             .as_array()
@@ -186,31 +186,31 @@ fn case_study_01_stands_one_model_up_into_two_backends() {
     );
     let netbox_ip = object(&netbox, "ipam.ipaddress", "address", "10.0.0.10/24");
     let netbox_eth0 = object(&netbox, "dcim.interface", "name", "eth0");
-    assert_eq!(netbox_ip["attrs"]["assigned_object"], uid(netbox_eth0));
+    assert_eq!(netbox_ip["fields"]["assigned_object"], uid(netbox_eth0));
 
     // nautobot keys a location by its human name and points the device at it.
     let location = object(&nautobot, "dcim.location", "name", "Frankfurt DC1");
     let nautobot_device = object(&nautobot, "dcim.device", "name", "leaf01");
-    assert_eq!(nautobot_device["attrs"]["location"], uid(location));
-    assert!(nautobot_device["attrs"].get("site").is_none());
+    assert_eq!(nautobot_device["fields"]["location"], uid(location));
+    assert!(nautobot_device["fields"].get("site").is_none());
     // the location is typed by the one location type the spec declares.
     let location_type = object(&nautobot, "dcim.locationtype", "name", "Site");
-    assert_eq!(location["attrs"]["location_type"], uid(location_type));
+    assert_eq!(location["fields"]["location_type"], uid(location_type));
     // "an ip reaches its interface through a separate
     // `ipam.ipaddresstointerface` object", inside its parent prefix.
     let nautobot_ip = object(&nautobot, "ipam.ipaddress", "address", "10.0.0.10/24");
     let prefix = object(&nautobot, "ipam.prefix", "prefix", "10.0.0.0/24");
-    assert_eq!(nautobot_ip["attrs"]["parent"], uid(prefix));
+    assert_eq!(nautobot_ip["fields"]["parent"], uid(prefix));
     let nautobot_eth0 = object(&nautobot, "dcim.interface", "name", "eth0");
-    assert!(nautobot_ip["attrs"].get("assigned_interface").is_none());
+    assert!(nautobot_ip["fields"].get("assigned_interface").is_none());
     let link = object(
         &nautobot,
         "ipam.ipaddresstointerface",
         "ip_address",
         uid(nautobot_ip),
     );
-    assert_eq!(link["attrs"]["ip_address"], uid(nautobot_ip));
-    assert_eq!(link["attrs"]["interface"], uid(nautobot_eth0));
+    assert_eq!(link["fields"]["ip_address"], uid(nautobot_ip));
+    assert_eq!(link["fields"]["interface"], uid(nautobot_eth0));
     // every type is reshaped, so nothing passes through under a neutral name.
     let nautobot_spec = parse_yaml(&walkthrough_path("eval-fabric-nautobot.yaml"));
     assert_eq!(type_names(&nautobot), type_names(&nautobot_spec));
@@ -223,7 +223,7 @@ fn case_study_01_stands_one_model_up_into_two_backends() {
         prefix,
         nautobot_ip,
     ] {
-        assert_eq!(object["attrs"]["status"], uid(active), "{object:#}");
+        assert_eq!(object["fields"]["status"], uid(active), "{object:#}");
     }
 
     // one source of truth, one identity: every object is the same logical
@@ -248,20 +248,20 @@ fn case_study_02_migrates_nautobot_shaped_ir_into_netbox() {
 
     // "the location's name `Frankfurt DC1` becomes a site with slug `frankfurt-dc1`".
     let site = object(&ir, "dcim.site", "slug", "frankfurt-dc1");
-    assert_eq!(site["attrs"]["name"], "Frankfurt DC1");
-    assert_eq!(site["attrs"]["slug"], "frankfurt-dc1");
+    assert_eq!(site["fields"]["name"], "Frankfurt DC1");
+    assert_eq!(site["fields"]["slug"], "frankfurt-dc1");
 
     // "a reference-valued field becomes the plain value netbox expects", lowered
     // from the status object's name `Active`.
-    assert_eq!(site["attrs"]["status"], "active");
+    assert_eq!(site["fields"]["status"], "active");
     let device = object(&ir, "dcim.device", "name", "leaf01");
-    assert_eq!(device["attrs"]["status"], "active");
-    assert_eq!(device["attrs"]["role"], "leaf");
+    assert_eq!(device["fields"]["status"], "active");
+    assert_eq!(device["fields"]["role"], "leaf");
 
     // "the device's `site` ref points at the site" -- which is the migrated
     // location itself: the translation keeps its identity, slug change and all.
-    assert_eq!(device["attrs"]["site"], uid(site));
-    assert!(device["attrs"].get("location").is_none());
+    assert_eq!(device["fields"]["site"], uid(site));
+    assert!(device["fields"].get("location").is_none());
     let location = object(&source, "dcim.location", "name", "Frankfurt DC1");
     assert_eq!(
         uid(site),

@@ -294,7 +294,7 @@ fn member_corpus() -> String {
     for name in &list_fields {
         for member in &members {
             let mut object = template.clone();
-            object.attrs = BTreeMap::from([
+            object.fields = BTreeMap::from([
                 ("name".to_string(), json!("eth0")),
                 (name.clone(), json!([member])),
             ])

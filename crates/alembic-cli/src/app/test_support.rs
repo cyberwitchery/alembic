@@ -112,10 +112,10 @@ pub(crate) fn write_site_inventory(dir: &Path) -> PathBuf {
 schema:
   types:
     dcim.site:
-      key:
+      key: [site]
+      fields:
         site:
           type: slug
-      fields:
         name:
           type: string
         slug:
@@ -123,9 +123,8 @@ schema:
 objects:
   - uid: "00000000-0000-0000-0000-000000000001"
     type: dcim.site
-    key:
+    fields:
       site: "fra1"
-    attrs:
       name: "FRA1"
       slug: "fra1"
 "#,

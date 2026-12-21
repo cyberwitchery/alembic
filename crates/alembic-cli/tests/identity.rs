@@ -20,7 +20,7 @@ fn write_backend_config(dir: &Path, backend: &str, instance: &str) -> std::path:
     config
 }
 
-const OBSERVED_FRA1: &str = r#"[{"type_name":"dcim.site","key":{"slug":"fra1"},"attrs":{"name":"Frankfurt","slug":"fra1"},"backend_id":7}]"#;
+const OBSERVED_FRA1: &str = r#"[{"type":"dcim.site","backend_id":7,"fields":{"name":{"str":"Frankfurt"},"slug":{"str":"fra1"}}}]"#;
 
 /// a converged brownfield plan still says what it bound: adoption writes
 /// identity memory, so it is never silent, and the scoped state file holds
@@ -251,7 +251,7 @@ fn import_keeps_state_known_identity_across_a_backend_rename() {
     let dir = tempdir().unwrap();
     seed_scoped_state(dir.path(), "site-a");
     // the backend renamed fra1 to fra9 behind alembic's back.
-    let renamed = r#"[{"type_name":"dcim.site","key":{"slug":"fra9"},"attrs":{"name":"Frankfurt","slug":"fra9"},"backend_id":7}]"#;
+    let renamed = r#"[{"type":"dcim.site","backend_id":7,"fields":{"name":{"str":"Frankfurt"},"slug":{"str":"fra9"}}}]"#;
     let backend = observer_backend(dir.path(), renamed);
     let config = write_backend_config(dir.path(), &backend, "site-a");
     let inventory = write_site_inventory(dir.path(), "dcim.site", "fra1");
@@ -272,7 +272,7 @@ fn import_keeps_state_known_identity_across_a_backend_rename() {
     let imported: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&observed).unwrap()).unwrap();
     assert_eq!(imported["objects"][0]["uid"], SITE_UID);
-    assert_eq!(imported["objects"][0]["key"]["slug"], "fra9");
+    assert_eq!(imported["objects"][0]["fields"]["slug"], "fra9");
 
     // --stateless drops the memory: value identity, minted from (type, key).
     let mut command = Command::new(bin_path());

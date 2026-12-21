@@ -23,12 +23,26 @@ fn key_str(raw: &str) -> alembic_core::Key {
         let (field, value) = segment
             .split_once('=')
             .unwrap_or_else(|| panic!("invalid key segment: {segment}"));
-        map.insert(
-            field.to_string(),
-            serde_json::Value::String(value.to_string()),
-        );
+        map.insert(field.to_string(), alembic_core::Value::str(value));
     }
     alembic_core::Key::from(map)
+}
+
+/// a node of `type_name` keyed on `key`, holding `fields`.
+fn node<const N: usize>(
+    type_name: &str,
+    uid: alembic_core::Uid,
+    key: &[&str],
+    fields: [(&str, alembic_core::Value); N],
+) -> alembic_core::Node {
+    alembic_core::Node::new(
+        uid,
+        std::sync::Arc::new(alembic_core::Type::new(type_name, key.iter().copied())),
+        fields
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value))
+            .collect(),
+    )
 }
 
 #[test]
@@ -387,15 +401,12 @@ fn cli_command_definition_is_valid() {
 
 #[test]
 fn located_report_prefers_source_locations() {
-    let mut key = BTreeMap::new();
-    key.insert("site".to_string(), serde_json::json!("fra1"));
-    let key = alembic_core::Key::from(key);
-    let attrs = alembic_core::JsonMap::default();
+    let mut fields = BTreeMap::new();
+    fields.insert("site".to_string(), serde_json::json!("fra1"));
     let object = alembic_core::Object::new(
         uuid::Uuid::from_u128(1),
         alembic_core::TypeName::new("dcim.site"),
-        key,
-        attrs,
+        fields.into(),
     )
     .unwrap()
     .with_source(alembic_core::SourceLocation::file_line(
@@ -408,7 +419,11 @@ fn located_report_prefers_source_locations() {
             uuid::Uuid::from_u128(1),
         )],
     };
-    let located = report.located(&[object]);
+    let located = report.located(&alembic_core::Inventory {
+        schema: alembic_core::Schema::default(),
+        scope: None,
+        objects: vec![object],
+    });
 
     assert_eq!(located.errors.len(), 1);
     let rendered = located.errors[0].to_string();
@@ -421,7 +436,7 @@ fn located_report_prefers_source_locations() {
     );
 }
 
-/// an inventory declaring `dcim.site`, with `attrs` extended by `extra`.
+/// an inventory declaring `dcim.site`, with `fields` extended by `extra`.
 fn validate_fixture(dir: &Path, extra: &str) -> PathBuf {
     let inventory = dir.join("inventory.yaml");
     std::fs::write(
@@ -430,18 +445,17 @@ fn validate_fixture(dir: &Path, extra: &str) -> PathBuf {
             r#"schema:
   types:
     dcim.site:
-      key:
+      key: [site]
+      fields:
         site:
           type: slug
-      fields:
         name:
           type: string
 objects:
   - uid: "00000000-0000-0000-0000-000000000001"
     type: dcim.site
-    key:
+    fields:
       site: "fra1"
-    attrs:
       name: "FRA1"
 {extra}"#
         ),
@@ -479,7 +493,7 @@ async fn run_validate_writes_the_located_errors_and_still_fails() {
     assert_eq!(report.errors.len(), 1);
     assert_eq!(
         report.errors[0].error,
-        alembic_core::ValidationError::ExtraAttrField {
+        alembic_core::ValidationError::ExtraField {
             type_name: "dcim.site".to_string(),
             field: "bogus".to_string(),
         }
@@ -593,10 +607,10 @@ async fn run_plan_and_apply_missing_credentials_errors() {
         r#"schema:
   types:
     dcim.site:
-      key:
+      key: [site]
+      fields:
         site:
           type: slug
-      fields:
         name:
           type: string
         slug:
@@ -604,9 +618,8 @@ async fn run_plan_and_apply_missing_credentials_errors() {
 objects:
   - uid: "00000000-0000-0000-0000-000000000001"
     type: dcim.site
-    key:
+    fields:
       site: "fra1"
-    attrs:
       name: "FRA1"
       slug: "fra1"
 "#,
@@ -712,29 +725,24 @@ fn generic_apply_fixture(dir: &Path, base_url: &str) -> (PathBuf, PathBuf) {
         r#"
 types:
   dcim.site:
-    key:
-      name:
-        type: string
+    key: [name]
     fields:
       name:
         type: string
 "#,
     )
     .unwrap();
-    let mut attrs = BTreeMap::new();
-    attrs.insert("name".to_string(), serde_json::json!("fra1"));
     let plan = Plan {
         schema,
         ops: vec![Op::Create {
             uid: uuid::Uuid::from_u128(1),
             type_name: alembic_core::TypeName::new("dcim.site"),
-            desired: alembic_core::Object {
-                uid: uuid::Uuid::from_u128(1),
-                type_name: alembic_core::TypeName::new("dcim.site"),
-                key: key_str("name=fra1"),
-                attrs: attrs.into(),
-                source: None,
-            },
+            desired: node(
+                "dcim.site",
+                uuid::Uuid::from_u128(1),
+                &["name"],
+                [("name", alembic_core::Value::str("fra1"))],
+            ),
         }],
         summary: None,
         schema_preview: None,
@@ -774,18 +782,18 @@ async fn run_apply_refuses_a_plan_the_backend_moved_away_from() {
         then.status(201).json_body(serde_json::json!({"id": 7}));
     });
     let schema: alembic_core::Schema = alembic_engine::yaml::from_str(
-        "types:\n  dcim.site:\n    key:\n      name: {type: string}\n    fields:\n      description: {type: string}\n",
+        "types:\n  dcim.site:\n    key: [name]\n    fields:\n      name: {type: string}\n      description: {type: string}\n",
     )
     .unwrap();
-    let mut attrs = BTreeMap::new();
-    attrs.insert("description".to_string(), serde_json::json!("planned"));
-    let site = alembic_core::Object {
-        uid: uuid::Uuid::from_u128(1),
-        type_name: alembic_core::TypeName::new("dcim.site"),
-        key: key_str("name=fra1"),
-        attrs: attrs.into(),
-        source: None,
-    };
+    let site = node(
+        "dcim.site",
+        uuid::Uuid::from_u128(1),
+        &["name"],
+        [
+            ("name", alembic_core::Value::str("fra1")),
+            ("description", alembic_core::Value::str("planned")),
+        ],
+    );
     let plan_path = dir.path().join("plan.json");
     write_plan(
         &plan_path,
@@ -793,7 +801,7 @@ async fn run_apply_refuses_a_plan_the_backend_moved_away_from() {
             schema,
             ops: vec![Op::Create {
                 uid: site.uid,
-                type_name: site.type_name.clone(),
+                type_name: site.type_name().clone(),
                 desired: site,
             }],
             summary: None,
@@ -937,16 +945,12 @@ fn generic_resume_fixture(dir: &Path, base_url: &str) -> (PathBuf, PathBuf) {
         r#"
 types:
   dcim.site:
-    key:
-      name:
-        type: string
+    key: [name]
     fields:
       name:
         type: string
   dcim.device:
-    key:
-      name:
-        type: string
+    key: [name]
     fields:
       name:
         type: string
@@ -958,35 +962,34 @@ types:
     .unwrap();
     let site_uid = uuid::Uuid::from_u128(1);
     let device_uid = uuid::Uuid::from_u128(2);
-    let mut site_attrs = BTreeMap::new();
-    site_attrs.insert("name".to_string(), serde_json::json!("fra1"));
-    let mut device_attrs = BTreeMap::new();
-    device_attrs.insert("name".to_string(), serde_json::json!("edge1"));
-    device_attrs.insert("site".to_string(), serde_json::json!(site_uid.to_string()));
     let plan = Plan {
         schema,
         ops: vec![
             Op::Create {
                 uid: site_uid,
                 type_name: alembic_core::TypeName::new("dcim.site"),
-                desired: alembic_core::Object {
-                    uid: site_uid,
-                    type_name: alembic_core::TypeName::new("dcim.site"),
-                    key: key_str("name=fra1"),
-                    attrs: site_attrs.into(),
-                    source: None,
-                },
+                desired: node(
+                    "dcim.site",
+                    site_uid,
+                    &["name"],
+                    [("name", alembic_core::Value::str("fra1"))],
+                ),
             },
             Op::Create {
                 uid: device_uid,
                 type_name: alembic_core::TypeName::new("dcim.device"),
-                desired: alembic_core::Object {
-                    uid: device_uid,
-                    type_name: alembic_core::TypeName::new("dcim.device"),
-                    key: key_str("name=edge1"),
-                    attrs: device_attrs.into(),
-                    source: None,
-                },
+                desired: node(
+                    "dcim.device",
+                    device_uid,
+                    &["name"],
+                    [
+                        ("name", alembic_core::Value::str("edge1")),
+                        (
+                            "site",
+                            alembic_core::Value::Ref(alembic_core::Ref::new("dcim.site", site_uid)),
+                        ),
+                    ],
+                ),
             },
         ],
         summary: None,
@@ -1418,18 +1421,14 @@ fn write_device_inventory(path: &Path) {
 schema:
   types:
     dcim.device:
-      key:
-        name:
-          type: string
+      key: [name]
       fields:
         name:
           type: string
 objects:
   - uid: "00000000-0000-0000-0000-000000000001"
     type: dcim.device
-    key:
-      name: "leaf01"
-    attrs:
+    fields:
       name: "leaf01"
 "#,
     )
@@ -1465,18 +1464,14 @@ async fn run_plan_report_writes_the_drift_report_to_output() {
 schema:
   types:
     dcim.device:
-      key:
-        name:
-          type: string
+      key: [name]
       fields:
         name:
           type: string
 objects:
   - uid: "00000000-0000-0000-0000-000000000002"
     type: dcim.device
-    key:
-      name: "leaf02"
-    attrs:
+    fields:
       name: "leaf02"
 "#,
     )
@@ -1555,9 +1550,7 @@ async fn run_plan_report_carries_the_schema_preview_into_the_drift_report() {
 schema:
   types:
     dcim.device:
-      key:
-        name:
-          type: string
+      key: [name]
       fields:
         name:
           type: string
@@ -1566,9 +1559,7 @@ schema:
 objects:
   - uid: "00000000-0000-0000-0000-000000000002"
     type: dcim.device
-    key:
-      name: "leaf02"
-    attrs:
+    fields:
       name: "leaf02"
       asset_tag: "AT-2"
 "#,
@@ -1917,28 +1908,28 @@ async fn run_plan_and_import_an_external_adapter_declaring_observer() {
 }
 
 fn write_ref_chain_inventory(dir: &Path) -> PathBuf {
+    write_chain_inventory(dir, "[site, name]")
+}
+
+/// a site, a device on it and an interface on the device, with the device
+/// keyed on `device_key`.
+fn write_chain_inventory(dir: &Path, device_key: &str) -> PathBuf {
     let inventory = dir.join("chain.yaml");
     std::fs::write(
         &inventory,
-        r#"
+        format!(
+            r#"
 schema:
   types:
     dcim.site:
-      key:
-        slug:
-          type: slug
+      key: [slug]
       fields:
         slug:
           type: slug
         name:
           type: string
     dcim.device:
-      key:
-        site:
-          type: ref
-          target: dcim.site
-        name:
-          type: string
+      key: {device_key}
       fields:
         site:
           type: ref
@@ -1946,12 +1937,7 @@ schema:
         name:
           type: string
     dcim.interface:
-      key:
-        device:
-          type: ref
-          target: dcim.device
-        name:
-          type: string
+      key: [device, name]
       fields:
         device:
           type: ref
@@ -1963,28 +1949,21 @@ schema:
 objects:
   - uid: "8c998348-947f-568d-bbb0-efbed3c3f903"
     type: dcim.site
-    key:
-      slug: "fra1"
-    attrs:
+    fields:
       slug: "fra1"
       name: "FRA1"
   - uid: "46a4f856-9778-577f-bb3a-d9c63a59fe56"
     type: dcim.device
-    key:
-      site: "8c998348-947f-568d-bbb0-efbed3c3f903"
-      name: "leaf01"
-    attrs:
+    fields:
       site: "8c998348-947f-568d-bbb0-efbed3c3f903"
       name: "leaf01"
   - uid: "e677c075-7bc8-54b5-ac34-ee71611bc7a1"
     type: dcim.interface
-    key:
+    fields:
       device: "46a4f856-9778-577f-bb3a-d9c63a59fe56"
       name: "eth0"
-    attrs:
-      device: "46a4f856-9778-577f-bb3a-d9c63a59fe56"
-      name: "eth0"
-"#,
+"#
+        ),
     )
     .unwrap();
     inventory
@@ -2039,16 +2018,13 @@ async fn run_plan_adopts_a_backend_whose_keys_hold_refs() {
         plan["ops"]
     );
     let reads = std::fs::read_to_string(&log).unwrap().lines().count();
-    assert_eq!(reads, 1, "the adapter resolves the chain in its own read");
+    assert_eq!(reads, 1, "one read is enough to derive the whole chain");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn run_plan_refuses_an_adapter_that_reports_refs_as_backend_ids() {
-    let dir = tempdir().unwrap();
-    let state_path = dir.path().join(".alembic").join("state.json");
-    let settings = local_state(&state_path);
-
-    let config = dir.path().join("backend.yaml");
+/// the backend config for `raw_ref_adapter`: the chain's device and interface,
+/// with the site the device points at left out of the read.
+fn write_raw_ref_config(dir: &Path) -> PathBuf {
+    let config = dir.join("backend.yaml");
     std::fs::write(
         &config,
         format!(
@@ -2057,6 +2033,16 @@ async fn run_plan_refuses_an_adapter_that_reports_refs_as_backend_ids() {
         ),
     )
     .unwrap();
+    config
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_plan_refuses_a_key_ref_to_an_object_the_read_left_out() {
+    let dir = tempdir().unwrap();
+    let state_path = dir.path().join(".alembic").join("state.json");
+    let settings = local_state(&state_path);
+
+    let config = write_raw_ref_config(dir.path());
     let inventory = write_ref_chain_inventory(dir.path());
     let out = dir.path().join("plan.json");
 
@@ -2079,8 +2065,8 @@ async fn run_plan_refuses_an_adapter_that_reports_refs_as_backend_ids() {
     .await;
 
     let error = match planned {
-        // the backend holds all three objects, so a plan here is a plan of
-        // creates that duplicate them.
+        // the backend holds the device and the interface, so a plan here is a
+        // plan of creates that duplicate them.
         Ok(_) => panic!(
             "the plan was taken: {}",
             std::fs::read_to_string(&out).unwrap_or_default()
@@ -2088,14 +2074,97 @@ async fn run_plan_refuses_an_adapter_that_reports_refs_as_backend_ids() {
         Err(err) => format!("{err:#}"),
     };
     assert!(
-        error.contains("dcim.device.key.site -> dcim.site 1"),
+        error.contains("alembic cannot identify every object the read returned"),
         "{error}"
     );
-    assert!(
-        error.contains("dcim.interface.key.device -> dcim.device 2"),
-        "{error}"
-    );
+    assert!(error.contains("dcim.device.site -> dcim.site 1"), "{error}");
     assert!(error.contains("docs/external-adapters.md"), "{error}");
+}
+
+/// the same read, with `site` outside the device's key: the device is still
+/// identified, so plan takes the read and shows the ref as a change, and only
+/// import, which has to write the ref down, refuses.
+#[tokio::test(flavor = "multi_thread")]
+async fn run_plan_takes_a_ref_outside_the_key_to_an_object_the_read_left_out() {
+    let dir = tempdir().unwrap();
+    let state_path = dir.path().join(".alembic").join("state.json");
+    let settings = local_state(&state_path);
+
+    let config = write_raw_ref_config(dir.path());
+    let inventory = write_chain_inventory(dir.path(), "[name]");
+    let out = dir.path().join("plan.json");
+
+    let planned = run(
+        argv(&[
+            &"plan",
+            &"-f",
+            &inventory,
+            &"-o",
+            &out,
+            &"--backend",
+            &"external",
+            &"--backend-config",
+            &config,
+        ]),
+        config_in(dir.path()),
+        &settings,
+        dir.path(),
+    )
+    .await;
+    assert_eq!(planned.expect("the read plans"), ExitCode::SUCCESS);
+
+    let plan: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    let ops: Vec<(&str, &str)> = plan["ops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|op| {
+            (
+                op["op"].as_str().unwrap(),
+                op["type_name"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    // the site is not on the backend; the device and the interface are, adopted
+    // by key, and the device's site is the one field that differs.
+    assert_eq!(
+        ops,
+        [("update", "dcim.device"), ("create", "dcim.site")],
+        "{}",
+        plan["ops"]
+    );
+    let update = &plan["ops"][0];
+    assert_eq!(
+        update["changes"],
+        serde_json::json!([{
+            "field": "site",
+            "from": { "json": 1 },
+            "to": { "ref": { "type": "dcim.site", "id": "8c998348-947f-568d-bbb0-efbed3c3f903" } }
+        }]),
+        "{update}"
+    );
+
+    let imported = run(
+        argv(&[
+            &"import",
+            &"-f",
+            &inventory,
+            &"-o",
+            &dir.path().join("observed.json"),
+            &"--backend",
+            &"external",
+            &"--backend-config",
+            &config,
+            &"--stateless",
+        ]),
+        config_in(dir.path()),
+        &settings,
+        dir.path(),
+    )
+    .await;
+    let error = format!("{:#}", imported.expect_err("import refuses the ref"));
+    assert!(error.contains("dcim.device.site -> dcim.site 1"), "{error}");
 }
 
 async fn planned(
@@ -2444,7 +2513,7 @@ case "$req" in
     printf '{"ok":true,"result":{"role":"adapter"}}' ;;
   *'"method":"read"'*)
     if [ -f "$STORE" ]; then
-      printf '{"ok":true,"result":[{"type_name":"dcim.site","key":{"site":"fra1"},"attrs":{"name":"FRA1","slug":"fra1"},"backend_id":"site-1"}]}'
+      printf '{"ok":true,"result":[{"type":"dcim.site","backend_id":"site-1","fields":{"site":{"str":"fra1"},"name":{"str":"FRA1"},"slug":{"str":"fra1"}}}]}'
     else
       printf '{"ok":true,"result":[]}'
     fi ;;
