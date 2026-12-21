@@ -11,6 +11,7 @@ mod endpoint;
 mod extract;
 mod inflect;
 mod input_error;
+mod lift;
 mod loader;
 pub mod mapping;
 mod pipeline;
@@ -18,7 +19,6 @@ mod plan_view;
 mod planner;
 mod predicate;
 mod pretty_printing;
-mod refs;
 mod render;
 mod stale;
 #[cfg(feature = "starlark")]
@@ -31,18 +31,15 @@ mod transform;
 mod types;
 pub use alembic_adapter_sdk::yaml;
 use alembic_adapter_sdk::ApplyReport;
-use alembic_core::{key_string, validate_inventory, Inventory, Object, ValidationReport};
+use alembic_core::{validate_inventory, Inventory, Node, Tree, ValidationReport};
 use anyhow::{Context, Result};
 
 #[cfg(test)]
 mod tests;
 
 pub use adapter_ops::{
-    build_key_from_schema, build_request_body, collect_tag_names, describe_missing_refs,
-    normalize_attrs_refs, query_filters_from_key, resolve_nested_ref_uid,
-    resolve_ref_keyed_identity, resolve_value_for_type, resolved_ids_from_state,
-    resolved_ids_identity, state_mappings_by_id, state_mappings_from_state, RawNode, RefMappings,
-    ResolvedIds,
+    build_request_body, collect_tag_names, describe_missing_refs, query_filters_from_key,
+    resolve_value, resolved_ids_from_state, resolved_ids_identity, ResolvedIds,
 };
 pub use alembic_adapter_sdk::journal::Journal;
 pub use apply_retry::{
@@ -54,10 +51,9 @@ pub use endpoint::normalize_endpoint;
 pub use extract::{import_inventory, ImportReport};
 pub use inflect::pluralize;
 pub use input_error::InputError;
-pub use loader::{load_inventory, load_inventory_unvalidated};
-pub use pipeline::{
-    guard_drift_report, guard_observation, guard_schema_provisioning, guard_unprovisioned_schema,
-};
+pub use lift::{lift, Lifted, UnresolvedCause, UnresolvedRef};
+pub use loader::{load_inventory, load_inventory_unvalidated, load_tree};
+pub use pipeline::{guard_drift_report, guard_schema_provisioning, guard_unprovisioned_schema};
 pub use plan_view::render_plan;
 pub use planner::{select_ops, sort_ops_for_apply};
 pub use pretty_printing::bullet_list;
@@ -66,8 +62,8 @@ pub use state::{BackendIdentity, PostgresTlsMode, StateFile, StateLock, StateSto
 pub use state_location::{load_state, StateLocation, StateSettings};
 pub use transform::{compile_map, eval_map_transform, load_map_spec, MapSpec, TransformsSpec};
 pub use types::{
-    Adapter, Adoption, Backend, BootstrapReport, Effects, Emitter, MatchSummary, ObservedObject,
-    ObservedState, Observer, ParsedPlan, Plan, PlanSummary, SchemaPreview, StateContext,
+    Adapter, Adoption, Backend, BootstrapReport, Effects, Emitter, MatchSummary, Observation,
+    ObservedObject, ObservedState, Observer, Plan, PlanSummary, SchemaPreview, StateContext,
     SupersededBinding,
 };
 
@@ -78,21 +74,47 @@ pub fn validate(inventory: &Inventory) -> ValidationReport {
 
 /// helper to format a validation report into a Result.
 pub fn report_to_result(report: ValidationReport) -> Result<()> {
-    report_to_result_with_sources(report, &[])
+    located_to_result(
+        report
+            .errors
+            .into_iter()
+            .map(alembic_core::LocatedError::new),
+    )
 }
 
-/// helper to format a validation report with source locations into a Result.
-pub fn report_to_result_with_sources(report: ValidationReport, objects: &[Object]) -> Result<()> {
-    if report.is_ok() {
-        return Ok(());
-    }
+/// helper to format a validation report into a Result, each error with the
+/// place its object was written.
+pub fn report_to_result_with_sources(
+    report: ValidationReport,
+    inventory: &Inventory,
+) -> Result<()> {
+    located_to_result(report.with_sources(inventory).into_iter())
+}
 
-    let located_errors = report.with_sources(objects);
+fn located_to_result(errors: impl Iterator<Item = alembic_core::LocatedError>) -> Result<()> {
     let mut message = String::from("validation failed:\n");
-    for error in located_errors {
+    let mut failed = false;
+    for error in errors {
+        failed = true;
         message.push_str(&format!("- {error}\n"));
     }
-    Err(InputError::Invalid(message).into())
+    if failed {
+        Err(InputError::Invalid(message).into())
+    } else {
+        Ok(())
+    }
+}
+
+/// join an inventory with its schema into the tree the engine works on, or
+/// fail with what validation reports.
+pub fn join(inventory: &Inventory) -> Result<Tree> {
+    match Tree::join(inventory) {
+        Ok(tree) => Ok(tree),
+        Err(report) => {
+            report_to_result_with_sources(report, inventory)?;
+            Err(InputError::Invalid("validation failed".to_string()).into())
+        }
+    }
 }
 
 /// observe backend state and produce a deterministic plan, plus the report of
@@ -101,19 +123,26 @@ pub fn report_to_result_with_sources(report: ValidationReport, objects: &[Object
 /// else plans as a create.
 pub async fn build_plan(
     adapter: &(dyn Observer + '_),
-    inventory: &Inventory,
+    tree: &Tree,
     state: &mut StateStore,
     allow_delete: bool,
     adopt_by_key: bool,
 ) -> Result<(Plan, types::BootstrapReport)> {
-    let (observed, bootstrap) =
-        pipeline::observe(adapter, inventory, state, allow_delete, adopt_by_key).await?;
+    let (observed, bootstrap) = pipeline::observe(
+        adapter,
+        tree.schema(),
+        tree.nodes(),
+        state,
+        allow_delete,
+        adopt_by_key,
+    )
+    .await?;
     let mut plan = planner::plan_with_bootstrap(
-        &inventory.objects,
+        tree.nodes(),
         &observed,
         state,
-        &inventory.schema,
-        inventory.scope.as_ref(),
+        tree.schema(),
+        tree.scope(),
         allow_delete,
         adopt_by_key,
         &bootstrap,
@@ -123,16 +152,10 @@ pub async fn build_plan(
 }
 
 /// produce a plan for a write-only backend, which cannot report existing state.
-/// the inventory is validated, then planned against an empty observation, so
+/// the tree is planned against an empty observation, so
 /// every declared object becomes a create (and nothing is updated or deleted).
-pub fn plan_write_only(inventory: &Inventory, state: &StateStore) -> Result<Plan> {
-    report_to_result(validate(inventory))?;
-    planner::plan_whole_creates(
-        &inventory.objects,
-        state,
-        &inventory.schema,
-        inventory.scope.as_ref(),
-    )
+pub fn plan_write_only(tree: &Tree, state: &StateStore) -> Result<Plan> {
+    planner::plan_whole_creates(tree.nodes(), state, tree.schema(), tree.scope())
 }
 
 /// adopt existing backend objects by matching declared keys against an
@@ -143,62 +166,58 @@ pub fn plan_write_only(inventory: &Inventory, state: &StateStore) -> Result<Plan
 /// candidate, never a choice among them.
 pub(crate) fn bootstrap_state_from_observed(
     state: &mut StateStore,
-    desired: &[Object],
+    desired: &[Node],
     observed: &ObservedState,
     adopt_by_key: bool,
 ) -> Result<types::BootstrapReport> {
     let mut report = types::BootstrapReport::default();
     for object in desired {
-        if let Some(backend_id) = state.backend_id(object.type_name.clone(), object.uid) {
+        let type_name = object.type_name();
+        if let Some(backend_id) = state.backend_id(type_name.clone(), object.uid) {
             // the desired set is the only place a superseded uid can be settled
             // with information rather than by uid ordering: it says which uid the
             // object answers to now.
             if let Some(displaced) = state
-                .uid_for_backend_id(&object.type_name, &backend_id)
+                .uid_for_backend_id(type_name, &backend_id)
                 .filter(|uid| *uid != object.uid)
             {
                 report.superseded.push(types::SupersededBinding {
-                    type_name: object.type_name.clone(),
+                    type_name: type_name.clone(),
                     backend_id: backend_id.clone(),
                     superseded: displaced,
                     by: object.uid,
                 });
             }
-            if state.uid_for_backend_id(&object.type_name, &backend_id) != Some(object.uid) {
-                state.set_backend_id(object.type_name.clone(), object.uid, backend_id);
+            if state.uid_for_backend_id(type_name, &backend_id) != Some(object.uid) {
+                state.set_backend_id(type_name.clone(), object.uid, backend_id);
             }
             continue;
         }
         if !adopt_by_key {
             continue;
         }
+        let key = object.key();
         let candidate = observed
-            .unique_by_key(&object.type_name, &key_string(&object.key))
-            .with_context(|| {
-                format!(
-                    "cannot adopt {} {}",
-                    object.type_name,
-                    key_string(&object.key)
-                )
-            })?;
+            .unique_by_key(type_name, &key.to_string())
+            .with_context(|| format!("cannot adopt {type_name} {key}"))?;
         if let Some(obs) = candidate {
             if let Some(backend_id) = &obs.backend_id {
                 if let Some(displaced) = state
-                    .uid_for_backend_id(&object.type_name, backend_id)
+                    .uid_for_backend_id(type_name, backend_id)
                     .filter(|uid| *uid != object.uid)
                 {
                     report.superseded.push(types::SupersededBinding {
-                        type_name: object.type_name.clone(),
+                        type_name: type_name.clone(),
                         backend_id: backend_id.clone(),
                         superseded: displaced,
                         by: object.uid,
                     });
                 }
-                state.set_backend_id(object.type_name.clone(), object.uid, backend_id.clone());
+                state.set_backend_id(type_name.clone(), object.uid, backend_id.clone());
                 report.adoptions.push(types::Adoption {
-                    type_name: object.type_name.clone(),
+                    type_name: type_name.clone(),
                     uid: object.uid,
-                    key: object.key.clone(),
+                    key: key.clone(),
                     backend_id: backend_id.clone(),
                 });
             }
@@ -224,7 +243,7 @@ pub async fn apply_plan(
 /// backend is observed; an error from it ends the run.
 pub async fn run_plan(
     backend: &Backend,
-    inventory: &Inventory,
+    tree: &Tree,
     state: &mut StateStore,
     context: StateContext,
     detect_deletes: bool,
@@ -234,7 +253,7 @@ pub async fn run_plan(
     state.ensure_backend(&context.backend)?;
     let mut schema_preview = None;
     if let Ok(emitter) = backend.emitter() {
-        match emitter.preview_schema(&inventory.schema).await {
+        match emitter.preview_schema(tree.schema()).await {
             Ok(Some(report)) => {
                 on_preview(SchemaPreview::Report(&report))?;
                 schema_preview = Some(report);
@@ -244,14 +263,11 @@ pub async fn run_plan(
         }
     }
     let (mut plan, bootstrap) = match backend {
-        Backend::Emitter(_) => (
-            plan_write_only(inventory, state)?,
-            BootstrapReport::default(),
-        ),
+        Backend::Emitter(_) => (plan_write_only(tree, state)?, BootstrapReport::default()),
         Backend::Observer(_) | Backend::Adapter(_) => {
             build_plan(
                 backend.observer()?,
-                inventory,
+                tree,
                 state,
                 detect_deletes,
                 adopt_by_key,

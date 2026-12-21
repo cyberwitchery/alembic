@@ -178,10 +178,8 @@ impl<D: RetryApplyDriver> AdoptionGate<'_, D> {
             return Ok(applied);
         }
         let key = match op {
-            Op::Create { desired, .. } | Op::Update { desired, .. } => {
-                alembic_core::key_string(&desired.key)
-            }
-            Op::Delete { key, .. } => alembic_core::key_string(key),
+            Op::Create { desired, .. } | Op::Update { desired, .. } => desired.key().to_string(),
+            Op::Delete { key, .. } => key.to_string(),
         };
         Err(RetryApplyError::AdoptionRefused {
             type_name: applied.type_name,
@@ -232,16 +230,15 @@ mod tests {
     };
     use alembic_adapter_sdk::journal::Journal;
     use alembic_adapter_sdk::{AdapterApplyError, AppliedOp, ApplyReport, BackendId, StateData};
-    use alembic_core::{JsonMap, Key, Object, TypeName, Uid};
+    use alembic_core::{Fields, Key, Node, Ref, Type, TypeName, Uid, Value};
     use anyhow::anyhow;
     use anyhow::Result;
     use async_trait::async_trait;
     use futures::executor::block_on;
     use rand::rng;
     use rand::seq::SliceRandom;
-    use serde_json::json;
     use std::collections::BTreeMap;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use tempfile::tempdir;
 
     // the resume notice is a single tracing callsite, and callsite interest is global: a
@@ -251,6 +248,19 @@ mod tests {
 
     fn journal_guard() -> std::sync::MutexGuard<'static, ()> {
         JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// a node of a type without key fields: the loop reads only uid and type.
+    fn node(uid: Uid, type_name: &str, fields: Fields) -> Node {
+        Node::new(
+            uid,
+            Arc::new(Type::new(type_name, Vec::<String>::new())),
+            fields,
+        )
+    }
+
+    fn to(target: &str, uid: Uid) -> Value {
+        Value::Ref(Ref::new(target, uid))
     }
 
     #[test]
@@ -276,23 +286,18 @@ mod tests {
         let present = Uid::from_u128(1);
         let missing = Uid::from_u128(2);
 
-        let attrs = JsonMap::from(BTreeMap::from([
-            ("resolved_ref".to_string(), json!(present.to_string())),
-            (
-                "nested".to_string(),
-                json!({ "list": [missing.to_string()] }),
-            ),
-        ]));
+        let nested = Value::Map(BTreeMap::from([(
+            "list".to_string(),
+            Value::List(vec![to("test.item", missing)]),
+        )]));
+        let fields = Fields::from([
+            ("resolved_ref".to_string(), to("test.item", present)),
+            ("nested".to_string(), nested),
+        ]);
         let op = Op::Create {
             uid: present,
             type_name: TypeName::new("test.item"),
-            desired: Object {
-                uid: present,
-                type_name: TypeName::new("test.item"),
-                key: Key::default(),
-                attrs,
-                source: None,
-            },
+            desired: node(present, "test.item", fields),
         };
 
         let mut resolved = BTreeMap::new();
@@ -307,18 +312,15 @@ mod tests {
     fn describe_missing_refs_reports_unresolved_key_refs() {
         let present = Uid::from_u128(1);
         let missing = Uid::from_u128(3);
-        let mut key = Key::default();
-        key.insert("device".to_string(), json!(missing.to_string()));
+        let fields = Fields::from([("device".to_string(), to("test.item", missing))]);
         let op = Op::Create {
             uid: present,
             type_name: TypeName::new("test.item"),
-            desired: Object {
-                uid: present,
-                type_name: TypeName::new("test.item"),
-                key,
-                attrs: JsonMap::default(),
-                source: None,
-            },
+            desired: Node::new(
+                present,
+                Arc::new(Type::new("test.item", ["device"])),
+                fields,
+            ),
         };
         let resolved: BTreeMap<Uid, BackendId> = BTreeMap::new();
         let described = describe_missing_refs(&[op], &resolved);
@@ -329,13 +331,7 @@ mod tests {
         Op::Create {
             uid,
             type_name: TypeName::new("test.item"),
-            desired: Object {
-                uid,
-                type_name: TypeName::new("test.item"),
-                key: Key::default(),
-                attrs: JsonMap::default(),
-                source: None,
-            },
+            desired: node(uid, "test.item", Fields::new()),
         }
     }
 
@@ -617,10 +613,10 @@ mod tests {
             }
             if let Op::Create { desired, .. } = op {
                 if let Some(referenced) = desired
-                    .attrs
+                    .fields
                     .get("site")
-                    .and_then(|value| value.as_str())
-                    .and_then(|value| value.parse::<Uid>().ok())
+                    .and_then(|value| value.as_ref())
+                    .map(|reference| reference.id)
                 {
                     let id = self
                         .resolved
@@ -713,33 +709,18 @@ mod tests {
         Op::Update {
             uid,
             type_name: TypeName::new("test.item"),
-            desired: Object {
-                uid,
-                type_name: TypeName::new("test.item"),
-                key: Key::default(),
-                attrs: JsonMap::default(),
-                source: None,
-            },
+            desired: node(uid, "test.item", Fields::new()),
             changes: vec![],
             backend_id: Some(BackendId::Int(backend_id)),
         }
     }
 
     fn create_op_referencing(uid: Uid, site: Uid) -> Op {
-        let attrs = JsonMap::from(BTreeMap::from([(
-            "site".to_string(),
-            json!(site.to_string()),
-        )]));
+        let fields = Fields::from([("site".to_string(), to("test.item", site))]);
         Op::Create {
             uid,
             type_name: TypeName::new("test.item"),
-            desired: Object {
-                uid,
-                type_name: TypeName::new("test.item"),
-                key: Key::default(),
-                attrs,
-                source: None,
-            },
+            desired: node(uid, "test.item", fields),
         }
     }
 
@@ -1347,13 +1328,7 @@ mod tests {
         Op::Create {
             uid,
             type_name: TypeName::new(type_name),
-            desired: Object {
-                uid,
-                type_name: TypeName::new(type_name),
-                key: Key::default(),
-                attrs: JsonMap::default(),
-                source: None,
-            },
+            desired: node(uid, type_name, Fields::new()),
         }
     }
 
@@ -1468,13 +1443,7 @@ mod tests {
         let update = Op::Update {
             uid,
             type_name: TypeName::new("a"),
-            desired: Object {
-                uid,
-                type_name: TypeName::new("a"),
-                key: Key::default(),
-                attrs: JsonMap::default(),
-                source: None,
-            },
+            desired: node(uid, "a", Fields::new()),
             changes: vec![],
             backend_id: None,
         };

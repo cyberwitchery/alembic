@@ -8,7 +8,7 @@
 
 use crate::types::Plan;
 use alembic_adapter_sdk::Op;
-use alembic_core::{key_string, Key, TypeName, Uid};
+use alembic_core::{Key, TypeName, Uid};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
@@ -43,11 +43,11 @@ pub fn render_plan(plan: &Plan) -> String {
                     Some((old_type, old_key)) => retype.push(format!(
                         "  {} {} -> {} {}",
                         old_type,
-                        key_string(old_key),
+                        old_key,
                         type_name,
-                        key_string(&desired.key)
+                        desired.key()
                     )),
-                    None => create.push(format!("  {} {}", type_name, key_string(&desired.key))),
+                    None => create.push(format!("  {} {}", type_name, desired.key())),
                 }
             }
             Op::Update {
@@ -56,7 +56,7 @@ pub fn render_plan(plan: &Plan) -> String {
                 changes,
                 ..
             } => {
-                let mut line = format!("  {} {}", type_name, key_string(&desired.key));
+                let mut line = format!("  {} {}", type_name, desired.key());
                 for change in changes {
                     let _ = write!(
                         line,
@@ -74,7 +74,7 @@ pub fn render_plan(plan: &Plan) -> String {
             } => {
                 delete_count += 1;
                 if !retyped.contains_key(uid) {
-                    delete.push(format!("  {} {}", type_name, key_string(key)));
+                    delete.push(format!("  {} {}", type_name, key));
                 }
             }
         }
@@ -151,23 +151,19 @@ mod tests {
     use super::*;
     use crate::types::Plan;
     use alembic_adapter_sdk::FieldChange;
-    use alembic_core::{Object, Schema};
+    use alembic_core::{Fields, Node, Schema, Type, Value};
+    use std::sync::Arc;
 
     fn key(v: &str) -> Key {
-        Key::from(BTreeMap::from([(
-            "name".to_string(),
-            serde_json::Value::String(v.to_string()),
-        )]))
+        Key(Fields::from([("name".to_string(), Value::str(v))]))
     }
 
-    fn object(uid: u128, type_name: &str, k: &str) -> Object {
-        Object::new(
+    fn object(uid: u128, type_name: &str, k: &str) -> Node {
+        Node::new(
             Uid::from_u128(uid),
-            TypeName::new(type_name),
-            key(k),
-            Default::default(),
+            Arc::new(Type::new(type_name, ["name"])),
+            key(k).0,
         )
-        .unwrap()
     }
 
     fn plan_of(ops: Vec<Op>) -> Plan {
@@ -197,8 +193,8 @@ mod tests {
                 desired: object(2, "dcim.interface", "eth0"),
                 changes: vec![FieldChange {
                     field: "type".to_string(),
-                    from: serde_json::json!("access"),
-                    to: serde_json::json!("trunk"),
+                    from: Value::str("access"),
+                    to: Value::str("trunk"),
                 }],
                 backend_id: None,
             },

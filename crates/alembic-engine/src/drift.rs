@@ -10,7 +10,7 @@ use crate::types::{
     Adoption, BootstrapReport, MatchSummary, Plan, StateContext, SupersededBinding,
 };
 use alembic_adapter_sdk::{FieldChange, Op, ProvisionReport};
-use alembic_core::{key_string, Key, TypeName, Uid};
+use alembic_core::{Key, TypeName, Uid};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -101,14 +101,14 @@ impl DriftReport {
                     ..
                 } => report.changed.push(ChangedEntry {
                     type_name: type_name.clone(),
-                    key: desired.key.clone(),
+                    key: desired.key(),
                     changes: changes.clone(),
                 }),
                 Op::Create {
                     type_name, desired, ..
                 } => report.missing.push(DriftEntry {
                     type_name: type_name.clone(),
-                    key: desired.key.clone(),
+                    key: desired.key(),
                 }),
                 Op::Delete { type_name, key, .. } => report.extra.push(DriftEntry {
                     type_name: type_name.clone(),
@@ -170,7 +170,7 @@ impl fmt::Display for DriftReport {
         if !self.changed.is_empty() {
             write!(f, "\n\nchanged (present but diverged):")?;
             for entry in &self.changed {
-                write!(f, "\n  {} {}", entry.type_name, key_string(&entry.key))?;
+                write!(f, "\n  {} {}", entry.type_name, entry.key)?;
                 for change in &entry.changes {
                     write!(
                         f,
@@ -184,14 +184,14 @@ impl fmt::Display for DriftReport {
         if !self.missing.is_empty() {
             write!(f, "\n\nmissing (declared in intent, absent from backend):")?;
             for entry in &self.missing {
-                write!(f, "\n  {} {}", entry.type_name, key_string(&entry.key))?;
+                write!(f, "\n  {} {}", entry.type_name, entry.key)?;
             }
         }
 
         if !self.extra.is_empty() {
             write!(f, "\n\nextra (present in backend, not declared in intent):")?;
             for entry in &self.extra {
-                write!(f, "\n  {} {}", entry.type_name, key_string(&entry.key))?;
+                write!(f, "\n  {} {}", entry.type_name, entry.key)?;
             }
         }
 
@@ -211,32 +211,24 @@ mod tests {
     use super::*;
     use crate::types::Plan;
     use alembic_adapter_sdk::BackendId;
-    use alembic_core::{JsonMap, Key, Object, Schema, TypeName, Uid};
-    use serde_json::json;
+    use alembic_core::{Fields, Key, Node, Schema, Type, TypeName, Uid, Value};
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     fn make_key(slug: &str) -> Key {
-        let mut k = BTreeMap::new();
-        k.insert("slug".to_string(), json!(slug));
-        Key::from(k)
+        Key(Fields::from([("slug".to_string(), Value::str(slug))]))
     }
 
-    fn make_attrs(pairs: &[(&str, serde_json::Value)]) -> JsonMap {
-        let mut m = BTreeMap::new();
-        for (k, v) in pairs {
-            m.insert(k.to_string(), v.clone());
-        }
-        JsonMap::from(m)
-    }
-
-    fn make_object(uid: u128, type_name: &str, slug: &str, attrs: JsonMap) -> Object {
-        Object::new(
+    /// a node keyed by `slug`, named `name`.
+    fn make_object(uid: u128, type_name: &str, slug: &str, name: &str) -> Node {
+        Node::new(
             Uid::from_u128(uid),
-            TypeName::new(type_name),
-            make_key(slug),
-            attrs,
+            Arc::new(Type::new(type_name, ["slug"])),
+            Fields::from([
+                ("slug".to_string(), Value::str(slug)),
+                ("name".to_string(), Value::str(name)),
+            ]),
         )
-        .unwrap()
     }
 
     fn empty_schema() -> Schema {
@@ -262,7 +254,7 @@ mod tests {
         Op::Create {
             uid: Uid::from_u128(uid),
             type_name: TypeName::new(type_name),
-            desired: make_object(uid, type_name, slug, make_attrs(&[("name", json!("X"))])),
+            desired: make_object(uid, type_name, slug, "X"),
         }
     }
 
@@ -270,7 +262,7 @@ mod tests {
         Op::Update {
             uid: Uid::from_u128(uid),
             type_name: TypeName::new(type_name),
-            desired: make_object(uid, type_name, slug, make_attrs(&[("name", json!("new"))])),
+            desired: make_object(uid, type_name, slug, "new"),
             changes,
             backend_id: Some(BackendId::Int(100)),
         }
@@ -289,8 +281,8 @@ mod tests {
     fn name_change() -> FieldChange {
         FieldChange {
             field: "name".to_string(),
-            from: json!("old"),
-            to: json!("new"),
+            from: Value::str("old"),
+            to: Value::str("new"),
         }
     }
 
@@ -337,8 +329,8 @@ mod tests {
         assert_eq!(entry.key, make_key("fra1"));
         assert_eq!(entry.changes.len(), 1);
         assert_eq!(entry.changes[0].field, "name");
-        assert_eq!(entry.changes[0].from, json!("old"));
-        assert_eq!(entry.changes[0].to, json!("new"));
+        assert_eq!(entry.changes[0].from, Value::str("old"));
+        assert_eq!(entry.changes[0].to, Value::str("new"));
     }
 
     #[test]
@@ -433,10 +425,14 @@ mod tests {
         assert_eq!(value["extra"].as_array().unwrap().len(), 1);
         assert_eq!(value["changed"][0]["type_name"], "dcim.site");
         assert_eq!(value["changed"][0]["changes"][0]["field"], "name");
-        assert_eq!(value["changed"][0]["changes"][0]["from"], "old");
-        assert_eq!(value["changed"][0]["changes"][0]["to"], "new");
-        assert_eq!(value["missing"][0]["key"]["slug"], "ams1");
-        assert_eq!(value["extra"][0]["key"]["slug"], "leaf01");
+        // values are written as the tree holds them, each saying what it is.
+        assert_eq!(value["changed"][0]["changes"][0]["from"]["str"], "old");
+        assert_eq!(value["changed"][0]["changes"][0]["to"]["str"], "new");
+        assert_eq!(value["missing"][0]["key"]["slug"]["str"], "ams1");
+        assert_eq!(value["extra"][0]["key"]["slug"]["str"], "leaf01");
+
+        let round: DriftReport = serde_json::from_value(value).unwrap();
+        assert_eq!(round, report);
     }
 
     #[test]

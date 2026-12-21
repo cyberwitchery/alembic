@@ -2,14 +2,12 @@
 
 use crate::state::BackendIdentity;
 use alembic_adapter_sdk::{ApplyReport, BackendId, Op, ProvisionReport};
-use alembic_core::ir::{ParsedSchema, ParsedSchemaExpansionError};
-use alembic_core::{key_string, JsonMap, Key, Schema, TypeName, Uid};
+use alembic_core::{Key, Node, Observed, Schema, TypeName, Uid};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::Path;
 
 /// full plan document.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,35 +31,6 @@ pub struct Plan {
     /// `--no-adopt`), so apply's stale check re-diffs the same way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adopt_by_key: Option<bool>,
-}
-
-/// enables schema key shorthand by reading `ParsedSchema` instead of `Schema`.
-/// this representation is immediately transformed into a regular `Plan` after parsing.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ParsedPlan {
-    pub schema: ParsedSchema,
-    pub ops: Vec<Op>,
-    pub summary: Option<PlanSummary>,
-    #[serde(default)]
-    pub schema_preview: Option<ProvisionReport>,
-    #[serde(default)]
-    pub effects: Option<Effects>,
-    #[serde(default)]
-    pub adopt_by_key: Option<bool>,
-}
-
-impl ParsedPlan {
-    pub fn expanded(self, path: &Path) -> Result<Plan, ParsedSchemaExpansionError> {
-        Ok(Plan {
-            schema: ParsedSchema::expanded(self.schema, path)?,
-            ops: self.ops,
-            summary: self.summary,
-            schema_preview: self.schema_preview,
-            effects: self.effects,
-            adopt_by_key: self.adopt_by_key,
-        })
-    }
 }
 
 /// the kind of effects applying a plan has on its backend.
@@ -135,22 +104,99 @@ impl Plan {
     }
 }
 
-/// observed backend object representation.
+/// what an adapter's read returned: each object as the backend holds it, its
+/// refs naming backend ids. it holds one object per type and backend id; a
+/// read returning one id twice is broken.
+#[derive(Debug, Default, Clone)]
+pub struct Observation {
+    objects: Vec<Observed>,
+    by_backend_id: BTreeMap<(TypeName, BackendId), usize>,
+}
+
+impl Observation {
+    /// insert an object a read returned. refuses a duplicate backend id.
+    pub fn insert(&mut self, object: Observed) -> Result<()> {
+        if let Some(id) = &object.backend_id {
+            let slot = (object.ty.name.clone(), id.clone());
+            if self.by_backend_id.contains_key(&slot) {
+                return Err(anyhow!(
+                    "the read returned backend id {} twice for type {}",
+                    id,
+                    object.ty.name
+                ));
+            }
+            self.by_backend_id.insert(slot, self.objects.len());
+        }
+        self.objects.push(object);
+        Ok(())
+    }
+
+    /// an observation of `objects`, refusing a duplicate backend id.
+    pub fn from_objects(objects: impl IntoIterator<Item = Observed>) -> Result<Self> {
+        let mut observation = Self::default();
+        for object in objects {
+            observation.insert(object)?;
+        }
+        Ok(observation)
+    }
+
+    /// an observation of what an external adapter answered. `schema` keys
+    /// each object of a type it declares: the adapter was handed it and need
+    /// not repeat the key, but may not contradict it.
+    pub fn keyed(schema: &Schema, objects: impl IntoIterator<Item = Observed>) -> Result<Self> {
+        let declared = alembic_core::tree::types(schema);
+        let mut observation = Self::default();
+        for mut object in objects {
+            if let Some(ty) = declared.get(object.ty.name.as_str()) {
+                if !object.ty.key.is_empty() && object.ty.key != ty.key {
+                    return Err(anyhow!(
+                        "the read returned {} keyed on {}, which the schema keys on {}",
+                        ty.name,
+                        object.ty.key.join(", "),
+                        ty.key.join(", ")
+                    ));
+                }
+                object.ty = std::sync::Arc::clone(ty);
+            }
+            observation.insert(object)?;
+        }
+        Ok(observation)
+    }
+
+    /// every object of the read, in insertion order.
+    pub fn objects(&self) -> &[Observed] {
+        &self.objects
+    }
+
+    pub fn len(&self) -> usize {
+        self.objects.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.objects.is_empty()
+    }
+
+    /// where the object a backend id names sits in [`Observation::objects`].
+    pub(crate) fn index_of(&self, type_name: &TypeName, id: &BackendId) -> Option<usize> {
+        self.by_backend_id
+            .get(&(type_name.clone(), id.clone()))
+            .copied()
+    }
+}
+
+/// an observed object in the engine's terms: its refs name uids, and it
+/// answers to one itself, the uid state binds its backend id to or else the
+/// one its key derives.
 #[derive(Debug, Clone)]
 pub struct ObservedObject {
-    /// object type.
-    pub type_name: TypeName,
-    /// human key for matching.
-    pub key: Key,
-    /// observed attrs mapped to ir types.
-    pub attrs: JsonMap,
+    pub node: Node,
     /// backend id when known.
     pub backend_id: Option<BackendId>,
 }
 
-/// the raw observation: everything an adapter's read returned. objects are
-/// held once and indexed uniquely by backend id (a read returning one id twice
-/// is broken) and non-uniquely by natural key. key ambiguity is data here --
+/// an observation lifted into uid space. objects are
+/// held once and indexed uniquely by backend id and non-uniquely by natural
+/// key. key ambiguity is data here --
 /// real backends hold legitimate same-key objects (netbox ships with duplicate
 /// ips allowed) -- and only dereferencing an ambiguous key fails, at the site
 /// that needs it: adoption, key matching, or import.
@@ -165,23 +211,24 @@ impl ObservedState {
     /// insert an observed object. refuses a duplicate backend id; a duplicate
     /// key is recorded, not refused.
     pub fn insert(&mut self, object: ObservedObject) -> Result<()> {
+        let type_name = object.node.type_name().clone();
         if let Some(id) = &object.backend_id {
-            let slot = (object.type_name.clone(), id.clone());
+            let slot = (type_name.clone(), id.clone());
             if self.by_backend_id.contains_key(&slot) {
                 return Err(anyhow!(
                     "ObservedState already contains an object with backend id {} for type {}",
                     id,
-                    object.type_name
+                    type_name
                 ));
             }
         }
         let index = self.objects.len();
         if let Some(id) = &object.backend_id {
             self.by_backend_id
-                .insert((object.type_name.clone(), id.clone()), index);
+                .insert((type_name.clone(), id.clone()), index);
         }
         self.by_key
-            .entry((object.type_name.clone(), key_string(&object.key)))
+            .entry((type_name, object.node.key().to_string()))
             .or_default()
             .push(index);
         self.objects.push(object);
@@ -287,7 +334,7 @@ pub trait Observer: Send + Sync {
         schema: &Schema,
         types: &[TypeName],
         state: &crate::state::StateStore,
-    ) -> anyhow::Result<ObservedState>;
+    ) -> anyhow::Result<Observation>;
 
     /// read only objects already bound in `state`. the engine calls this when
     /// delete detection is disabled and key adoption is either disabled or no
@@ -299,7 +346,7 @@ pub trait Observer: Send + Sync {
         schema: &Schema,
         types: &[TypeName],
         state: &crate::state::StateStore,
-    ) -> anyhow::Result<ObservedState> {
+    ) -> anyhow::Result<Observation> {
         self.read(schema, types, state).await
     }
 }
@@ -432,9 +479,95 @@ impl BootstrapReport {
 
 #[cfg(test)]
 mod tests {
-    use crate::{MatchSummary, ParsedPlan, Plan, PlanSummary};
+    use crate::{MatchSummary, Observation, Plan, PlanSummary};
+    use alembic_adapter_sdk::{BackendId, Op};
+    use alembic_core::{Observed, Schema, Type, Value};
     use serde_json::json;
-    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    fn schema() -> Schema {
+        serde_json::from_value(json!({ "types": { "dcim.device": {
+            "key": ["site", "name"],
+            "fields": {
+                "site": { "type": "ref", "target": "dcim.site" },
+                "name": { "type": "string" },
+            },
+        } } }))
+        .unwrap()
+    }
+
+    /// a device as an adapter answers it, naming `key` as its key fields.
+    fn answered(type_name: &str, key: &[&str], id: u64) -> Observed {
+        Observed {
+            ty: Arc::new(Type::new(type_name, key.iter().copied())),
+            backend_id: Some(BackendId::Int(id)),
+            fields: [("name".to_string(), Value::str("leaf01"))].into(),
+        }
+    }
+
+    #[test]
+    fn keyed_gives_an_object_the_key_its_schema_declares() {
+        let observation = Observation::keyed(
+            &schema(),
+            [
+                // the adapter was handed the schema and left the key out...
+                answered("dcim.device", &[], 1),
+                // ...or repeated it.
+                answered("dcim.device", &["site", "name"], 2),
+            ],
+        )
+        .unwrap();
+        for object in observation.objects() {
+            assert_eq!(object.ty.key, ["site", "name"]);
+        }
+        // one type, held once.
+        assert!(Arc::ptr_eq(
+            &observation.objects()[0].ty,
+            &observation.objects()[1].ty
+        ));
+    }
+
+    #[test]
+    fn keyed_refuses_a_key_that_contradicts_the_schema() {
+        for key in [&["name"][..], &["name", "site"]] {
+            let err = Observation::keyed(&schema(), [answered("dcim.device", key, 1)])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(&format!(
+                    "the read returned dcim.device keyed on {}, which the schema keys on site, name",
+                    key.join(", ")
+                )),
+                "{err}"
+            );
+        }
+    }
+
+    /// a type the schema does not declare is the reader's to refuse; it keeps
+    /// the key it came with.
+    #[test]
+    fn keyed_leaves_an_undeclared_type_as_it_came() {
+        let observation =
+            Observation::keyed(&schema(), [answered("dcim.rack", &["name"], 1)]).unwrap();
+        assert_eq!(observation.objects()[0].ty.key, ["name"]);
+    }
+
+    #[test]
+    fn keyed_refuses_a_backend_id_twice() {
+        let err = Observation::keyed(
+            &schema(),
+            [
+                answered("dcim.device", &[], 1),
+                answered("dcim.device", &[], 1),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("the read returned backend id 1 twice for type dcim.device"),
+            "{err}"
+        );
+    }
 
     #[test]
     fn a_misspelled_schema_preview_key_is_rejected() {
@@ -483,8 +616,8 @@ mod tests {
     }
 
     #[test]
-    fn parse_plan_with_schema_key_shorthand() {
-        let parsed_plan: ParsedPlan = serde_json::from_str(
+    fn a_plan_reads_a_schema_key_as_field_names() {
+        let plan: Plan = serde_json::from_str(
             r#"{"schema":{
             "types":{
                 "dcim.cable": {
@@ -502,16 +635,48 @@ mod tests {
             "summary":{"create":0,"update":0,"delete":0}}"#,
         )
         .unwrap();
-        let plan = ParsedPlan::expanded(parsed_plan, &PathBuf::new()).unwrap();
         assert_eq!(plan.schema.types.len(), 1);
+        assert_eq!(plan.schema.types["dcim.cable"].key, ["label"]);
+    }
+
+    /// a plan's ops hold the tree as it is: each value says what it is, so the
+    /// file reads back without the schema.
+    #[test]
+    fn a_plan_writes_its_ops_tagged_and_reads_them_back() {
+        let raw = json!({
+            "schema": { "types": {} },
+            "ops": [{
+                "op": "create",
+                "uid": "00000000-0000-0000-0000-000000000002",
+                "type_name": "dcim.device",
+                "desired": {
+                    "uid": "00000000-0000-0000-0000-000000000002",
+                    "type": "dcim.device",
+                    "key": ["name"],
+                    "fields": {
+                        "name": { "str": "leaf01" },
+                        "units": { "int": 2 },
+                        "site": { "ref": {
+                            "type": "dcim.site",
+                            "id": "00000000-0000-0000-0000-000000000001",
+                        } },
+                    },
+                },
+            }],
+        });
+        let plan: Plan = serde_json::from_value(raw.clone()).unwrap();
+        let [Op::Create { desired, .. }] = plan.ops.as_slice() else {
+            panic!("expected one create, got {:?}", plan.ops);
+        };
+        assert_eq!(desired.key().to_string(), r#"{"name":"leaf01"}"#);
+        assert_eq!(desired.fields["units"], Value::int(2));
+        let site = desired.refs().next().unwrap();
+        assert_eq!(site.target.as_str(), "dcim.site");
+        assert_eq!(site.id.as_u128(), 1);
         assert_eq!(
-            plan.schema.types["dcim.cable"].key,
-            serde_json::from_value(json!({"label": {
-                "type": "string",
-                "required": false,
-                "nullable": false
-            }}))
-            .unwrap()
+            serde_json::to_value(&plan).unwrap()["ops"],
+            raw["ops"],
+            "the ops are written as they were read"
         );
     }
 }

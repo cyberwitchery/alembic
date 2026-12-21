@@ -1,4 +1,4 @@
-use alembic_core::{uid_v5, Key, Uid};
+use alembic_core::{uid_v5, Uid};
 use anyhow::{anyhow, Result};
 use serde::Deserialize;
 use serde_json::{Map as JsonObject, Value as JsonValue};
@@ -68,40 +68,38 @@ pub(crate) struct RenderCtx<'a> {
 /// case.
 #[derive(Clone, Copy)]
 pub(crate) enum TransformedOutput {
-    /// the transform result keeps its type (`attrs:` templates, where a user
-    /// transform may return a list or dict).
+    /// the transform result keeps its type (fields outside the key, where a
+    /// user transform may return a list or dict).
     Typed,
     /// the transform result is coerced to a string with the scalar rules
-    /// (`key:` templates and everything feeding uid derivation).
+    /// (key fields and everything feeding uid derivation).
     String,
 }
 
-pub(crate) fn render_attrs(
-    attrs: &BTreeMap<String, JsonValue>,
+/// render an emit's `fields:`. a field named in `key` feeds uid derivation, so
+/// it must render and stays scalar; any other field keeps its typed result and
+/// is left out when an optional value is missing.
+pub(crate) fn render_fields(
+    fields: &BTreeMap<String, JsonValue>,
+    key: &[String],
     ctx: &RenderCtx,
-    context: &str,
-) -> Result<JsonObject<String, JsonValue>> {
-    let mut map = JsonObject::new();
-    for (key, value) in attrs {
-        let rendered = render_value(value, ctx, context, false, TransformedOutput::Typed)?;
-        if let Some(value) = rendered {
-            map.insert(key.clone(), value);
+) -> Result<BTreeMap<String, JsonValue>> {
+    let mut map = BTreeMap::new();
+    for (field, value) in fields {
+        let context = format!("fields.{field}");
+        if key.contains(field) {
+            let rendered = render_value(value, ctx, &context, false, TransformedOutput::String)?;
+            let Some(value) = rendered else {
+                return Err(anyhow!("rule {}: missing value for {context}", ctx.rule));
+            };
+            map.insert(field.clone(), value);
+        } else if let Some(value) =
+            render_value(value, ctx, &context, false, TransformedOutput::Typed)?
+        {
+            map.insert(field.clone(), value);
         }
     }
     Ok(map)
-}
-
-pub(crate) fn render_key(key: &BTreeMap<String, JsonValue>, ctx: &RenderCtx) -> Result<Key> {
-    let mut map = BTreeMap::new();
-    for (field, value) in key {
-        let context = format!("key.{field}");
-        let rendered = render_value(value, ctx, &context, false, TransformedOutput::String)?;
-        let Some(value) = rendered else {
-            return Err(anyhow!("rule {}: missing value for {context}", ctx.rule));
-        };
-        map.insert(field.clone(), value);
-    }
-    Ok(Key::from(map))
 }
 
 pub(crate) fn render_value(
@@ -875,8 +873,8 @@ uid:
     fn lone_placeholder_without_transform_preserves_type() {
         for value in [json!(65001), JsonValue::Null, json!(["a", "b"])] {
             let vars = BTreeMap::from([("x".to_string(), value.clone())]);
-            let attrs = BTreeMap::from([("v".to_string(), json!("${x}"))]);
-            let rendered = render_attrs(&attrs, &ctx(&vars), "attrs").unwrap();
+            let fields = BTreeMap::from([("v".to_string(), json!("${x}"))]);
+            let rendered = render_fields(&fields, &[], &ctx(&vars)).unwrap();
             assert_eq!(rendered.get("v"), Some(&value));
         }
     }
@@ -902,7 +900,7 @@ uid:
     }
 
     #[test]
-    fn render_key_rejects_null_and_collection_values() {
+    fn a_key_field_rejects_null_and_collection_values() {
         // a var and a literal reach the scalar check by different paths.
         let cases = [
             (json!("${x}"), JsonValue::Null, "is null"),
@@ -912,8 +910,8 @@ uid:
         ];
         for (value, var, expected) in cases {
             let vars = BTreeMap::from([("x".to_string(), var)]);
-            let key = BTreeMap::from([("k".to_string(), value.clone())]);
-            let err = render_key(&key, &ctx(&vars)).unwrap_err();
+            let fields = BTreeMap::from([("k".to_string(), value.clone())]);
+            let err = render_fields(&fields, &["k".to_string()], &ctx(&vars)).unwrap_err();
             assert!(err.to_string().contains(expected), "{value}: {err:#}");
         }
     }

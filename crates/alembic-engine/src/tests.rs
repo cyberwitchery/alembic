@@ -1,24 +1,38 @@
 use super::*;
 
 /// test-side plumbing: most plan tests care about the plan alone, so this
-/// keeps the call sites on the plan while `build_plan` also reports what
-/// bootstrap wrote. adoption reporting has its own tests.
+/// joins the inventory and keeps the call sites on the plan while
+/// `build_plan` also reports what bootstrap wrote. adoption reporting has its
+/// own tests.
 async fn build_plan(
     adapter: &(dyn Observer + '_),
-    inventory: &alembic_core::Inventory,
+    inventory: &Inventory,
     state: &mut StateStore,
     allow_delete: bool,
 ) -> anyhow::Result<Plan> {
-    crate::build_plan(adapter, inventory, state, allow_delete, true)
+    build_plan_adopting(adapter, inventory, state, allow_delete, true)
         .await
         .map(|(plan, _)| plan)
 }
-use crate::adapter_ops::state_mappings_from_state;
+
+/// `crate::build_plan` over the tree `inventory` joins to.
+async fn build_plan_adopting(
+    adapter: &(dyn Observer + '_),
+    inventory: &Inventory,
+    state: &mut StateStore,
+    allow_delete: bool,
+    adopt_by_key: bool,
+) -> anyhow::Result<(Plan, BootstrapReport)> {
+    let tree = crate::join(inventory)?;
+    crate::build_plan(adapter, &tree, state, allow_delete, adopt_by_key).await
+}
+
 use crate::pipeline::guard_schema_deletes;
 use crate::planner::plan;
 use alembic_adapter_sdk::{AppliedOp, ApplyReport, BackendId, Op, ProvisionReport, StateData};
 use alembic_core::{
-    FieldSchema, FieldType, Inventory, JsonMap, Key, Object, Schema, TypeName, TypeSchema, Uid,
+    FieldSchema, FieldType, Inventory, JsonMap, Key, Object, Observed, Schema, Type, TypeName,
+    TypeSchema, Uid, Value,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,64 +57,93 @@ fn t(name: &str) -> TypeName {
     TypeName::new(name)
 }
 
-fn attrs_map(value: serde_json::Value) -> JsonMap {
+fn fields_map(value: serde_json::Value) -> JsonMap {
     let serde_json::Value::Object(map) = value else {
-        panic!("attrs must be a json object");
+        panic!("fields must be a json object");
     };
     map.into_iter().collect::<BTreeMap<_, _>>().into()
 }
 
+/// `a=x;b=y` as key fields and their string values.
+fn key_pairs(raw: &str) -> Vec<(&str, &str)> {
+    raw.split(';')
+        .map(|segment| {
+            segment
+                .split_once('=')
+                .unwrap_or_else(|| panic!("invalid key segment: {segment}"))
+        })
+        .collect()
+}
+
 fn key_str(raw: &str) -> Key {
-    let mut map = BTreeMap::new();
-    for segment in raw.split(';') {
-        let (field, value) = segment
-            .split_once('=')
-            .unwrap_or_else(|| panic!("invalid key segment: {segment}"));
-        map.insert(
-            field.to_string(),
-            serde_json::Value::String(value.to_string()),
-        );
+    Key(key_pairs(raw)
+        .into_iter()
+        .map(|(field, value)| (field.to_string(), Value::str(value)))
+        .collect())
+}
+
+/// an object as an inventory holds it.
+fn object(uid: Uid, type_name: &str, fields: serde_json::Value) -> Object {
+    Object::new(uid, t(type_name), fields_map(fields)).unwrap()
+}
+
+/// a declared object beside the names of its key fields, for the tests that
+/// infer a schema from their objects.
+#[derive(Clone)]
+struct Declared {
+    object: Object,
+    key: Vec<String>,
+}
+
+/// an object keyed on the fields `key` names (`a=x;b=y`, string values),
+/// holding `rest` beside them.
+fn obj(uid: Uid, type_name: &str, key: &str, rest: serde_json::Value) -> Declared {
+    let mut fields = fields_map(rest);
+    let mut names = Vec::new();
+    for (field, value) in key_pairs(key) {
+        let value = json!(value);
+        if let Some(held) = fields.0.insert(field.to_string(), value.clone()) {
+            assert_eq!(held, value, "{type_name}.{field} is given twice");
+        }
+        names.push(field.to_string());
     }
-    Key::from(map)
+    Declared {
+        object: Object::new(uid, t(type_name), fields).unwrap(),
+        key: names,
+    }
 }
 
-fn obj(uid: Uid, type_name: &str, key: &str, attrs: serde_json::Value) -> Object {
-    Object::new(uid, t(type_name), key_str(key), attrs_map(attrs)).unwrap()
-}
-
-fn inv(objects: Vec<Object>) -> Inventory {
-    let schema = schema_for(&objects);
+fn inv(objects: Vec<Declared>) -> Inventory {
     Inventory {
         scope: None,
-        schema,
-        objects,
+        schema: schema_for(&objects),
+        objects: objects
+            .into_iter()
+            .map(|declared| declared.object)
+            .collect(),
     }
 }
 
-fn schema_for(objects: &[Object]) -> Schema {
+/// the schema `objects` imply: key fields are strings, every other field json.
+fn schema_for(objects: &[Declared]) -> Schema {
     let mut types: BTreeMap<String, TypeSchema> = BTreeMap::new();
-    for object in objects {
+    for declared in objects {
         let entry = types
-            .entry(object.type_name.as_str().to_string())
+            .entry(declared.object.type_name.as_str().to_string())
             .or_insert_with(|| TypeSchema {
-                key: BTreeMap::new(),
+                key: declared.key.clone(),
                 fields: BTreeMap::new(),
             });
-        for field in object.key.keys() {
-            entry.key.entry(field.clone()).or_insert(FieldSchema {
-                r#type: FieldType::Json,
-                required: true,
-                nullable: false,
-                description: None,
-                format: None,
-                pattern: None,
-            });
-        }
-        for field in object.attrs.keys() {
+        for field in declared.object.fields.keys() {
+            let is_key = declared.key.contains(field);
             entry.fields.entry(field.clone()).or_insert(FieldSchema {
-                r#type: FieldType::Json,
-                required: false,
-                nullable: true,
+                r#type: if is_key {
+                    FieldType::String
+                } else {
+                    FieldType::Json
+                },
+                required: is_key,
+                nullable: !is_key,
                 description: None,
                 format: None,
                 pattern: None,
@@ -108,6 +151,59 @@ fn schema_for(objects: &[Object]) -> Schema {
         }
     }
     Schema { types }
+}
+
+/// the node `obj` joins to under the schema it implies.
+fn node(uid: Uid, type_name: &str, key: &str, rest: serde_json::Value) -> Node {
+    let tree = crate::join(&inv(vec![obj(uid, type_name, key, rest)])).unwrap();
+    tree.nodes()[0].clone()
+}
+
+/// an object as a read returns it, typed the way `obj` implies.
+fn seen(
+    type_name: &str,
+    key: &str,
+    rest: serde_json::Value,
+    backend_id: Option<BackendId>,
+) -> Observed {
+    let declared = obj(Uid::nil(), type_name, key, rest);
+    let schema = schema_for(std::slice::from_ref(&declared));
+    let type_schema = &schema.types[type_name];
+    Observed::read(
+        &Type::of(type_name, type_schema),
+        type_schema,
+        backend_id,
+        &declared.object.fields,
+    )
+}
+
+/// an object as a read returns it, typed as `schema` declares it: a ref is
+/// the backend id of its target.
+fn row(
+    schema: &Schema,
+    type_name: &str,
+    backend_id: BackendId,
+    fields: serde_json::Value,
+) -> Observed {
+    let type_schema = &schema.types[type_name];
+    Observed::read(
+        &Type::of(type_name, type_schema),
+        type_schema,
+        Some(backend_id),
+        &fields_map(fields),
+    )
+}
+
+fn observation(objects: impl IntoIterator<Item = Observed>) -> Observation {
+    Observation::from_objects(objects).unwrap()
+}
+
+/// what a read of `objects` lifts to under `state`.
+fn lifted(state: &StateStore, objects: impl IntoIterator<Item = Observed>) -> ObservedState {
+    lift(&observation(objects), state)
+        .unwrap()
+        .identified()
+        .unwrap()
 }
 
 #[test]
@@ -123,9 +219,8 @@ fn load_includes_combines_objects() {
         r#"objects:
   - uid: "00000000-0000-0000-0000-000000000001"
     type: dcim.site
-    key:
+    fields:
       site: "child"
-    attrs:
       name: "Child"
       slug: "child"
 "#,
@@ -140,10 +235,10 @@ fn load_includes_combines_objects() {
 schema:
   types:
     dcim.site:
-      key:
+      key: [site]
+      fields:
         site:
           type: slug
-      fields:
         name:
           type: string
         slug:
@@ -151,9 +246,8 @@ schema:
 objects:
   - uid: "00000000-0000-0000-0000-000000000002"
     type: dcim.site
-    key:
+    fields:
       site: "base"
-    attrs:
       name: "Base"
       slug: "base"
 "#,
@@ -172,7 +266,7 @@ fn load_json_inventory() {
     let path = dir.path().join("inventory.json");
     std::fs::write(
         &path,
-        r#"{ "schema": { "types": { "dcim.site": { "key": { "site": { "type": "slug" } }, "fields": { "name": { "type": "string" }, "slug": { "type": "slug" } } } } }, "objects": [ { "uid": "00000000-0000-0000-0000-000000000010", "type": "dcim.site", "key": { "site": "fra1" }, "attrs": { "name": "FRA1", "slug": "fra1" } } ] }"#,
+        r#"{ "schema": { "types": { "dcim.site": { "key": ["site"], "fields": { "site": { "type": "slug" }, "name": { "type": "string" }, "slug": { "type": "slug" } } } } }, "objects": [ { "uid": "00000000-0000-0000-0000-000000000010", "type": "dcim.site", "fields": { "site": "fra1", "name": "FRA1", "slug": "fra1" } } ] }"#,
     )
     .unwrap();
 
@@ -181,7 +275,7 @@ fn load_json_inventory() {
 }
 
 #[test]
-fn load_generic_kind_as_generic_attrs() {
+fn load_generic_kind_as_generic_fields() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("generic.yaml");
     std::fs::write(
@@ -189,19 +283,19 @@ fn load_generic_kind_as_generic_attrs() {
         r#"schema:
   types:
     services.vpn:
-      key:
+      key: [vpn]
+      fields:
         vpn:
           type: slug
-      fields:
         peers:
           type: json
         pre_shared_key:
           type: string
     dcim.site:
-      key:
+      key: [site]
+      fields:
         site:
           type: slug
-      fields:
         name:
           type: string
         slug:
@@ -209,18 +303,16 @@ fn load_generic_kind_as_generic_attrs() {
 objects:
   - uid: "00000000-0000-0000-0000-000000000010"
     type: services.vpn
-    key:
+    fields:
       vpn: "corp"
-    attrs:
       peers:
         - name: site1
           ip: 10.0.0.1
       pre_shared_key: "secret"
   - uid: "00000000-0000-0000-0000-000000000011"
     type: dcim.site
-    key:
+    fields:
       site: "fra1"
-    attrs:
       name: "FRA1"
       slug: "fra1"
 "#,
@@ -230,7 +322,7 @@ objects:
     let inventory = load_inventory(&path).unwrap();
     let generic = &inventory.objects[0];
     assert_eq!(generic.type_name.as_str(), "services.vpn");
-    assert!(generic.attrs.contains_key("pre_shared_key"));
+    assert!(generic.fields.contains_key("pre_shared_key"));
     let typed = &inventory.objects[1];
     assert_eq!(typed.type_name.as_str(), "dcim.site");
 }
@@ -246,10 +338,10 @@ fn load_with_imports_merges_objects() {
         r#"schema:
   types:
     dcim.site:
-      key:
+      key: [site]
+      fields:
         site:
           type: slug
-      fields:
         name:
           type: string
         slug:
@@ -257,9 +349,8 @@ fn load_with_imports_merges_objects() {
 objects:
   - uid: "00000000-0000-0000-0000-000000000020"
     type: dcim.site
-    key:
+    fields:
       site: "a"
-    attrs:
       name: "A"
       slug: "a"
 "#,
@@ -273,9 +364,8 @@ objects:
 objects:
   - uid: "00000000-0000-0000-0000-000000000021"
     type: dcim.site
-    key:
+    fields:
       site: "b"
-    attrs:
       name: "B"
       slug: "b"
 "#,
@@ -304,10 +394,10 @@ fn load_is_idempotent_with_cycles() {
 schema:
   types:
     dcim.site:
-      key:
+      key: [site]
+      fields:
         site:
           type: slug
-      fields:
         name:
           type: string
         slug:
@@ -315,9 +405,8 @@ schema:
 objects:
   - uid: "00000000-0000-0000-0000-000000000030"
     type: dcim.site
-    key:
+    fields:
       site: "a"
-    attrs:
       name: "A"
       slug: "a"
 "#,
@@ -333,9 +422,8 @@ objects:
 objects:
   - uid: "00000000-0000-0000-0000-000000000031"
     type: dcim.site
-    key:
+    fields:
       site: "b"
-    attrs:
       name: "B"
       slug: "b"
 "#,
@@ -427,7 +515,7 @@ fn plans_in_stable_order() {
         obj(
             device_uid,
             "dcim.device",
-            "site=fra1;device=leaf01",
+            "device=leaf01",
             json!({
                 "name": "leaf01",
                 "site": site_uid.to_string(),
@@ -443,15 +531,15 @@ fn plans_in_stable_order() {
         ),
     ];
 
-    let inventory = inv(objects);
+    let tree = crate::join(&inv(objects)).unwrap();
     let observed = ObservedState::default();
     let state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
     let plan = plan(
-        &inventory.objects,
+        tree.nodes(),
         &observed,
         &state,
-        &inventory.schema,
-        inventory.scope.as_ref(),
+        tree.schema(),
+        tree.scope(),
         false,
         true,
     )
@@ -472,47 +560,49 @@ fn plans_in_stable_order() {
 
 #[test]
 fn planner_matches_backend_id_by_kind() {
-    let desired = obj(
+    let device = json!({
+        "name": "leaf01",
+        "site": uid(1).to_string(),
+        "role": "leaf",
+        "device_type": "leaf"
+    });
+    let tree = crate::join(&inv(vec![obj(
         uid(82),
         "dcim.device",
-        "site=fra1;device=leaf01",
-        json!({
-            "name": "leaf01",
-            "site": uid(1).to_string(),
-            "role": "leaf",
-            "device_type": "leaf"
-        }),
-    );
-    let schema = schema_for(std::slice::from_ref(&desired));
-
-    let mut observed = ObservedState::default();
-    observed
-        .insert(ObservedObject {
-            type_name: t("dcim.device"),
-            key: key_str("site=fra1/device=leaf01"),
-            attrs: desired.attrs.clone(),
-            backend_id: Some(BackendId::Int(1)),
-        })
-        .unwrap();
-    observed
-        .insert(ObservedObject {
-            type_name: t("dcim.interface"),
-            key: key_str("device=leaf01;interface=eth0"),
-            attrs: attrs_map(json!({
-                "name": "eth0",
-                "device": uid(82).to_string()
-            })),
-            backend_id: Some(BackendId::Int(1)),
-        })
-        .unwrap();
+        "device=leaf01",
+        device.clone(),
+    )]))
+    .unwrap();
 
     let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
-    state.set_backend_id(t("dcim.device"), desired.uid, BackendId::Int(1));
+    state.set_backend_id(t("dcim.device"), uid(82), BackendId::Int(1));
+    // the interface holds the id the device is bound under, in its own type.
+    let observed = lifted(
+        &state,
+        [
+            seen(
+                "dcim.device",
+                "device=leaf01",
+                device,
+                Some(BackendId::Int(1)),
+            ),
+            seen(
+                "dcim.interface",
+                "interface=eth0",
+                json!({
+                    "name": "eth0",
+                    "device": uid(82).to_string()
+                }),
+                Some(BackendId::Int(1)),
+            ),
+        ],
+    );
+
     let plan = plan(
-        std::slice::from_ref(&desired),
+        tree.nodes(),
         &observed,
         &state,
-        &schema,
+        tree.schema(),
         None,
         false,
         true,
@@ -523,7 +613,7 @@ fn planner_matches_backend_id_by_kind() {
 
 #[test]
 fn plan_write_only_is_all_creates_even_with_state() {
-    let inventory = inv(vec![
+    let tree = crate::join(&inv(vec![
         obj(
             uid(1),
             "dcim.site",
@@ -536,12 +626,15 @@ fn plan_write_only_is_all_creates_even_with_state() {
             "site=ber1",
             serde_json::json!({"name": "BER1"}),
         ),
-    ]);
+    ]))
+    .unwrap();
+
     // even though state already maps uid(1) to a backend id, a write-only backend
     // reports no observation, so every declared object is still a create.
     let mut state = StateStore::new(None, StateData::default());
     state.set_backend_id(t("dcim.site"), uid(1), BackendId::Int(5));
-    let plan = plan_write_only(&inventory, &state).unwrap();
+
+    let plan = plan_write_only(&tree, &state).unwrap();
     assert_eq!(plan.ops.len(), 2);
     assert!(plan.ops.iter().all(|op| matches!(op, Op::Create { .. })));
 }
@@ -658,7 +751,7 @@ async fn state_store_postgres_prevent_race_condition_when_configured() {
 
 #[derive(Clone)]
 struct TestAdapter {
-    observed: ObservedState,
+    observed: Observation,
     report: ApplyReport,
 }
 
@@ -669,7 +762,7 @@ impl Observer for TestAdapter {
         _schema: &alembic_core::Schema,
         _types: &[TypeName],
         _state: &StateStore,
-    ) -> anyhow::Result<ObservedState> {
+    ) -> anyhow::Result<Observation> {
         Ok(self.observed.clone())
     }
 }
@@ -692,13 +785,13 @@ impl Adapter for TestAdapter {}
 /// pinned rather than inferred from what came back.
 #[derive(Clone)]
 struct ReadKindRecorder {
-    observed: ObservedState,
+    observed: Observation,
     bound: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     full: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl ReadKindRecorder {
-    fn new(observed: ObservedState) -> Self {
+    fn new(observed: Observation) -> Self {
         Self {
             observed,
             bound: Default::default(),
@@ -719,7 +812,7 @@ impl Observer for ReadKindRecorder {
         _schema: &alembic_core::Schema,
         _types: &[TypeName],
         _state: &StateStore,
-    ) -> anyhow::Result<ObservedState> {
+    ) -> anyhow::Result<Observation> {
         self.full.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(self.observed.clone())
     }
@@ -729,7 +822,7 @@ impl Observer for ReadKindRecorder {
         _schema: &alembic_core::Schema,
         _types: &[TypeName],
         _state: &StateStore,
-    ) -> anyhow::Result<ObservedState> {
+    ) -> anyhow::Result<Observation> {
         self.bound.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(self.observed.clone())
     }
@@ -737,21 +830,21 @@ impl Observer for ReadKindRecorder {
 
 /// the converged steady state: one declared site, already bound, observed as it
 /// is declared.
-fn bound_site() -> (Inventory, ObservedState) {
+fn bound_site() -> (Inventory, Observation) {
     let inventory = inv(vec![obj(
         uid(1),
         "dcim.site",
         "site=fra1",
         json!({ "name": "FRA1", "slug": "fra1" }),
     )]);
-    let mut observed = ObservedState::default();
+    let mut observed = Observation::default();
     observed
-        .insert(ObservedObject {
-            type_name: t("dcim.site"),
-            key: key_str("site=fra1"),
-            attrs: attrs_map(json!({ "name": "FRA1", "slug": "fra1" })),
-            backend_id: Some(BackendId::Int(1)),
-        })
+        .insert(seen(
+            "dcim.site",
+            "site=fra1",
+            json!({ "name": "FRA1", "slug": "fra1" }),
+            Some(BackendId::Int(1)),
+        ))
         .unwrap();
     (inventory, observed)
 }
@@ -817,7 +910,7 @@ fn no_adopt_needs_only_the_bound_read() {
     let dir = tempdir().unwrap();
     let mut state = state_binding_the_site(dir.path(), false);
 
-    let (plan, bootstrap) = futures::executor::block_on(crate::build_plan(
+    let (plan, bootstrap) = futures::executor::block_on(build_plan_adopting(
         &adapter, &inventory, &mut state, false, false,
     ))
     .unwrap();
@@ -857,7 +950,7 @@ fn build_plan_names_a_duplicated_uid_or_key() {
             ),
         ]);
         let adapter = TestAdapter {
-            observed: ObservedState::default(),
+            observed: Observation::default(),
             report: ApplyReport::default(),
         };
         let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
@@ -884,85 +977,88 @@ fn ref_to(target: &str) -> FieldSchema {
     })
 }
 
-/// a site keyed on a slug, a device keyed on a ref to the site, an interface
-/// keyed on a ref to the device. `depth` picks how much of the chain to take.
-fn ref_chain_inventory(depth: usize) -> Inventory {
-    let mut types = BTreeMap::new();
-    types.insert(
-        "dcim.site".to_string(),
-        TypeSchema {
-            key: BTreeMap::from([("slug".to_string(), field_of(FieldType::Slug))]),
-            fields: BTreeMap::from([
-                ("slug".to_string(), field_of(FieldType::Slug)),
-                ("name".to_string(), field_of(FieldType::String)),
-            ]),
-        },
-    );
-    types.insert(
-        "dcim.device".to_string(),
-        TypeSchema {
-            key: BTreeMap::from([
-                ("site".to_string(), ref_to("dcim.site")),
-                ("name".to_string(), field_of(FieldType::String)),
-            ]),
-            fields: BTreeMap::from([
-                ("site".to_string(), ref_to("dcim.site")),
-                ("name".to_string(), field_of(FieldType::String)),
-            ]),
-        },
-    );
-    types.insert(
-        "dcim.interface".to_string(),
-        TypeSchema {
-            key: BTreeMap::from([
-                ("device".to_string(), ref_to("dcim.device")),
-                ("name".to_string(), field_of(FieldType::String)),
-            ]),
-            fields: BTreeMap::from([
-                ("device".to_string(), ref_to("dcim.device")),
-                ("name".to_string(), field_of(FieldType::String)),
-            ]),
-        },
-    );
+/// a type keyed on `key`, every field required.
+fn keyed_type(key: &[&str], fields: &[(&str, FieldSchema)]) -> TypeSchema {
+    TypeSchema {
+        key: key.iter().map(|field| field.to_string()).collect(),
+        fields: fields
+            .iter()
+            .map(|(name, field)| (name.to_string(), field.clone()))
+            .collect(),
+    }
+}
 
-    // canonical uids, as `alembic import` writes them: identity is derived from
-    // the key below the adapter, so a ref-typed key field has to name the uid
-    // its target derives.
-    let mut objects = vec![obj(
-        chain_uid("dcim.site", "slug=fra1"),
-        "dcim.site",
-        "slug=fra1",
-        json!({ "slug": "fra1", "name": "FRA1" }),
-    )];
+/// the uid `fields` derive as the key of a `type_name` in `schema`.
+fn derived_uid(schema: &Schema, type_name: &str, fields: &serde_json::Value) -> Uid {
+    let key = Key::read(&schema.types[type_name], &fields_map(fields.clone())).unwrap();
+    alembic_core::uid_v5(type_name, &key.to_string())
+}
+
+/// a site keyed on a slug, a device keyed on a ref to the site, an interface
+/// keyed on a ref to the device.
+fn ref_chain_schema() -> Schema {
+    let types = BTreeMap::from([
+        (
+            "dcim.site".to_string(),
+            keyed_type(
+                &["slug"],
+                &[
+                    ("slug", field_of(FieldType::Slug)),
+                    ("name", field_of(FieldType::String)),
+                ],
+            ),
+        ),
+        (
+            "dcim.device".to_string(),
+            keyed_type(
+                &["site", "name"],
+                &[
+                    ("site", ref_to("dcim.site")),
+                    ("name", field_of(FieldType::String)),
+                ],
+            ),
+        ),
+        (
+            "dcim.interface".to_string(),
+            keyed_type(
+                &["device", "name"],
+                &[
+                    ("device", ref_to("dcim.device")),
+                    ("name", field_of(FieldType::String)),
+                ],
+            ),
+        ),
+    ]);
+    Schema { types }
+}
+
+/// the chain declared under canonical uids, as `alembic import` writes them:
+/// each object answers to the uid its key derives, so a ref-typed key field
+/// names the uid its target derives. `depth` picks how much of the chain to
+/// take.
+fn ref_chain_inventory(depth: usize) -> Inventory {
+    let schema = ref_chain_schema();
+    let site = json!({ "slug": "fra1", "name": "FRA1" });
+    let site_uid = derived_uid(&schema, "dcim.site", &site);
+    let mut objects = vec![object(site_uid, "dcim.site", site)];
+    let device = json!({ "site": site_uid.to_string(), "name": "leaf01" });
+    let device_uid = derived_uid(&schema, "dcim.device", &device);
     if depth >= 1 {
-        let key = format!("site={};name=leaf01", chain_uid("dcim.site", "slug=fra1"));
-        objects.push(obj(
-            chain_uid("dcim.device", &key),
-            "dcim.device",
-            &key,
-            json!({ "site": chain_uid("dcim.site", "slug=fra1").to_string(), "name": "leaf01" }),
-        ));
+        objects.push(object(device_uid, "dcim.device", device));
     }
     if depth >= 2 {
-        let device = format!("site={};name=leaf01", chain_uid("dcim.site", "slug=fra1"));
-        let key = format!("device={};name=eth0", chain_uid("dcim.device", &device));
-        objects.push(obj(
-            chain_uid("dcim.interface", &key),
+        let interface = json!({ "device": device_uid.to_string(), "name": "eth0" });
+        objects.push(object(
+            derived_uid(&schema, "dcim.interface", &interface),
             "dcim.interface",
-            &key,
-            json!({ "device": chain_uid("dcim.device", &device).to_string(), "name": "eth0" }),
+            interface,
         ));
     }
     Inventory {
         scope: None,
-        schema: Schema { types },
+        schema,
         objects,
     }
-}
-
-/// the uid a type derives from a key, the shape `key_str` writes.
-fn chain_uid(type_name: &str, key: &str) -> Uid {
-    alembic_core::uid_v5(type_name, &alembic_core::key_string(&key_str(key)))
 }
 
 /// the uid of the chain object at `level` (0 site, 1 device, 2 interface).
@@ -970,16 +1066,28 @@ fn chain_object_uid(level: usize) -> Uid {
     ref_chain_inventory(level).objects[level].uid
 }
 
-/// an adapter's read path in miniature: ref-typed fields come back as backend
-/// ids and go through `resolve_ref_keyed_identity`, like the built-in adapters.
+/// a backend's rows: type, backend id and fields, a ref held as the backend
+/// id of its target.
+type Rows = Vec<(TypeName, BackendId, serde_json::Value)>;
+
+/// `rows` as a read returns them under `schema`.
+fn read_rows(schema: &Schema, rows: &Rows) -> anyhow::Result<Observation> {
+    Observation::from_objects(
+        rows.iter().map(|(type_name, id, fields)| {
+            row(schema, type_name.as_str(), id.clone(), fields.clone())
+        }),
+    )
+}
+
+/// a backend that returns its rows as it holds them and counts the reads.
 #[derive(Clone)]
 struct RefChainAdapter {
-    rows: Vec<(TypeName, BackendId, serde_json::Value)>,
+    rows: Rows,
     reads: std::sync::Arc<std::sync::Mutex<usize>>,
 }
 
 impl RefChainAdapter {
-    fn new(rows: Vec<(TypeName, BackendId, serde_json::Value)>) -> Self {
+    fn new(rows: Rows) -> Self {
         RefChainAdapter {
             rows,
             reads: std::sync::Arc::new(std::sync::Mutex::new(0)),
@@ -997,36 +1105,15 @@ impl Observer for RefChainAdapter {
         &self,
         schema: &alembic_core::Schema,
         _types: &[TypeName],
-        state: &StateStore,
-    ) -> anyhow::Result<ObservedState> {
+        _state: &StateStore,
+    ) -> anyhow::Result<Observation> {
         *self.reads.lock().unwrap() += 1;
-        let raw: Vec<RawNode> = self
-            .rows
-            .iter()
-            .map(|(type_name, backend_id, attrs)| RawNode {
-                type_name: type_name.clone(),
-                backend_id: backend_id.clone(),
-                attrs: attrs_map(attrs.clone()),
-            })
-            .collect();
-        let mut mappings = state_mappings_from_state(state);
-        let mut observed = ObservedState::default();
-        for object in resolve_ref_keyed_identity(
-            &raw,
-            schema,
-            &mut mappings,
-            |node, type_schema, mappings| normalize_attrs_refs(&node.attrs, type_schema, mappings),
-            |_, type_schema, attrs| build_key_from_schema(type_schema, attrs),
-        )? {
-            observed.insert(object)?;
-        }
-        Ok(observed)
+        read_rows(schema, &self.rows)
     }
 }
 
-/// backend rows for the chain, refs held as backend ids (the shape a backend
-/// that assigns its own ids returns).
-fn ref_chain_rows(depth: usize) -> Vec<(TypeName, BackendId, serde_json::Value)> {
+/// backend rows for the chain.
+fn ref_chain_rows(depth: usize) -> Rows {
     let mut rows = vec![(
         t("dcim.site"),
         BackendId::Int(1),
@@ -1062,8 +1149,7 @@ fn build_plan_bootstraps_a_chain_of_ref_keyed_objects() {
         let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
         let plan = futures::executor::block_on(build_plan(&adapter, &inventory, &mut state, false))
             .unwrap();
-
-        // the whole chain resolves inside the one read the adapter takes.
+        // the whole chain resolves from the one read the adapter takes.
         assert!(
             plan.ops.is_empty(),
             "depth {depth}: unexpected ops: {:?}",
@@ -1079,43 +1165,9 @@ fn build_plan_bootstraps_a_chain_of_ref_keyed_objects() {
 }
 
 #[test]
-fn build_plan_bootstraps_a_chain_already_in_uid_space() {
-    // control: a backend holding the same chain keyed by uid converges to the
-    // same plan and the same mappings.
-    let inventory = ref_chain_inventory(2);
-    let adapter = RefChainAdapter::new(vec![
-        (
-            t("dcim.site"),
-            BackendId::Int(1),
-            json!({ "slug": "fra1", "name": "FRA1" }),
-        ),
-        (
-            t("dcim.device"),
-            BackendId::Int(2),
-            json!({ "site": chain_object_uid(0).to_string(), "name": "leaf01" }),
-        ),
-        (
-            t("dcim.interface"),
-            BackendId::Int(3),
-            json!({ "device": chain_object_uid(1).to_string(), "name": "eth0" }),
-        ),
-    ]);
-    let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
-    let plan =
-        futures::executor::block_on(build_plan(&adapter, &inventory, &mut state, false)).unwrap();
-
-    assert!(plan.ops.is_empty(), "unexpected ops: {:?}", plan.ops);
-    assert_eq!(
-        state.backend_id(t("dcim.interface"), chain_object_uid(2)),
-        Some(BackendId::Int(3))
-    );
-    assert_eq!(adapter.reads(), 1);
-}
-
-#[test]
-fn build_plan_refuses_a_key_ref_left_in_backend_id_space() {
-    // the device row is absent from the read, so the interface keeps `device: 2`
-    // and its key never matches the desired one, which names a uid.
+fn build_plan_refuses_a_key_ref_with_no_uid() {
+    // the device row is absent from the read and state binds no device, so
+    // the interface's key names nothing a uid derives from.
     let inventory = ref_chain_inventory(2);
     let adapter = RefChainAdapter::new(vec![
         (
@@ -1133,161 +1185,90 @@ fn build_plan_refuses_a_key_ref_left_in_backend_id_space() {
     let error = futures::executor::block_on(build_plan(&adapter, &inventory, &mut state, false))
         .unwrap_err()
         .to_string();
-
     assert!(
-        error.contains("reported 2 reference(s) as backend ids"),
+        error
+            .contains("alembic cannot identify every object the read returned: 1 key reference(s)"),
         "{error}"
     );
     assert!(
-        error.contains("dcim.interface.key.device -> dcim.device 2"),
-        "{error}"
-    );
-    assert!(
-        error.contains("dcim.interface.device -> dcim.device 2"),
-        "{error}"
-    );
-    assert!(
-        error.contains("no dcim.device with that backend id was observed"),
+        error.contains(
+            "- dcim.interface.device -> dcim.device 2: state binds no dcim.device to that backend id and the read did not return one, so there is no uid to point at"
+        ),
         "{error}"
     );
 }
 
 #[test]
-fn build_plan_names_a_backend_id_ref_whose_target_the_read_holds() {
-    // the site is in the same observation, so the adapter had the uid it needed
-    // without reading again.
-    let inventory = ref_chain_inventory(1);
-    let mut observed = ObservedState::default();
-    observed
-        .insert(ObservedObject {
-            type_name: t("dcim.site"),
-            key: key_str("slug=fra1"),
-            attrs: attrs_map(json!({ "slug": "fra1", "name": "FRA1" })),
-            backend_id: Some(BackendId::Int(1)),
-        })
-        .unwrap();
-    observed
-        .insert(ObservedObject {
-            type_name: t("dcim.device"),
-            key: Key::from(BTreeMap::from([
-                ("site".to_string(), json!(1)),
-                ("name".to_string(), json!("leaf01")),
-            ])),
-            attrs: attrs_map(json!({ "site": 1, "name": "leaf01" })),
-            backend_id: Some(BackendId::Int(2)),
-        })
-        .unwrap();
-    let adapter = TestAdapter {
-        observed,
-        report: ApplyReport::default(),
-    };
+fn build_plan_resolves_a_key_ref_through_state_when_the_read_lacks_its_target() {
+    // the same read as the refusal above: a device state binds is enough to
+    // name the interface, whether or not the read returned it.
+    let inventory = ref_chain_inventory(2);
+    let adapter = RefChainAdapter::new(vec![
+        (
+            t("dcim.site"),
+            BackendId::Int(1),
+            json!({ "slug": "fra1", "name": "FRA1" }),
+        ),
+        (
+            t("dcim.interface"),
+            BackendId::Int(3),
+            json!({ "device": 2, "name": "eth0" }),
+        ),
+    ]);
     let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
-    let error = futures::executor::block_on(build_plan(&adapter, &inventory, &mut state, false))
-        .unwrap_err()
-        .to_string();
-
-    assert!(
-        error.contains("dcim.device.key.site -> dcim.site 1"),
-        "{error}"
-    );
-    assert!(
-        error.contains("the dcim.site it names was observed, so the adapter can rewrite the id without reading again"),
-        "{error}"
+    state.set_backend_id(t("dcim.device"), chain_object_uid(1), BackendId::Int(2));
+    futures::executor::block_on(build_plan(&adapter, &inventory, &mut state, false)).unwrap();
+    assert_eq!(
+        state.backend_id(t("dcim.interface"), chain_object_uid(2)),
+        Some(BackendId::Int(3))
     );
 }
 
-/// a type whose only ref sits outside the key: the key matches either way, so an
-/// unrewritten ref reads as a field diff rather than a missed adoption.
+/// a type whose only ref sits outside the key: the key matches whatever the
+/// ref resolves to.
 fn attr_ref_inventory() -> Inventory {
     let types = BTreeMap::from([
         (
             "dcim.site".to_string(),
-            TypeSchema {
-                key: BTreeMap::from([("slug".to_string(), field_of(FieldType::Slug))]),
-                fields: BTreeMap::from([("slug".to_string(), field_of(FieldType::Slug))]),
-            },
+            keyed_type(&["slug"], &[("slug", field_of(FieldType::Slug))]),
         ),
         (
             "circuits.termination".to_string(),
-            TypeSchema {
-                key: BTreeMap::from([("cid".to_string(), field_of(FieldType::String))]),
-                fields: BTreeMap::from([
-                    ("cid".to_string(), field_of(FieldType::String)),
-                    ("site".to_string(), ref_to("dcim.site")),
-                ]),
-            },
+            keyed_type(
+                &["cid"],
+                &[
+                    ("cid", field_of(FieldType::String)),
+                    ("site", ref_to("dcim.site")),
+                ],
+            ),
         ),
     ]);
     Inventory {
         scope: None,
         schema: Schema { types },
         objects: vec![
-            obj(uid(1), "dcim.site", "slug=fra1", json!({ "slug": "fra1" })),
-            obj(
+            object(uid(1), "dcim.site", json!({ "slug": "fra1" })),
+            object(
                 uid(2),
                 "circuits.termination",
-                "cid=c1",
                 json!({ "cid": "c1", "site": uid(1).to_string() }),
             ),
         ],
     }
 }
 
-fn attr_ref_observation(site: serde_json::Value) -> ObservedState {
-    let mut observed = ObservedState::default();
-    observed
-        .insert(ObservedObject {
-            type_name: t("dcim.site"),
-            key: key_str("slug=fra1"),
-            attrs: attrs_map(json!({ "slug": "fra1" })),
-            backend_id: Some(BackendId::Int(1)),
-        })
-        .unwrap();
-    observed
-        .insert(ObservedObject {
-            type_name: t("circuits.termination"),
-            key: key_str("cid=c1"),
-            attrs: attrs_map(json!({ "cid": "c1", "site": site })),
-            backend_id: Some(BackendId::Int(7)),
-        })
-        .unwrap();
-    observed
-}
-
 #[test]
-fn build_plan_refuses_a_backend_id_ref_outside_the_key() {
-    let adapter = TestAdapter {
-        observed: attr_ref_observation(json!(1)),
-        report: ApplyReport::default(),
-    };
-    let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
-    let error = futures::executor::block_on(build_plan(
-        &adapter,
-        &attr_ref_inventory(),
-        &mut state,
-        false,
-    ))
-    .unwrap_err()
-    .to_string();
-
-    assert!(
-        error.contains("reported 1 reference(s) as backend ids"),
-        "{error}"
-    );
-    assert!(
-        error.contains("circuits.termination.site -> dcim.site 1"),
-        "{error}"
-    );
-}
-
-#[test]
-fn build_plan_takes_the_same_observation_in_uid_space() {
-    // the control for the two refusals above: the same rows with the ref
-    // rewritten adopt both objects and plan nothing.
-    let adapter = TestAdapter {
-        observed: attr_ref_observation(json!(uid(1).to_string())),
-        report: ApplyReport::default(),
-    };
+fn build_plan_resolves_a_ref_outside_the_key_through_the_read() {
+    // the site is in the same read, so the termination's ref follows it to
+    // the declared uid once the site adopts, and nothing is planned.
+    let adapter = RefChainAdapter::new(vec![
+        (t("dcim.site"), BackendId::Int(1), json!({ "slug": "fra1" })),
+        (
+            t("circuits.termination"),
+            BackendId::Int(7),
+            json!({ "cid": "c1", "site": 1 }),
+        ),
+    ]);
     let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
     let plan = futures::executor::block_on(build_plan(
         &adapter,
@@ -1296,7 +1277,6 @@ fn build_plan_takes_the_same_observation_in_uid_space() {
         false,
     ))
     .unwrap();
-
     assert!(plan.ops.is_empty(), "unexpected ops: {:?}", plan.ops);
     assert_eq!(
         state.backend_id(t("circuits.termination"), uid(2)),
@@ -1305,26 +1285,68 @@ fn build_plan_takes_the_same_observation_in_uid_space() {
 }
 
 #[test]
-fn build_plan_keeps_a_declared_uid_state_already_maps() {
+fn build_plan_plans_a_ref_outside_the_key_with_no_uid_as_a_change() {
+    // the read lacks the site the termination points at. its key still names
+    // it, so it adopts, and the ref reads as a field to set, not a refusal.
+    let adapter = RefChainAdapter::new(vec![(
+        t("circuits.termination"),
+        BackendId::Int(7),
+        json!({ "cid": "c1", "site": 1 }),
+    )]);
+    let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
+    let plan = futures::executor::block_on(build_plan(
+        &adapter,
+        &attr_ref_inventory(),
+        &mut state,
+        false,
+    ))
+    .unwrap();
+    assert_eq!(
+        state.backend_id(t("circuits.termination"), uid(2)),
+        Some(BackendId::Int(7))
+    );
+    let changed: Vec<&str> = plan
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Update {
+                uid: u, changes, ..
+            } if *u == uid(2) => Some(changes),
+            _ => None,
+        })
+        .flatten()
+        .map(|change| change.field.as_str())
+        .collect();
+    assert_eq!(changed, vec!["site"], "{:?}", plan.ops);
+    assert!(
+        plan.ops
+            .iter()
+            .any(|op| matches!(op, Op::Create { uid: u, .. } if *u == uid(1))),
+        "{:?}",
+        plan.ops
+    );
+}
+
+#[test]
+fn build_plan_adopts_a_ref_keyed_child_under_declared_uids() {
     // a hand-authored inventory naming its own uids, the shape docs/ir.md writes
-    // and `alembic map` emits: once state maps one, derivation must not take it
-    // back, or the ref-keyed child never adopts.
+    // and `alembic map` emits: the site adopts on its slug, the read is lifted
+    // again under that binding, and the device's key then names the declared
+    // site, so one run adopts both.
     let declared_site: Uid = "00000000-0000-0000-0000-000000000001".parse().unwrap();
     let declared_device: Uid = "00000000-0000-0000-0000-000000000002".parse().unwrap();
     let inventory = Inventory {
         scope: None,
-        schema: ref_chain_inventory(1).schema,
+        schema: ref_chain_schema(),
         objects: vec![
-            obj(
+            object(
                 declared_site,
                 "dcim.site",
-                "slug=fra1",
                 json!({ "slug": "fra1", "name": "FRA1" }),
             ),
-            obj(
+            object(
                 declared_device,
                 "dcim.device",
-                &format!("site={declared_site};name=leaf01"),
                 json!({ "site": declared_site.to_string(), "name": "leaf01" }),
             ),
         ],
@@ -1332,15 +1354,21 @@ fn build_plan_keeps_a_declared_uid_state_already_maps() {
 
     let dir = tempdir().unwrap();
     let mut state = StateStore::load(dir.path().join("state.json")).unwrap();
-    // the site adopts on its slug; the device cannot yet, its observed key holds
-    // the uid the site derives rather than the declared one.
     let cold = RefChainAdapter::new(ref_chain_rows(1));
-    futures::executor::block_on(build_plan(&cold, &inventory, &mut state, false)).unwrap();
+    let plan =
+        futures::executor::block_on(build_plan(&cold, &inventory, &mut state, false)).unwrap();
+    assert!(plan.ops.is_empty(), "unexpected ops: {:?}", plan.ops);
     assert_eq!(
         state.backend_id(t("dcim.site"), declared_site),
         Some(BackendId::Int(1))
     );
+    assert_eq!(
+        state.backend_id(t("dcim.device"), declared_device),
+        Some(BackendId::Int(2))
+    );
+    assert_eq!(cold.reads(), 1);
 
+    // once state maps them, derivation does not take the uids back.
     let warm = RefChainAdapter::new(ref_chain_rows(1));
     let plan =
         futures::executor::block_on(build_plan(&warm, &inventory, &mut state, false)).unwrap();
@@ -1366,26 +1394,28 @@ fn build_plan_reads_once_when_state_is_warm() {
     assert_eq!(warm.reads(), 1);
 }
 
+/// an observed dcim.site keyed on `site`, answering to `uid(n)`.
+fn observed_object(n: u128, site: &str, backend_id: Option<u64>) -> ObservedObject {
+    ObservedObject {
+        node: node(
+            uid(n),
+            "dcim.site",
+            &format!("site={site}"),
+            json!({ "name": site.to_uppercase(), "slug": site }),
+        ),
+        backend_id: backend_id.map(BackendId::Int),
+    }
+}
+
 #[test]
 fn insert_with_duplicate_backend_id() {
-    let id = 123;
     let mut observed = ObservedState::default();
     observed
-        .insert(ObservedObject {
-            type_name: t("dcim.site"),
-            key: key_str("site=fra1"),
-            attrs: attrs_map(json!({ "name": "FRA1", "slug": "fra1" })),
-            backend_id: Some(BackendId::Int(id)),
-        })
+        .insert(observed_object(1, "fra1", Some(123)))
         .unwrap();
 
     let err = observed
-        .insert(ObservedObject {
-            type_name: t("dcim.site"),
-            key: key_str("site=fra2"),
-            attrs: attrs_map(json!({ "name": "FRA2", "slug": "fra2" })),
-            backend_id: Some(BackendId::Int(id)),
-        })
+        .insert(observed_object(2, "fra2", Some(123)))
         .expect_err("duplicate backend id not detected");
     assert_eq!(
         err.to_string(),
@@ -1395,21 +1425,17 @@ fn insert_with_duplicate_backend_id() {
 
 #[test]
 fn insert_records_a_duplicate_natural_key_as_data() {
-    // key ambiguity is data in the raw observation: both twins are held, and
+    // key ambiguity is data in the observation: both twins are held, and
     // only dereferencing the key fails, naming every candidate. an id-less
     // twin is named as `unknown`.
     let mut observed = ObservedState::default();
-    let mk = |id: Option<u64>| ObservedObject {
-        type_name: t("dcim.site"),
-        key: key_str("site=fra1"),
-        attrs: attrs_map(json!({ "name": "FRA1", "slug": "fra1" })),
-        backend_id: id.map(BackendId::Int),
-    };
-    observed.insert(mk(Some(7))).unwrap();
-    observed.insert(mk(None)).unwrap();
+    observed
+        .insert(observed_object(1, "fra1", Some(7)))
+        .unwrap();
+    observed.insert(observed_object(1, "fra1", None)).unwrap();
     assert_eq!(observed.len(), 2);
     let err = observed
-        .unique_by_key(&t("dcim.site"), &key_string(&key_str("site=fra1")))
+        .unique_by_key(&t("dcim.site"), &key_str("site=fra1").to_string())
         .expect_err("dereferencing an ambiguous key must fail");
     let message = err.to_string();
     assert!(
@@ -1424,15 +1450,10 @@ fn insert_records_a_duplicate_natural_key_as_data() {
         .is_some());
     // an unambiguous key still answers.
     observed
-        .insert(ObservedObject {
-            type_name: t("dcim.site"),
-            key: key_str("site=ams1"),
-            attrs: attrs_map(json!({ "name": "AMS1", "slug": "ams1" })),
-            backend_id: Some(BackendId::Int(8)),
-        })
+        .insert(observed_object(2, "ams1", Some(8)))
         .unwrap();
     assert!(observed
-        .unique_by_key(&t("dcim.site"), &key_string(&key_str("site=ams1")))
+        .unique_by_key(&t("dcim.site"), &key_str("site=ams1").to_string())
         .unwrap()
         .is_some());
     // and the ambiguity listing names the one contested key with its holders.
@@ -1452,15 +1473,15 @@ fn build_plan_names_both_backend_ids_for_a_colliding_key() {
             _schema: &alembic_core::Schema,
             _types: &[TypeName],
             _state: &StateStore,
-        ) -> anyhow::Result<ObservedState> {
-            let mut observed = ObservedState::default();
+        ) -> anyhow::Result<Observation> {
+            let mut observed = Observation::default();
             for id in [7u64, 9] {
-                observed.insert(ObservedObject {
-                    type_name: t("dcim.site"),
-                    key: key_str("site=fra1"),
-                    attrs: attrs_map(json!({ "name": "FRA1", "slug": "fra1" })),
-                    backend_id: Some(BackendId::Int(id)),
-                })?;
+                observed.insert(seen(
+                    "dcim.site",
+                    "site=fra1",
+                    json!({ "name": "FRA1", "slug": "fra1" }),
+                    Some(BackendId::Int(id)),
+                ))?;
             }
             Ok(observed)
         }
@@ -1492,7 +1513,7 @@ fn build_plan_names_both_backend_ids_for_a_colliding_key() {
         json!({ "name": "AMS1", "slug": "ams1" }),
     )]);
     let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
-    let (plan, bootstrap) = futures::executor::block_on(crate::build_plan(
+    let (plan, bootstrap) = futures::executor::block_on(build_plan_adopting(
         &CollidingAdapter,
         &unrelated,
         &mut state,
@@ -1519,9 +1540,9 @@ fn build_plan_observes_all_schema_types() {
             _schema: &alembic_core::Schema,
             types: &[TypeName],
             _state: &StateStore,
-        ) -> anyhow::Result<ObservedState> {
+        ) -> anyhow::Result<Observation> {
             *self.seen.lock().unwrap() = types.to_vec();
-            Ok(ObservedState::default())
+            Ok(Observation::default())
         }
     }
 
@@ -1533,10 +1554,7 @@ fn build_plan_observes_all_schema_types() {
     )]);
     inventory.schema.types.insert(
         "extra.type".to_string(),
-        TypeSchema {
-            key: BTreeMap::new(),
-            fields: BTreeMap::new(),
-        },
+        keyed_type(&["name"], &[("name", field_of(FieldType::String))]),
     );
 
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1553,7 +1571,7 @@ fn build_plan_observes_all_schema_types() {
 #[test]
 fn apply_plan_blocks_deletes_without_flag() {
     let adapter = TestAdapter {
-        observed: ObservedState::default(),
+        observed: Observation::default(),
         report: ApplyReport::default(),
     };
     let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
@@ -1611,7 +1629,7 @@ fn guard_schema_deletes_gate() {
 #[test]
 fn guard_drift_report_refuses_a_write_only_backend() {
     let adapter = || TestAdapter {
-        observed: ObservedState::default(),
+        observed: Observation::default(),
         report: ApplyReport::default(),
     };
     // an emitter is planned against an empty observation, so a report over it
@@ -1631,7 +1649,7 @@ fn guard_drift_report_refuses_a_write_only_backend() {
 #[test]
 fn apply_plan_blocks_schema_deletes_without_flag() {
     let adapter = TestAdapter {
-        observed: ObservedState::default(),
+        observed: Observation::default(),
         report: ApplyReport::default(),
     };
     let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
@@ -1657,7 +1675,7 @@ fn apply_plan_blocks_schema_deletes_without_flag() {
 #[test]
 fn apply_plan_allows_schema_deletes_with_flag() {
     let adapter = TestAdapter {
-        observed: ObservedState::default(),
+        observed: Observation::default(),
         report: ApplyReport::default(),
     };
     let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
@@ -1681,7 +1699,7 @@ fn apply_plan_allows_schema_deletes_with_flag() {
 /// an adapter whose write would map uid 1, so an empty state shows it never ran.
 fn mapping_adapter() -> TestAdapter {
     TestAdapter {
-        observed: ObservedState::default(),
+        observed: Observation::default(),
         report: ApplyReport {
             applied: vec![AppliedOp {
                 uid: uid(1),
@@ -1748,8 +1766,8 @@ impl Observer for PreviewAdapter {
         _schema: &alembic_core::Schema,
         _types: &[TypeName],
         _state: &StateStore,
-    ) -> anyhow::Result<ObservedState> {
-        Ok(ObservedState::default())
+    ) -> anyhow::Result<Observation> {
+        Ok(Observation::default())
     }
 }
 
@@ -1937,7 +1955,7 @@ fn apply_plan_updates_state() {
     // the write report updates the state mapping whether the backend observes
     // or only emits.
     let adapter = || TestAdapter {
-        observed: ObservedState::default(),
+        observed: Observation::default(),
         report: ApplyReport {
             applied: vec![AppliedOp {
                 uid: uid(1),
@@ -1968,7 +1986,7 @@ fn apply_plan_refuses_a_plan_made_for_the_other_kind_of_backend() {
     // an emit plan is every declared object as a create, made without observing;
     // a drive plan diffs against an observation an emitter cannot make.
     let adapter = || TestAdapter {
-        observed: ObservedState::default(),
+        observed: Observation::default(),
         report: ApplyReport::default(),
     };
     for (effects, backend, accepted) in [
@@ -2020,7 +2038,7 @@ fn apply_plan_clears_state_for_deleted_op() {
     // a delete surfaces as an AppliedOp with no backend id; apply must drop the
     // object's state mapping so the next plan no longer tracks it.
     let adapter = TestAdapter {
-        observed: ObservedState::default(),
+        observed: Observation::default(),
         report: ApplyReport {
             applied: vec![AppliedOp {
                 uid: uid(1),
@@ -2045,7 +2063,7 @@ fn apply_plan_recovers_state_mappings_for_resumed_ops() {
     // the journal and nowhere else. without this fold a later rename of the object
     // plans a duplicate create.
     let adapter = TestAdapter {
-        observed: ObservedState::default(),
+        observed: Observation::default(),
         report: ApplyReport {
             applied: vec![],
             resumed: vec![AppliedOp {
@@ -2072,7 +2090,7 @@ fn apply_plan_keeps_the_mapping_a_resumed_op_has_no_id_for() {
     // a journal written before ids were recorded has none for any op; recovering
     // from it must not clear a mapping that is already good.
     let adapter = TestAdapter {
-        observed: ObservedState::default(),
+        observed: Observation::default(),
         report: ApplyReport {
             applied: vec![],
             resumed: vec![AppliedOp {
@@ -2106,8 +2124,8 @@ impl Observer for TwoPassAdapter {
         _schema: &alembic_core::Schema,
         _types: &[TypeName],
         _state: &StateStore,
-    ) -> anyhow::Result<ObservedState> {
-        Ok(ObservedState::default())
+    ) -> anyhow::Result<Observation> {
+        Ok(Observation::default())
     }
 }
 
@@ -2165,7 +2183,7 @@ fn create_site(uid: Uid) -> Op {
     Op::Create {
         uid,
         type_name: t("dcim.site"),
-        desired: obj(uid, "dcim.site", "site=fra1", json!({})),
+        desired: node(uid, "dcim.site", "site=fra1", json!({})),
     }
 }
 
@@ -2214,7 +2232,7 @@ fn apply_plan_merges_both_provision_passes_over_a_write_only_backend() {
 #[test]
 fn apply_plan_rejects_read_only_observer() {
     let adapter = TestAdapter {
-        observed: ObservedState::default(),
+        observed: Observation::default(),
         report: ApplyReport::default(),
     };
     let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
@@ -2235,18 +2253,17 @@ fn apply_plan_rejects_read_only_observer() {
     assert!(err.contains("read-only"));
 }
 
-/// two types whose keys reference each other. the adapter's fixpoint settles
-/// neither, so both come back keyed on backend ids.
+/// two types whose keys reference each other, so neither's key derives a uid
+/// before the other's.
 fn ref_cycle_inventory() -> Inventory {
-    let cycle = |field: &str, target: &str| TypeSchema {
-        key: BTreeMap::from([
-            (field.to_string(), ref_to(target)),
-            ("name".to_string(), field_of(FieldType::String)),
-        ]),
-        fields: BTreeMap::from([
-            (field.to_string(), ref_to(target)),
-            ("name".to_string(), field_of(FieldType::String)),
-        ]),
+    let cycle = |field: &str, target: &str| {
+        keyed_type(
+            &[field, "name"],
+            &[
+                (field, ref_to(target)),
+                ("name", field_of(FieldType::String)),
+            ],
+        )
     };
     Inventory {
         scope: None,
@@ -2257,16 +2274,14 @@ fn ref_cycle_inventory() -> Inventory {
             ]),
         },
         objects: vec![
-            obj(
+            object(
                 uid(1),
                 "net.a",
-                &format!("b={};name=a1", uid(2)),
                 json!({ "b": uid(2).to_string(), "name": "a1" }),
             ),
-            obj(
+            object(
                 uid(2),
                 "net.b",
-                &format!("a={};name=b1", uid(1)),
                 json!({ "a": uid(1).to_string(), "name": "b1" }),
             ),
         ],
@@ -2274,9 +2289,9 @@ fn ref_cycle_inventory() -> Inventory {
 }
 
 #[test]
-fn build_plan_names_a_backend_id_ref_whose_target_is_keyed_on_a_cycle() {
-    // both targets are in the observation, so only their own keys separate
-    // this from a ref the adapter could still rewrite.
+fn build_plan_refuses_a_key_ref_cycle() {
+    // both rows are in the read, so only their keys naming each other keeps
+    // a uid from deriving.
     let adapter = RefChainAdapter::new(vec![
         (
             t("net.a"),
@@ -2298,160 +2313,71 @@ fn build_plan_names_a_backend_id_ref_whose_target_is_keyed_on_a_cycle() {
     ))
     .unwrap_err()
     .to_string();
-
     assert!(
-        error.contains("reported 4 reference(s) as backend ids"),
+        error
+            .contains("alembic cannot identify every object the read returned: 1 key reference(s)"),
         "{error}"
     );
-    assert!(error.contains("net.a.key.b -> net.b 2"), "{error}");
-    assert!(error.contains("net.b.key.a -> net.a 1"), "{error}");
-    assert!(
-        error.contains("was observed, but its own key still holds a backend id"),
-        "{error}"
-    );
-    // asserted absent, not merely outnumbered: every one of the four lands on
-    // the new arm, so the old wording surviving anywhere is the regression.
-    assert!(
-        !error.contains("so the adapter can rewrite the id without reading again"),
-        "{error}"
-    );
-}
-
-#[test]
-fn build_plan_names_a_backend_id_ref_whose_target_is_keyed_on_a_chain() {
-    // every row is observed, so the site ref rewrites, the device key lands in
-    // uid space and the interface ref rewrites after it. the arm reports the one
-    // hop the guard looked at and promises nothing about the chain above it.
-    let inventory = ref_chain_inventory(2);
-    let mut observed = ObservedState::default();
-    observed
-        .insert(ObservedObject {
-            type_name: t("dcim.site"),
-            key: key_str("slug=fra1"),
-            attrs: attrs_map(json!({ "slug": "fra1", "name": "FRA1" })),
-            backend_id: Some(BackendId::Int(1)),
-        })
-        .unwrap();
-    observed
-        .insert(ObservedObject {
-            type_name: t("dcim.device"),
-            key: Key::from(BTreeMap::from([
-                ("site".to_string(), json!(1)),
-                ("name".to_string(), json!("leaf01")),
-            ])),
-            attrs: attrs_map(json!({ "site": 1, "name": "leaf01" })),
-            backend_id: Some(BackendId::Int(2)),
-        })
-        .unwrap();
-    observed
-        .insert(ObservedObject {
-            type_name: t("dcim.interface"),
-            key: Key::from(BTreeMap::from([
-                ("device".to_string(), json!(2)),
-                ("name".to_string(), json!("eth0")),
-            ])),
-            attrs: attrs_map(json!({ "device": 2, "name": "eth0" })),
-            backend_id: Some(BackendId::Int(3)),
-        })
-        .unwrap();
-    let adapter = TestAdapter {
-        observed,
-        report: ApplyReport::default(),
-    };
-    let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
-    let error = futures::executor::block_on(build_plan(&adapter, &inventory, &mut state, false))
-        .unwrap_err()
-        .to_string();
-
+    // the walk starts at net.a, so the ref that closes the cycle is net.b's.
     assert!(
         error.contains(
-            "dcim.interface.key.device -> dcim.device 2: the dcim.device it names was observed, but its own key still holds a backend id"
+            "- net.b.a -> net.a 1: the net.a it names was read, but the two are keyed on each other, so neither derives a uid"
         ),
         "{error}"
     );
-    assert!(
-        error.contains("dcim.device.key.site -> dcim.site 1: the dcim.site it names was observed, so the adapter can rewrite the id without reading again"),
-        "{error}"
-    );
-    // the site ref above it rewrites, so a uid does derive for the device in one
-    // read: the message may not say otherwise.
-    assert!(!error.contains("no uid can be derived"), "{error}");
+    assert!(!error.contains("did not return one"), "{error}");
 }
 
-/// a backend holding a site and a device whose `site` attr is the site's backend
-/// id. reads resolve that id back to a uid through the state store, the way the
-/// built-in adapters do.
-struct RefBackend;
+/// a backend holding a site and a device whose `site` is the site's backend id.
+fn ref_backend() -> RefChainAdapter {
+    RefChainAdapter::new(vec![
+        (t("dcim.site"), BackendId::Int(1), json!({ "slug": "fra1" })),
+        (
+            t("dcim.device"),
+            BackendId::Int(2),
+            json!({ "name": "leaf01", "site": 1 }),
+        ),
+    ])
+}
 
-#[async_trait::async_trait]
-impl Observer for RefBackend {
-    async fn read(
-        &self,
-        schema: &Schema,
-        _types: &[TypeName],
-        state: &StateStore,
-    ) -> anyhow::Result<ObservedState> {
-        let raw = vec![
-            RawNode {
-                type_name: t("dcim.site"),
-                backend_id: BackendId::Int(1),
-                attrs: attrs_map(json!({ "slug": "fra1" })),
-            },
-            RawNode {
-                type_name: t("dcim.device"),
-                backend_id: BackendId::Int(2),
-                attrs: attrs_map(json!({ "name": "leaf01", "site": 1 })),
-            },
-        ];
-        let mut mappings = state_mappings_from_state(state);
-        let resolved = resolve_ref_keyed_identity(
-            &raw,
-            schema,
-            &mut mappings,
-            |node, type_schema, mappings| normalize_attrs_refs(&node.attrs, type_schema, mappings),
-            |_, type_schema, attrs| build_key_from_schema(type_schema, attrs),
-        )?;
-        let mut observed = ObservedState::default();
-        for object in resolved {
-            observed.insert(object)?;
-        }
-        Ok(observed)
+/// a field a type may leave out.
+fn optional(r#type: FieldType) -> FieldSchema {
+    FieldSchema {
+        required: false,
+        nullable: true,
+        ..field_of(r#type)
+    }
+}
+
+/// a site keyed on its slug, holding `site_fields` beside it, and a device
+/// keyed on its name with an optional ref to the site.
+fn site_and_device_schema(site_fields: &[(&str, FieldSchema)]) -> Schema {
+    let mut site = vec![("slug", field_of(FieldType::String))];
+    site.extend_from_slice(site_fields);
+    Schema {
+        types: BTreeMap::from([
+            ("dcim.site".to_string(), keyed_type(&["slug"], &site)),
+            (
+                "dcim.device".to_string(),
+                keyed_type(
+                    &["name"],
+                    &[
+                        ("name", field_of(FieldType::String)),
+                        (
+                            "site",
+                            optional(FieldType::Ref {
+                                target: "dcim.site".to_string(),
+                            }),
+                        ),
+                    ],
+                ),
+            ),
+        ]),
     }
 }
 
 fn ref_backend_schema() -> Schema {
-    let field = |r#type: FieldType, required: bool| FieldSchema {
-        r#type,
-        required,
-        nullable: !required,
-        description: None,
-        format: None,
-        pattern: None,
-    };
-    let mut types = BTreeMap::new();
-    types.insert(
-        "dcim.site".to_string(),
-        TypeSchema {
-            key: BTreeMap::from([("slug".to_string(), field(FieldType::String, true))]),
-            fields: BTreeMap::new(),
-        },
-    );
-    types.insert(
-        "dcim.device".to_string(),
-        TypeSchema {
-            key: BTreeMap::from([("name".to_string(), field(FieldType::String, true))]),
-            fields: BTreeMap::from([(
-                "site".to_string(),
-                field(
-                    FieldType::Ref {
-                        target: "dcim.site".to_string(),
-                    },
-                    false,
-                ),
-            )]),
-        },
-    );
-    Schema { types }
+    site_and_device_schema(&[])
 }
 
 /// the two backend objects as an inventory claiming `site_uid` and `device_uid`,
@@ -2461,12 +2387,11 @@ fn ref_backend_inventory(site_uid: Uid, device_uid: Uid) -> Inventory {
         scope: None,
         schema: ref_backend_schema(),
         objects: vec![
-            obj(site_uid, "dcim.site", "slug=fra1", json!({})),
-            obj(
+            object(site_uid, "dcim.site", json!({ "slug": "fra1" })),
+            object(
                 device_uid,
                 "dcim.device",
-                "name=leaf01",
-                json!({ "site": site_uid.to_string() }),
+                json!({ "name": "leaf01", "site": site_uid.to_string() }),
             ),
         ],
     }
@@ -2487,21 +2412,21 @@ fn backend_ids_are_unambiguous(state: &StateStore) -> bool {
 async fn plan_converges_once_the_desired_set_claims_new_uids() {
     let dir = tempdir().unwrap();
     let mut state = StateStore::load(dir.path().join("state.json")).unwrap();
-    // the mappings a settled run left behind. they sort after the uids the
-    // inventory below claims, and the state inversion keeps the last uid it
-    // walks, so leaving them in state is enough to decide every ref.
+    // the mappings a settled run left behind, under uids the inventory below
+    // no longer claims.
     state.set_backend_id(t("dcim.site"), uid(900), BackendId::Int(1));
     state.set_backend_id(t("dcim.device"), uid(901), BackendId::Int(2));
 
     let inventory = ref_backend_inventory(uid(10), uid(11));
-    let first = build_plan(&RefBackend, &inventory, &mut state, false)
+    let first = build_plan(&ref_backend(), &inventory, &mut state, false)
         .await
         .unwrap();
-    // the device's ref reads as the uid state held, and the site's binding moves
-    // to the claimed uid; the ref follows it, so even the first plan is settled.
+    // both bindings move to the claimed uids and the read is lifted again under
+    // them, so the device's ref names the claimed site and even the first plan
+    // is settled.
     assert!(first.ops.is_empty(), "{:?}", first.ops);
 
-    let second = build_plan(&RefBackend, &inventory, &mut state, false)
+    let second = build_plan(&ref_backend(), &inventory, &mut state, false)
         .await
         .unwrap();
     assert!(
@@ -2520,7 +2445,7 @@ async fn plan_only_runs_leave_the_mapping_count_flat() {
     // thing that ever writes here and nothing prunes behind it.
     for round in 0..4u128 {
         let inventory = ref_backend_inventory(uid(100 + round * 2), uid(101 + round * 2));
-        build_plan(&RefBackend, &inventory, &mut state, false)
+        build_plan(&ref_backend(), &inventory, &mut state, false)
             .await
             .unwrap();
     }
@@ -2547,7 +2472,7 @@ async fn plan_converges_on_a_state_file_that_already_doubled_a_backend_id() {
 
     let inventory = ref_backend_inventory(uid(10), uid(11));
     for round in 0..4 {
-        let plan = build_plan(&RefBackend, &inventory, &mut state, false)
+        let plan = build_plan(&ref_backend(), &inventory, &mut state, false)
             .await
             .unwrap();
         assert!(plan.ops.is_empty(), "round {round}: {:?}", plan.ops);
@@ -2561,95 +2486,45 @@ async fn plan_converges_on_a_state_file_that_already_doubled_a_backend_id() {
 
 #[test]
 fn a_doubled_state_file_inverts_to_one_uid_per_backend_id() {
-    // why the readers that invert state go through the index: the forward map
-    // they used to fold is not single-valued and the index is.
+    // why lifting a read goes through the index: the forward map is not
+    // single-valued and the index is.
     let dir = tempdir().unwrap();
     let path = dir.path().join("state.json");
     write_doubled_state(&path);
     let state = StateStore::load(&path).unwrap();
     assert_eq!(state.all_mappings()[&t("dcim.site")].len(), 2);
 
-    let by_id = state_mappings_by_id(&state, |id| match id {
-        BackendId::Int(n) => Some(*n),
-        BackendId::String(_) => None,
-    });
-    assert_eq!(by_id["dcim.site"], BTreeMap::from([(1, uid(10))]));
-    assert_eq!(by_id["dcim.device"], BTreeMap::from([(2, uid(11))]));
+    let by_id = state.backend_ids();
+    assert_eq!(
+        by_id[&t("dcim.site")],
+        BTreeMap::from([(BackendId::Int(1), uid(10))])
+    );
+    assert_eq!(
+        by_id[&t("dcim.device")],
+        BTreeMap::from([(BackendId::Int(2), uid(11))])
+    );
 }
 
-/// a backend holding a site with a non-key attr, and a device referencing it by
-/// backend id, so a rename shows up as an update rather than as nothing.
-struct RenameBackend;
-
-#[async_trait::async_trait]
-impl Observer for RenameBackend {
-    async fn read(
-        &self,
-        schema: &Schema,
-        _types: &[TypeName],
-        state: &StateStore,
-    ) -> anyhow::Result<ObservedState> {
-        let raw = vec![
-            RawNode {
-                type_name: t("dcim.site"),
-                backend_id: BackendId::Int(1),
-                attrs: attrs_map(json!({ "slug": "fra1", "status": "active" })),
-            },
-            RawNode {
-                type_name: t("dcim.device"),
-                backend_id: BackendId::Int(2),
-                attrs: attrs_map(json!({ "name": "leaf01", "site": 1 })),
-            },
-        ];
-        let mut mappings = state_mappings_from_state(state);
-        let resolved = resolve_ref_keyed_identity(
-            &raw,
-            schema,
-            &mut mappings,
-            |node, type_schema, mappings| normalize_attrs_refs(&node.attrs, type_schema, mappings),
-            |_, type_schema, attrs| build_key_from_schema(type_schema, attrs),
-        )?;
-        let mut observed = ObservedState::default();
-        for object in resolved {
-            observed.insert(object)?;
-        }
-        Ok(observed)
-    }
+/// a backend holding a site with a field outside its key, and a device
+/// referencing it by backend id, so a rename shows up as an update rather than
+/// as nothing.
+fn rename_backend() -> RefChainAdapter {
+    RefChainAdapter::new(vec![
+        (
+            t("dcim.site"),
+            BackendId::Int(1),
+            json!({ "slug": "fra1", "status": "active" }),
+        ),
+        (
+            t("dcim.device"),
+            BackendId::Int(2),
+            json!({ "name": "leaf01", "site": 1 }),
+        ),
+    ])
 }
 
 fn rename_schema() -> Schema {
-    let field = |r#type: FieldType, required: bool| FieldSchema {
-        r#type,
-        required,
-        nullable: !required,
-        description: None,
-        format: None,
-        pattern: None,
-    };
-    let mut types = BTreeMap::new();
-    types.insert(
-        "dcim.site".to_string(),
-        TypeSchema {
-            key: BTreeMap::from([("slug".to_string(), field(FieldType::String, true))]),
-            fields: BTreeMap::from([("status".to_string(), field(FieldType::String, false))]),
-        },
-    );
-    types.insert(
-        "dcim.device".to_string(),
-        TypeSchema {
-            key: BTreeMap::from([("name".to_string(), field(FieldType::String, true))]),
-            fields: BTreeMap::from([(
-                "site".to_string(),
-                field(
-                    FieldType::Ref {
-                        target: "dcim.site".to_string(),
-                    },
-                    false,
-                ),
-            )]),
-        },
-    );
-    Schema { types }
+    site_and_device_schema(&[("status", optional(FieldType::String))])
 }
 
 /// the site renamed to `fra2` under `site_uid`, with a status the backend does
@@ -2659,17 +2534,15 @@ fn renamed_inventory(site_uid: Uid) -> Inventory {
         scope: None,
         schema: rename_schema(),
         objects: vec![
-            obj(
+            object(
                 site_uid,
                 "dcim.site",
-                "slug=fra2",
-                json!({ "status": "planned" }),
+                json!({ "slug": "fra2", "status": "planned" }),
             ),
-            obj(
+            object(
                 uid(11),
                 "dcim.device",
-                "name=leaf01",
-                json!({ "site": site_uid.to_string() }),
+                json!({ "name": "leaf01", "site": site_uid.to_string() }),
             ),
         ],
     }
@@ -2703,7 +2576,7 @@ async fn a_rename_stays_an_update_when_the_stale_uid_sorts_first() {
     let mut state = StateStore::load(&path).unwrap();
 
     let plan = build_plan(
-        &RenameBackend,
+        &rename_backend(),
         &renamed_inventory(uid(900)),
         &mut state,
         true,
@@ -2739,9 +2612,14 @@ async fn a_rename_stays_an_update_when_the_stale_uid_sorts_last() {
     write_doubled_site_state(&path, uid(1), uid(900));
     let mut state = StateStore::load(&path).unwrap();
 
-    let plan = build_plan(&RenameBackend, &renamed_inventory(uid(1)), &mut state, true)
-        .await
-        .unwrap();
+    let plan = build_plan(
+        &rename_backend(),
+        &renamed_inventory(uid(1)),
+        &mut state,
+        true,
+    )
+    .await
+    .unwrap();
     let ops = site_ops(&plan);
     assert_eq!(ops.len(), 1, "{:?}", plan.ops);
     assert!(
@@ -2762,7 +2640,7 @@ async fn plan_converges_when_the_stale_uid_sorts_before_the_declared_uid() {
 
     let inventory = ref_backend_inventory(uid(900), uid(11));
     for round in 0..4 {
-        let plan = build_plan(&RefBackend, &inventory, &mut state, false)
+        let plan = build_plan(&ref_backend(), &inventory, &mut state, false)
             .await
             .unwrap();
         assert!(plan.ops.is_empty(), "round {round}: {:?}", plan.ops);
@@ -2789,21 +2667,19 @@ async fn the_inventory_decides_which_uid_answers_when_it_declares_both() {
         scope: None,
         schema: rename_schema(),
         objects: vec![
-            obj(
+            object(
                 uid(1),
                 "dcim.site",
-                "slug=fra1",
-                json!({ "status": "active" }),
+                json!({ "slug": "fra1", "status": "active" }),
             ),
-            obj(
+            object(
                 uid(900),
                 "dcim.site",
-                "slug=fra2",
-                json!({ "status": "planned" }),
+                json!({ "slug": "fra2", "status": "planned" }),
             ),
         ],
     };
-    build_plan(&RenameBackend, &inventory, &mut state, false)
+    build_plan(&rename_backend(), &inventory, &mut state, false)
         .await
         .unwrap();
     assert_eq!(
@@ -2814,25 +2690,23 @@ async fn the_inventory_decides_which_uid_answers_when_it_declares_both() {
 }
 
 /// a single-site observer for the adoption-visibility tests: one dcim.site,
-/// key slug=fra1, backend id 5, attrs matching `adoption_inventory`.
+/// slug fra1, backend id 5, fields matching `adoption_inventory`.
 struct AdoptionBackend;
 
 #[async_trait::async_trait]
 impl Observer for AdoptionBackend {
     async fn read(
         &self,
-        _schema: &Schema,
+        schema: &Schema,
         _types: &[TypeName],
         _state: &StateStore,
-    ) -> anyhow::Result<ObservedState> {
-        let mut observed = ObservedState::default();
-        observed.insert(ObservedObject {
-            type_name: t("dcim.site"),
-            key: key_str("slug=fra1"),
-            attrs: attrs_map(json!({ "status": "active" })),
-            backend_id: Some(BackendId::Int(5)),
-        })?;
-        Ok(observed)
+    ) -> anyhow::Result<Observation> {
+        Observation::from_objects([row(
+            schema,
+            "dcim.site",
+            BackendId::Int(5),
+            json!({ "slug": "fra1", "status": "active" }),
+        )])
     }
 }
 
@@ -2840,11 +2714,10 @@ fn adoption_inventory(site_uid: Uid) -> Inventory {
     Inventory {
         scope: None,
         schema: rename_schema(),
-        objects: vec![obj(
+        objects: vec![object(
             site_uid,
             "dcim.site",
-            "slug=fra1",
-            json!({ "status": "active" }),
+            json!({ "slug": "fra1", "status": "active" }),
         )],
     }
 }
@@ -2856,7 +2729,7 @@ async fn a_key_adoption_is_reported_alongside_the_binding_it_writes() {
     let mut state = StateStore::new(None, StateData::default());
     let inventory = adoption_inventory(uid(1));
     let (plan, bootstrap) =
-        crate::build_plan(&AdoptionBackend, &inventory, &mut state, false, true)
+        build_plan_adopting(&AdoptionBackend, &inventory, &mut state, false, true)
             .await
             .unwrap();
     assert!(plan.ops.is_empty(), "converged adoption plans nothing");
@@ -2884,7 +2757,7 @@ async fn no_adopt_plans_unknown_objects_as_creates() {
     let mut state = StateStore::new(None, StateData::default());
     let inventory = adoption_inventory(uid(1));
     let (plan, bootstrap) =
-        crate::build_plan(&AdoptionBackend, &inventory, &mut state, false, false)
+        build_plan_adopting(&AdoptionBackend, &inventory, &mut state, false, false)
             .await
             .unwrap();
     assert!(bootstrap.is_empty());
@@ -2897,7 +2770,7 @@ async fn no_adopt_plans_unknown_objects_as_creates() {
     let mut warm = StateStore::new(None, StateData::default());
     warm.set_backend_id(t("dcim.site"), uid(1), BackendId::Int(5));
     let (plan, bootstrap) =
-        crate::build_plan(&AdoptionBackend, &inventory, &mut warm, false, false)
+        build_plan_adopting(&AdoptionBackend, &inventory, &mut warm, false, false)
             .await
             .unwrap();
     assert!(bootstrap.is_empty());
@@ -2912,7 +2785,7 @@ async fn a_superseding_adoption_reports_the_displaced_uid() {
     let mut state = StateStore::new(None, StateData::default());
     state.set_backend_id(t("dcim.site"), uid(9), BackendId::Int(5));
     let inventory = adoption_inventory(uid(1));
-    let (_, bootstrap) = crate::build_plan(&AdoptionBackend, &inventory, &mut state, false, true)
+    let (_, bootstrap) = build_plan_adopting(&AdoptionBackend, &inventory, &mut state, false, true)
         .await
         .unwrap();
     assert_eq!(bootstrap.adoptions.len(), 1);
@@ -2934,9 +2807,10 @@ async fn stale_state_id_falls_back_by_key_without_adoption() {
     let inventory = adoption_inventory(uid(1));
     let mut state = StateStore::new(None, StateData::default());
     state.set_backend_id(t("dcim.site"), uid(1), BackendId::Int(99));
-    let (plan, bootstrap) = crate::build_plan(&AdoptionBackend, &inventory, &mut state, true, true)
-        .await
-        .unwrap();
+    let (plan, bootstrap) =
+        build_plan_adopting(&AdoptionBackend, &inventory, &mut state, true, true)
+            .await
+            .unwrap();
     assert!(plan.ops.is_empty());
     assert!(bootstrap.adoptions.is_empty());
     assert_eq!(match_counts(&plan), (0, 1, 0, 0));
@@ -2960,14 +2834,13 @@ async fn a_retype_plans_create_and_delete_under_one_uid() {
         .schema
         .types
         .insert("location.site".to_string(), site_schema);
-    inventory.objects = vec![obj(
+    inventory.objects = vec![object(
         uid(1),
         "location.site",
-        "slug=fra1",
-        json!({ "status": "active" }),
+        json!({ "slug": "fra1", "status": "active" }),
     )];
 
-    let (plan, _) = crate::build_plan(&AdoptionBackend, &inventory, &mut state, true, true)
+    let (plan, _) = build_plan_adopting(&AdoptionBackend, &inventory, &mut state, true, true)
         .await
         .unwrap();
     let mut kinds: Vec<_> = plan
@@ -2982,7 +2855,7 @@ async fn a_retype_plans_create_and_delete_under_one_uid() {
         "one logical object: {kinds:?}"
     );
 
-    let ordered = sort_ops_for_apply(&plan.ops, &plan.schema);
+    let ordered = sort_ops_for_apply(&plan.ops);
     assert!(matches!(ordered[0], Op::Create { .. }));
     assert!(matches!(ordered[1], Op::Delete { .. }));
 }
@@ -3001,15 +2874,15 @@ async fn unmanaged_twins_both_plan_as_deletes_by_id() {
             _schema: &alembic_core::Schema,
             _types: &[TypeName],
             _state: &StateStore,
-        ) -> anyhow::Result<ObservedState> {
-            let mut observed = ObservedState::default();
+        ) -> anyhow::Result<Observation> {
+            let mut observed = Observation::default();
             for id in [7u64, 9] {
-                observed.insert(ObservedObject {
-                    type_name: t("dcim.site"),
-                    key: key_str("site=dup"),
-                    attrs: attrs_map(json!({ "name": "Ghost", "slug": "dup" })),
-                    backend_id: Some(BackendId::Int(id)),
-                })?;
+                observed.insert(seen(
+                    "dcim.site",
+                    "site=dup",
+                    json!({ "name": "Ghost", "slug": "dup" }),
+                    Some(BackendId::Int(id)),
+                ))?;
             }
             Ok(observed)
         }
@@ -3022,7 +2895,7 @@ async fn unmanaged_twins_both_plan_as_deletes_by_id() {
         json!({ "name": "AMS1", "slug": "ams1" }),
     )]);
     let mut state = StateStore::new(None, StateData::default());
-    let (plan, _) = crate::build_plan(&TwinAdapter, &desired, &mut state, true, true)
+    let (plan, _) = build_plan_adopting(&TwinAdapter, &desired, &mut state, true, true)
         .await
         .unwrap();
 
@@ -3043,112 +2916,62 @@ async fn unmanaged_twins_both_plan_as_deletes_by_id() {
 
 // --- first-contact adoption rebinds observed refs (issue #494) ---
 
-fn ref_field(target: &str) -> FieldSchema {
-    FieldSchema {
-        r#type: FieldType::Ref {
-            target: target.to_string(),
-        },
-        required: false,
-        nullable: false,
-        format: None,
-        pattern: None,
-        description: None,
-    }
-}
-
-fn string_field() -> FieldSchema {
-    FieldSchema {
-        r#type: FieldType::String,
-        required: false,
-        nullable: false,
-        format: None,
-        pattern: None,
-        description: None,
-    }
-}
-
 /// a device, an interface keyed by `(device, name)`, and an ip assigned to it.
 fn device_interface_ip_schema() -> Schema {
     Schema {
         types: BTreeMap::from([
             (
                 "dcim.device".to_string(),
-                TypeSchema {
-                    key: BTreeMap::from([("name".to_string(), string_field())]),
-                    fields: BTreeMap::new(),
-                },
+                keyed_type(&["name"], &[("name", field_of(FieldType::String))]),
             ),
             (
                 "dcim.interface".to_string(),
-                TypeSchema {
-                    key: BTreeMap::from([
-                        ("device".to_string(), ref_field("dcim.device")),
-                        ("name".to_string(), string_field()),
-                    ]),
-                    fields: BTreeMap::new(),
-                },
+                keyed_type(
+                    &["device", "name"],
+                    &[
+                        ("device", ref_to("dcim.device")),
+                        ("name", field_of(FieldType::String)),
+                    ],
+                ),
             ),
             (
                 "ipam.ip_address".to_string(),
-                TypeSchema {
-                    key: BTreeMap::from([("address".to_string(), string_field())]),
-                    fields: BTreeMap::from([(
-                        "assigned_object".to_string(),
-                        ref_field("dcim.interface"),
-                    )]),
-                },
+                keyed_type(
+                    &["address"],
+                    &[
+                        ("address", field_of(FieldType::String)),
+                        (
+                            "assigned_object",
+                            optional(FieldType::Ref {
+                                target: "dcim.interface".to_string(),
+                            }),
+                        ),
+                    ],
+                ),
             ),
         ]),
     }
 }
 
-fn interface_key(device: Uid) -> Key {
-    Key::from(BTreeMap::from([
-        ("device".to_string(), json!(device.to_string())),
-        ("name".to_string(), json!("eth0")),
-    ]))
-}
-
-/// the backend already holds all three, and nothing is in state: refs to them
-/// come back as the uids their keys derive, the way an adapter reports a target
-/// state does not know.
-struct PopulatedBackend;
-
-#[async_trait::async_trait]
-impl Observer for PopulatedBackend {
-    async fn read(
-        &self,
-        _schema: &Schema,
-        _types: &[TypeName],
-        _state: &StateStore,
-    ) -> anyhow::Result<ObservedState> {
-        let device_key = key_str("name=leaf01");
-        let derived_device = alembic_core::uid_v5("dcim.device", &key_string(&device_key));
-        let observed_interface_key = interface_key(derived_device);
-        let derived_interface =
-            alembic_core::uid_v5("dcim.interface", &key_string(&observed_interface_key));
-
-        let mut observed = ObservedState::default();
-        observed.insert(ObservedObject {
-            type_name: t("dcim.device"),
-            key: device_key,
-            attrs: JsonMap::default(),
-            backend_id: Some(BackendId::Int(1)),
-        })?;
-        observed.insert(ObservedObject {
-            type_name: t("dcim.interface"),
-            key: observed_interface_key,
-            attrs: JsonMap::default(),
-            backend_id: Some(BackendId::Int(10)),
-        })?;
-        observed.insert(ObservedObject {
-            type_name: t("ipam.ip_address"),
-            key: key_str("address=10.0.0.10/24"),
-            attrs: attrs_map(json!({ "assigned_object": derived_interface.to_string() })),
-            backend_id: Some(BackendId::Int(20)),
-        })?;
-        Ok(observed)
-    }
+/// the backend already holds all three, and nothing is in state.
+fn populated_backend() -> RefChainAdapter {
+    RefChainAdapter::new(vec![
+        (
+            t("dcim.device"),
+            BackendId::Int(1),
+            json!({ "name": "leaf01" }),
+        ),
+        (
+            t("dcim.interface"),
+            BackendId::Int(10),
+            json!({ "device": 1, "name": "eth0" }),
+        ),
+        (
+            t("ipam.ip_address"),
+            BackendId::Int(20),
+            json!({ "address": "10.0.0.10/24", "assigned_object": 10 }),
+        ),
+    ])
 }
 
 #[tokio::test]
@@ -3158,33 +2981,23 @@ async fn first_contact_adoption_rebinds_refs_and_adopts_ref_keyed_objects() {
         scope: None,
         schema: device_interface_ip_schema(),
         objects: vec![
-            Object::new(
-                device,
-                t("dcim.device"),
-                key_str("name=leaf01"),
-                JsonMap::default(),
-            )
-            .unwrap(),
-            Object::new(
+            object(device, "dcim.device", json!({ "name": "leaf01" })),
+            object(
                 interface,
-                t("dcim.interface"),
-                interface_key(device),
-                JsonMap::default(),
-            )
-            .unwrap(),
-            Object::new(
+                "dcim.interface",
+                json!({ "device": device.to_string(), "name": "eth0" }),
+            ),
+            object(
                 ip,
-                t("ipam.ip_address"),
-                key_str("address=10.0.0.10/24"),
-                attrs_map(json!({ "assigned_object": interface.to_string() })),
-            )
-            .unwrap(),
+                "ipam.ip_address",
+                json!({ "address": "10.0.0.10/24", "assigned_object": interface.to_string() }),
+            ),
         ],
     };
     let mut state = StateStore::new(None, StateData::default());
 
     let (plan, bootstrap) =
-        crate::build_plan(&PopulatedBackend, &inventory, &mut state, false, true)
+        build_plan_adopting(&populated_backend(), &inventory, &mut state, false, true)
             .await
             .unwrap();
 
@@ -3197,69 +3010,49 @@ async fn first_contact_adoption_rebinds_refs_and_adopts_ref_keyed_objects() {
     assert!(plan.ops.is_empty(), "nothing to change: {:?}", plan.ops);
 }
 
-/// nautobot reports a generic fk's id half as the target's bare backend id, a
-/// uuid string; once adoption binds that target it reads back as the declared uid.
-struct StringIdBackend;
-
 const INTERFACE_BACKEND_ID: &str = "3240a061-1422-4d1c-a78b-f78db1d1cfd8";
 
-#[async_trait::async_trait]
-impl Observer for StringIdBackend {
-    async fn read(
-        &self,
-        _schema: &Schema,
-        _types: &[TypeName],
-        _state: &StateStore,
-    ) -> anyhow::Result<ObservedState> {
-        let mut observed = ObservedState::default();
-        observed.insert(ObservedObject {
-            type_name: t("dcim.interface"),
-            key: key_str("name=eth0"),
-            attrs: JsonMap::default(),
-            backend_id: Some(BackendId::String(INTERFACE_BACKEND_ID.to_string())),
-        })?;
-        observed.insert(ObservedObject {
-            type_name: t("ipam.ip_address"),
-            key: key_str("address=10.0.0.10/24"),
-            attrs: attrs_map(json!({ "assigned_object": INTERFACE_BACKEND_ID })),
-            backend_id: Some(BackendId::String(
-                "36592b0f-303f-439a-885b-14772174e720".to_string(),
-            )),
-        })?;
-        Ok(observed)
-    }
+/// nautobot reports a generic fk's id half as the target's bare backend id, a
+/// uuid string; once adoption binds that target it reads back as the declared uid.
+fn string_id_backend() -> RefChainAdapter {
+    RefChainAdapter::new(vec![
+        (
+            t("dcim.interface"),
+            BackendId::String(INTERFACE_BACKEND_ID.to_string()),
+            json!({ "name": "eth0" }),
+        ),
+        (
+            t("ipam.ip_address"),
+            BackendId::String("36592b0f-303f-439a-885b-14772174e720".to_string()),
+            json!({ "address": "10.0.0.10/24", "assigned_object": INTERFACE_BACKEND_ID }),
+        ),
+    ])
 }
 
 #[tokio::test]
 async fn first_contact_adoption_rebinds_a_bare_string_backend_id_ref() {
     let (interface, ip) = (uid(2), uid(3));
     let mut schema = device_interface_ip_schema();
-    schema.types.get_mut("dcim.interface").unwrap().key =
-        BTreeMap::from([("name".to_string(), string_field())]);
+    schema.types.insert(
+        "dcim.interface".to_string(),
+        keyed_type(&["name"], &[("name", field_of(FieldType::String))]),
+    );
     let inventory = Inventory {
         scope: None,
         schema,
         objects: vec![
-            Object::new(
-                interface,
-                t("dcim.interface"),
-                key_str("name=eth0"),
-                JsonMap::default(),
-            )
-            .unwrap(),
-            Object::new(
+            object(interface, "dcim.interface", json!({ "name": "eth0" })),
+            object(
                 ip,
-                t("ipam.ip_address"),
-                key_str("address=10.0.0.10/24"),
-                attrs_map(json!({ "assigned_object": interface.to_string() })),
-            )
-            .unwrap(),
+                "ipam.ip_address",
+                json!({ "address": "10.0.0.10/24", "assigned_object": interface.to_string() }),
+            ),
         ],
     };
     let mut state = StateStore::new(None, StateData::default());
 
     let (plan, bootstrap) =
-        crate::build_plan(&StringIdBackend, &inventory, &mut state, false, true)
+        build_plan_adopting(&string_id_backend(), &inventory, &mut state, false, true)
             .await
             .unwrap();
 
@@ -3269,20 +3062,20 @@ async fn first_contact_adoption_rebinds_a_bare_string_backend_id_ref() {
 
 // --- guard_stale_plan (issue #467) ---
 
-fn observed_site(name: &str) -> ObservedState {
-    let mut observed = ObservedState::default();
+fn observed_site(name: &str) -> Observation {
+    let mut observed = Observation::default();
     observed
-        .insert(ObservedObject {
-            type_name: t("dcim.site"),
-            key: key_str("slug=fra1"),
-            attrs: attrs_map(json!({"name": name})),
-            backend_id: Some(BackendId::Int(1)),
-        })
+        .insert(seen(
+            "dcim.site",
+            "slug=fra1",
+            json!({"name": name}),
+            Some(BackendId::Int(1)),
+        ))
         .unwrap();
     observed
 }
 
-fn site_backend(observed: ObservedState) -> Backend {
+fn site_backend(observed: Observation) -> Backend {
     Backend::Adapter(Box::new(TestAdapter {
         observed,
         report: ApplyReport::default(),
@@ -3291,7 +3084,7 @@ fn site_backend(observed: ObservedState) -> Backend {
 
 /// a plan made against `then`, and the state it bound; the guard then runs
 /// against `now`.
-fn stale_check(then: ObservedState, now: ObservedState) -> anyhow::Result<()> {
+fn stale_check(then: Observation, now: Observation) -> anyhow::Result<()> {
     let site = obj(uid(1), "dcim.site", "slug=fra1", json!({"name": "B"}));
     let inventory = inv(vec![site]);
     let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
@@ -3310,7 +3103,7 @@ fn stale_check(then: ObservedState, now: ObservedState) -> anyhow::Result<()> {
 fn guard_stale_plan_passes_a_backend_that_did_not_move() {
     stale_check(observed_site("A"), observed_site("A")).unwrap();
     // nothing to create: an empty observation stays empty
-    stale_check(ObservedState::default(), ObservedState::default()).unwrap();
+    stale_check(Observation::default(), Observation::default()).unwrap();
 }
 
 #[test]
@@ -3326,7 +3119,7 @@ fn guard_stale_plan_names_a_field_that_moved() {
 
 #[test]
 fn guard_stale_plan_names_a_create_that_now_collides() {
-    let err = stale_check(ObservedState::default(), observed_site("C")).unwrap_err();
+    let err = stale_check(Observation::default(), observed_site("C")).unwrap_err();
     let msg = format!("{err:#}");
     assert!(
         msg.contains("did not exist when planned and now does"),
@@ -3336,7 +3129,7 @@ fn guard_stale_plan_names_a_create_that_now_collides() {
 
 #[test]
 fn guard_stale_plan_names_an_update_whose_object_is_gone() {
-    let err = stale_check(observed_site("A"), ObservedState::default()).unwrap_err();
+    let err = stale_check(observed_site("A"), Observation::default()).unwrap_err();
     let msg = format!("{err:#}");
     assert!(msg.contains("no longer exists on the backend"), "{msg}");
 }
@@ -3346,14 +3139,14 @@ fn guard_stale_plan_passes_what_was_applied_already() {
     // the update landed (an interrupted run, or the same edit by hand)
     stale_check(observed_site("A"), observed_site("B")).unwrap();
     // the create landed with the declared values
-    stale_check(ObservedState::default(), observed_site("B")).unwrap();
+    stale_check(Observation::default(), observed_site("B")).unwrap();
 }
 
 #[test]
 fn guard_stale_plan_skips_a_backend_that_cannot_observe() {
     let site = obj(uid(1), "dcim.site", "slug=fra1", json!({"name": "B"}));
     let state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
-    let plan = plan_write_only(&inv(vec![site]), &state).unwrap();
+    let plan = plan_write_only(&crate::join(&inv(vec![site])).unwrap(), &state).unwrap();
     let backend = Backend::Emitter(Box::new(TestAdapter {
         observed: observed_site("C"),
         report: ApplyReport::default(),
@@ -3368,7 +3161,7 @@ fn guard_stale_plan_re_diffs_a_no_adopt_plan_without_adopting() {
     let inventory = inv(vec![site]);
     let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
     let backend = site_backend(observed_site("A"));
-    let (plan, _) = futures::executor::block_on(crate::build_plan(
+    let (plan, _) = futures::executor::block_on(build_plan_adopting(
         backend.observer().unwrap(),
         &inventory,
         &mut state,
@@ -3397,7 +3190,7 @@ fn guard_stale_plan_re_diffs_a_bound_object_under_a_no_adopt_plan() {
     let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
     let backend = site_backend(observed_site("A"));
     let plan_with = |state: &mut StateStore, adopt_by_key| {
-        futures::executor::block_on(crate::build_plan(
+        futures::executor::block_on(build_plan_adopting(
             backend.observer().unwrap(),
             &inventory,
             state,
@@ -3466,7 +3259,7 @@ impl Emitter for TwinEmitter {
 
 #[test]
 fn apply_adopts_a_conflicting_create_only_when_the_plan_adopts_by_key() {
-    let site = obj(uid(1), "dcim.site", "name=FRA1", json!({ "name": "FRA1" }));
+    let site = node(uid(1), "dcim.site", "name=FRA1", json!({}));
     let plan = |adopt_by_key| Plan {
         ops: vec![Op::Create {
             uid: uid(1),
@@ -3531,14 +3324,14 @@ impl Emitter for ReportingEmitter {
 
 #[test]
 fn a_no_adopt_apply_binds_nothing_from_a_report_with_an_adopted_op() {
-    let site = obj(uid(1), "dcim.site", "name=FRA1", json!({ "name": "FRA1" }));
-    let prefix = obj(uid(2), "ipam.prefix", "prefix=10.0.0.0/24", json!({}));
+    let site = node(uid(1), "dcim.site", "name=FRA1", json!({}));
+    let prefix = node(uid(2), "ipam.prefix", "prefix=10.0.0.0/24", json!({}));
     let plan = Plan {
         ops: [site, prefix]
             .into_iter()
             .map(|desired| Op::Create {
                 uid: desired.uid,
-                type_name: desired.type_name.clone(),
+                type_name: desired.type_name().clone(),
                 desired,
             })
             .collect(),
@@ -3587,13 +3380,14 @@ fn a_no_adopt_apply_binds_nothing_from_a_report_with_an_adopted_op() {
 
 // --- run_plan and run_apply ---
 
-fn site_inventory() -> Inventory {
-    inv(vec![obj(
+fn site_tree() -> Tree {
+    crate::join(&inv(vec![obj(
         uid(1),
         "dcim.site",
         "slug=fra1",
         json!({"name": "B"}),
-    )])
+    )]))
+    .unwrap()
 }
 
 fn test_context(identity: &BackendIdentity) -> StateContext {
@@ -3615,7 +3409,7 @@ fn stamped_state(identity: &BackendIdentity) -> StateStore {
 async fn plan_site(backend: &Backend, state: &mut StateStore, identity: &BackendIdentity) -> Plan {
     let (plan, _) = run_plan(
         backend,
-        &site_inventory(),
+        &site_tree(),
         state,
         test_context(identity),
         false,
@@ -3651,7 +3445,7 @@ async fn run_plan_completes_the_plan_for_every_kind_of_backend() {
         let mut handed = None;
         let (plan, _) = run_plan(
             &backend,
-            &site_inventory(),
+            &site_tree(),
             &mut state,
             test_context(&identity),
             false,
@@ -3685,7 +3479,7 @@ impl Observer for UnreadableAdapter {
         _schema: &alembic_core::Schema,
         _types: &[TypeName],
         _state: &StateStore,
-    ) -> anyhow::Result<ObservedState> {
+    ) -> anyhow::Result<Observation> {
         Err(anyhow::anyhow!("read refused"))
     }
 }
@@ -3712,7 +3506,7 @@ async fn run_plan_hands_over_the_preview_before_it_observes() {
     let mut previewed = false;
     let result = run_plan(
         &backend,
-        &site_inventory(),
+        &site_tree(),
         &mut state,
         test_context(&identity),
         false,
@@ -3742,7 +3536,7 @@ async fn run_plan_refuses_a_store_stamped_for_another_backend() {
     let mut state = stamped_state(&BackendIdentity::new("test", "other"));
     let result = run_plan(
         &backend,
-        &site_inventory(),
+        &site_tree(),
         &mut state,
         test_context(&identity),
         false,
@@ -3868,7 +3662,7 @@ fn apply_plan_refuses_a_report_naming_ops_outside_the_plan() {
     let plan = plan_of(vec![Op::Update {
         uid: uid(1),
         type_name: t("dcim.site"),
-        desired: obj(uid(1), "dcim.site", "site=fra1", json!({})),
+        desired: node(uid(1), "dcim.site", "site=fra1", json!({})),
         changes: vec![],
         backend_id: Some(BackendId::Int(2)),
     }]);
@@ -3893,7 +3687,7 @@ fn apply_plan_refuses_a_report_naming_ops_outside_the_plan() {
                 }
             };
             let backend = Backend::Adapter(Box::new(TestAdapter {
-                observed: ObservedState::default(),
+                observed: Observation::default(),
                 report,
             }));
             let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
