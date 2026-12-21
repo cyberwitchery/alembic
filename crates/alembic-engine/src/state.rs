@@ -376,6 +376,11 @@ impl StateStore {
         }
     }
 
+    /// the mappings as an apply is handed them.
+    pub(crate) fn data(&self) -> &StateData {
+        &self.data
+    }
+
     /// return all mappings for external use.
     pub fn all_mappings(&self) -> &BTreeMap<TypeName, BTreeMap<Uid, BackendId>> {
         &self.data.mappings

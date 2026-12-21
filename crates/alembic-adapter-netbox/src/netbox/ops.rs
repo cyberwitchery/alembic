@@ -8,13 +8,15 @@ use super::mapping::{
 };
 use super::registry::{ObjectTypeInfo, ObjectTypeRegistry};
 use super::NetBoxAdapter;
-use alembic_adapter_sdk::{AdapterApplyError, ApplyReport, BackendId, Op, ProvisionReport};
+use alembic_adapter_sdk::{
+    AdapterApplyError, ApplyReport, BackendId, Created, Op, ProvisionReport, Writer,
+};
 use alembic_core::{
     FieldSchema, FieldType, Fields, JsonMap, Key, Observed, Ref, Schema, Type, TypeName, TypeSchema,
 };
 use alembic_engine::{
-    apply_journaled, collect_tag_names, query_filters_from_key, Adapter, Created, Emitter,
-    Observation, Observer, Writer,
+    apply_journaled, collect_tag_names, query_filters_from_key, Adapter, Emitter, Observation,
+    Observer,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -648,11 +650,13 @@ impl NetBoxWriter<'_> {
 
 #[async_trait]
 impl Writer for NetBoxWriter<'_> {
+    type Error = anyhow::Error;
+
     async fn create(
         &mut self,
         type_name: &TypeName,
         fields: &Fields<BackendId>,
-    ) -> Result<Created> {
+    ) -> Result<Created<anyhow::Error>> {
         let body = self.body(type_name, fields)?;
         let response: Value = match self.resource(type_name)?.create(&body).await {
             Ok(response) => response,

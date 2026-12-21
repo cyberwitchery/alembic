@@ -1,10 +1,10 @@
 //! infrahub graphql adapter for alembic.
 
-use alembic_adapter_sdk::{http_unavailable, ApplyReport, BackendId, Op, ProvisionReport};
-use alembic_core::{FieldType, Fields, JsonMap, Key, Observed, Ref, Schema, Type, TypeName};
-use alembic_engine::{
-    apply_journaled, Adapter, Created, Emitter, Observation, Observer, StateStore, Writer,
+use alembic_adapter_sdk::{
+    http_unavailable, ApplyReport, BackendId, Created, Op, ProvisionReport, Writer,
 };
+use alembic_core::{FieldType, Fields, JsonMap, Key, Observed, Ref, Schema, Type, TypeName};
+use alembic_engine::{apply_journaled, Adapter, Emitter, Observation, Observer, StateStore};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use graphql_parser::schema::{parse_schema, Definition, Type as GqlType, TypeDefinition};
@@ -620,11 +620,13 @@ impl InfrahubWriter<'_> {
 
 #[async_trait]
 impl Writer for InfrahubWriter<'_> {
+    type Error = anyhow::Error;
+
     async fn create(
         &mut self,
         type_name: &TypeName,
         fields: &Fields<BackendId>,
-    ) -> Result<Created> {
+    ) -> Result<Created<anyhow::Error>> {
         let gql_type = gql_type_name(type_name);
         let data = build_input(fields, self.type_schema(type_name)?)?;
         let mutation = format!(

@@ -227,7 +227,7 @@ fn guard_report_ops(report: &ApplyReport, ops: &[Op]) -> Result<()> {
 
 /// refuse a write that bound a create to an existing object of the same key when
 /// the plan does not adopt by key. the built-in writers are refused at that create
-/// (`AdoptionGate`); an external adapter runs its whole write first, so its report
+/// (`apply_journaled`); an external adapter runs its whole write first, so its report
 /// is checked here, before anything in it is bound.
 fn guard_key_adoption(report: &ApplyReport, ops: &[Op], adopt_by_key: bool) -> Result<()> {
     if adopt_by_key {

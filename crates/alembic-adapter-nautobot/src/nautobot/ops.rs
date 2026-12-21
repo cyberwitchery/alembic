@@ -5,13 +5,12 @@ use super::mapping::{
 };
 use super::registry::{ObjectTypeInfo, ObjectTypeRegistry};
 use super::NautobotAdapter;
-use alembic_adapter_sdk::{ApplyReport, BackendId, Op, ProvisionReport};
+use alembic_adapter_sdk::{ApplyReport, BackendId, Created, Op, ProvisionReport, Writer};
 use alembic_core::{
     FieldSchema, FieldType, Fields, JsonMap, Key, Observed, Ref, Schema, Type, TypeName, TypeSchema,
 };
 use alembic_engine::{
-    apply_journaled, query_filters_from_key, Adapter, Created, Emitter, Observation, Observer,
-    Writer,
+    apply_journaled, query_filters_from_key, Adapter, Emitter, Observation, Observer,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -288,11 +287,13 @@ impl NautobotWriter<'_> {
 
 #[async_trait]
 impl Writer for NautobotWriter<'_> {
+    type Error = anyhow::Error;
+
     async fn create(
         &mut self,
         type_name: &TypeName,
         fields: &Fields<BackendId>,
-    ) -> Result<Created> {
+    ) -> Result<Created<anyhow::Error>> {
         let info = self.info(type_name)?;
         let body = self.body(&info, fields)?;
         let resource: Resource<Value> = self.adapter.client.resource(info.endpoint.clone());

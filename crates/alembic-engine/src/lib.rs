@@ -39,9 +39,7 @@ mod tests;
 
 pub use adapter_ops::{collect_tag_names, query_filters_from_key};
 pub use alembic_adapter_sdk::journal::Journal;
-pub use apply_retry::{
-    apply_journaled, apply_non_delete_journaled, Created, UnresolvedReferences, Writer,
-};
+pub use apply_retry::{apply_journaled, apply_non_delete_journaled};
 pub use document::{explain_parse_error, DocumentKind};
 pub use drift::{ChangedEntry, DriftEntry, DriftReport};
 pub use endpoint::normalize_endpoint;

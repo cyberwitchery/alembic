@@ -1,11 +1,9 @@
 //! generic rest adapter for alembic.
 
-use alembic_adapter_sdk::{http_unavailable, ApplyReport, BackendId, Op};
+use alembic_adapter_sdk::{http_unavailable, ApplyReport, BackendId, Created, Op, Writer};
 use alembic_core::tree::fields_to_json;
 use alembic_core::{Fields, JsonMap, Key, Observed, Schema, Type, TypeName, TypeSchema};
-use alembic_engine::{
-    apply_journaled, bullet_list, Adapter, Created, Emitter, Observation, Observer, Writer,
-};
+use alembic_engine::{apply_journaled, bullet_list, Adapter, Emitter, Observation, Observer};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -312,11 +310,13 @@ struct GenericWriter<'a> {
 
 #[async_trait]
 impl Writer for GenericWriter<'_> {
+    type Error = anyhow::Error;
+
     async fn create(
         &mut self,
         type_name: &TypeName,
         fields: &Fields<BackendId>,
-    ) -> Result<Created> {
+    ) -> Result<Created<anyhow::Error>> {
         let adapter = self.adapter;
         let endpoint = adapter.endpoint(type_name)?;
         let url = format!(

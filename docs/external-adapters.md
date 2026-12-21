@@ -170,10 +170,16 @@ to resume a partial apply, report `journal` from `capabilities` and override
 [`journal`](#write), and `write` when it has none. the default `write_journaled`
 returns `None`, and the sdk then refuses the write without applying anything.
 
-run the ops through `apply_non_delete_with_requested_journal`, the retry loop the
-built-in adapters use, with a `RetryApplyDriver` that applies one op. it takes an
-optional journal, so `write` can run the same code with `None`. it is async, and a
-postgres journal needs a tokio runtime and the sdk's `postgres` feature:
+run the ops through `apply_with_requested_journal`, the write loop the built-in
+adapters use, with a `Writer`: your backend's create, update, delete, and a
+`find` of the object holding a key. the loop keeps the backend id of every uid,
+starting from `state`, so an object reaches the writer with each ref as the
+backend id of its target. an op whose ref has no id yet waits for the create
+that makes it, an update or delete without an id is looked up by key, and the
+deletes run after the creates and updates, before the journal is finished. it
+takes an optional journal, so `write` can run the same code with `None`. it is
+async, and a postgres journal needs a tokio runtime and the sdk's `postgres`
+feature:
 
 ```rust
 impl ExternalAdapter for MyAdapter {
@@ -183,19 +189,19 @@ impl ExternalAdapter for MyAdapter {
         &mut self,
         _schema: &alembic_core::Schema,
         ops: &[Op],
-        _state: &StateData,
+        state: &StateData,
     ) -> anyhow::Result<ApplyReport> {
-        self.apply(ops, None)
+        self.apply(ops, state, None)
     }
 
     fn write_journaled(
         &mut self,
         _schema: &alembic_core::Schema,
         ops: &[Op],
-        _state: &StateData,
+        state: &StateData,
         journal: &JournalSpec,
     ) -> Option<anyhow::Result<ApplyReport>> {
-        Some(self.apply(ops, Some(journal)))
+        Some(self.apply(ops, state, Some(journal)))
     }
 
     fn capabilities(&mut self) -> ExternalCapabilities {
@@ -204,37 +210,74 @@ impl ExternalAdapter for MyAdapter {
 }
 
 impl MyAdapter {
-    fn apply(&mut self, ops: &[Op], journal: Option<&JournalSpec>) -> anyhow::Result<ApplyReport> {
-        let (creates_updates, deletes): (Vec<Op>, Vec<Op>) = ops
-            .iter()
-            .cloned()
-            .partition(|op| !matches!(op, Op::Delete { .. }));
-        tokio::runtime::Runtime::new()?.block_on(async {
-            let (result, previously_applied_count, journal) =
-                apply_non_delete_with_requested_journal(journal, &creates_updates, &mut self.driver)
-                    .await?;
-            let mut applied = result.applied;
-            // deletes are not journaled: apply them after, and before `finish`
-            for op in &deletes {
-                self.delete(op)?; // your backend's delete
-                applied.push(AppliedOp {
-                    uid: op.uid(),
-                    type_name: op.type_name().clone(),
-                    backend_id: None,
-                    adopted: false,
-                });
-            }
-            journal.finish().await?;
-            Ok(ApplyReport {
-                applied,
-                resumed: result.resumed,
-                previously_applied_count,
-                ..ApplyReport::default()
-            })
-        })
+    fn apply(
+        &mut self,
+        ops: &[Op],
+        state: &StateData,
+        journal: Option<&JournalSpec>,
+    ) -> anyhow::Result<ApplyReport> {
+        tokio::runtime::Runtime::new()?
+            .block_on(apply_with_requested_journal(journal, ops, state, true, self))
+    }
+}
+
+#[async_trait]
+impl Writer for MyAdapter {
+    type Error = anyhow::Error;
+
+    async fn create(
+        &mut self,
+        type_name: &TypeName,
+        fields: &Fields<BackendId>,
+    ) -> anyhow::Result<Created<anyhow::Error>> {
+        // your backend's create
+        match self.backend.create(type_name, fields).await {
+            Ok(id) => Ok(Created::New(id)),
+            Err(err) if err.is_conflict() => Ok(Created::Conflict(err.into())),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    async fn update(
+        &mut self,
+        type_name: &TypeName,
+        id: &BackendId,
+        fields: &Fields<BackendId>,
+    ) -> anyhow::Result<()> {
+        Ok(self.backend.update(type_name, id, fields).await?)
+    }
+
+    async fn delete(&mut self, type_name: &TypeName, id: &BackendId) -> anyhow::Result<()> {
+        Ok(self.backend.delete(type_name, id).await?)
+    }
+
+    async fn find(
+        &mut self,
+        type_name: &TypeName,
+        key: &Key<BackendId>,
+    ) -> anyhow::Result<Option<BackendId>> {
+        Ok(self.backend.find(type_name, key).await?)
     }
 }
 ```
+
+a create the backend refuses because an object already holds the key answers
+`Created::Conflict` with the backend's error. the loop then asks `find` for that
+object and binds the create to it, reported as `adopted`, or fails with the
+backend's error when there is none. the `true` above allows that binding;
+alembic checks the report of an external adapter after its write, and refuses
+one with an adopted create when the plan was made with `--no-adopt`.
+
+a writer whose backend takes several objects in one request raises `batch_size`
+and implements `create_batch`, `update_batch` and `delete_batch`. `Writer::Error`
+can be a type of your own that converts from `RetryApplyError` and `WriteError`
+and implements `AsRef<dyn Error + Send + Sync>`.
+
+the layer below is `apply_non_delete_with_requested_journal`, the retry loop on
+its own, with a `RetryApplyDriver` that applies one create or update as the plan
+holds it. it journals and retries, and leaves the backend ids, the refs and the
+deletes to the adapter: run the deletes after it, and `finish` the journal it
+returns once they are through.
 
 ### errors
 
