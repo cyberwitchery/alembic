@@ -1,0 +1,1 @@
+- `alembic-engine`: `apply_journaled` sends consecutive deletes of one type as one all-or-nothing batch to an `ApplyDriver` that raises the new `delete_batch_size` and implements the new `apply_delete_batch`, and logs why a batch failed before deleting its objects one at a time; the defaults keep every delete on its own (#550)

@@ -2108,6 +2108,144 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_resumed_run_resolves_refs_into_what_the_interrupted_run_created() {
+        let dir = tempdir().unwrap();
+        let state = StateStore::load(dir.path().join("state.json"))
+            .unwrap()
+            .with_journal_dir(dir.path().to_path_buf());
+        let field = |r#type| alembic_core::FieldSchema {
+            r#type,
+            required: true,
+            nullable: false,
+            description: None,
+            format: None,
+            pattern: None,
+        };
+        let string = || field(alembic_core::FieldType::String);
+        let schema = alembic_core::Schema {
+            types: std::collections::BTreeMap::from([
+                (
+                    "dcim.site".to_string(),
+                    alembic_core::TypeSchema {
+                        key: std::collections::BTreeMap::from([("name".to_string(), string())]),
+                        fields: std::collections::BTreeMap::from([
+                            ("name".to_string(), string()),
+                            ("slug".to_string(), string()),
+                        ]),
+                    },
+                ),
+                (
+                    "dcim.device".to_string(),
+                    alembic_core::TypeSchema {
+                        key: std::collections::BTreeMap::from([("name".to_string(), string())]),
+                        fields: std::collections::BTreeMap::from([
+                            ("name".to_string(), string()),
+                            (
+                                "site".to_string(),
+                                field(alembic_core::FieldType::Ref {
+                                    target: "dcim.site".to_string(),
+                                }),
+                            ),
+                        ]),
+                    },
+                ),
+            ]),
+        };
+        let ops = vec![
+            Op::Create {
+                uid: uid(1),
+                type_name: TypeName::new("dcim.site"),
+                desired: obj(
+                    uid(1),
+                    "dcim.site",
+                    key("name", json!("fra1")),
+                    json!({ "name": "FRA1", "slug": "fra1" }),
+                ),
+            },
+            Op::Create {
+                uid: uid(2),
+                type_name: TypeName::new("dcim.device"),
+                desired: obj(
+                    uid(2),
+                    "dcim.device",
+                    key("name", json!("leaf01")),
+                    json!({ "name": "leaf01", "site": uid(1).to_string() }),
+                ),
+            },
+        ];
+        let backend = || {
+            let server = MockServer::start();
+            mock_list(
+                &server,
+                "/api/core/object-types/",
+                json!([
+                    {
+                        "app_label": "dcim",
+                        "model": "site",
+                        "rest_api_endpoint": "/api/dcim/sites/",
+                        "features": ["custom-fields", "tags"]
+                    },
+                    {
+                        "app_label": "dcim",
+                        "model": "device",
+                        "rest_api_endpoint": "/api/dcim/devices/",
+                        "features": ["custom-fields", "tags"]
+                    }
+                ]),
+            );
+            server.mock(|when, then| {
+                when.method(GET).path("/api/extras/custom-fields/");
+                then.status(200).json_body(page(json!([])));
+            });
+            server
+        };
+
+        // run 1 creates the site, then the backend refuses the device.
+        let first = backend();
+        first.mock(|when, then| {
+            when.method(POST).path("/api/dcim/sites/");
+            then.status(201)
+                .json_body(json!({ "id": 7, "name": "FRA1", "slug": "fra1" }));
+        });
+        first.mock(|when, then| {
+            when.method(POST).path("/api/dcim/devices/");
+            then.status(400).json_body(json!({ "detail": "refused" }));
+        });
+        NetBoxAdapter::new(&first.base_url(), "token")
+            .unwrap()
+            .write(&schema, &ops, &state)
+            .await
+            .expect_err("the device create fails");
+
+        // run 2 skips the site and posts the device with the site's id from run 1.
+        let second = backend();
+        let site_create = second.mock(|when, then| {
+            when.method(POST).path("/api/dcim/sites/");
+            then.status(201)
+                .json_body(json!({ "id": 9, "name": "FRA1", "slug": "fra1" }));
+        });
+        let device_create = second.mock(|when, then| {
+            when.method(POST)
+                .path("/api/dcim/devices/")
+                .json_body(json!({ "name": "leaf01", "site": 7 }));
+            then.status(201)
+                .json_body(json!({ "id": 8, "name": "leaf01" }));
+        });
+        let report = NetBoxAdapter::new(&second.base_url(), "token")
+            .unwrap()
+            .write(&schema, &ops, &state)
+            .await
+            .unwrap();
+
+        site_create.assert_calls(0);
+        device_create.assert_calls(1);
+        assert_eq!(
+            report.resumed.iter().map(|op| op.uid).collect::<Vec<_>>(),
+            vec![uid(1)],
+        );
+    }
+
+    #[tokio::test]
     async fn observe_handles_empty_types_list() {
         let server = MockServer::start();
         let dir = tempdir().unwrap();
