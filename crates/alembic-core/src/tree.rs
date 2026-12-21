@@ -723,6 +723,21 @@ impl Observed {
         }
     }
 
+    /// this object with each field `schema` declares read as its type reads
+    /// it, whatever tag it was answered under. a value holding a ref stays as
+    /// it is: only the schema tells a ref from an id, so whoever answered one
+    /// has read the value as its type.
+    pub fn read_as(mut self, schema: &TypeSchema) -> Self {
+        for (name, value) in &mut self.fields {
+            let mut holds_ref = false;
+            value.for_each_ref(&mut |_| holds_ref = true);
+            if let (false, Some(field)) = (holds_ref, schema.fields.get(name)) {
+                *value = observed_value(&field.r#type, &value.to_json());
+            }
+        }
+        self
+    }
+
     /// the key fields with their values, refs still naming backend ids.
     pub fn key(&self) -> Key<BackendId> {
         self.ty.key_of(&self.fields)
@@ -800,57 +815,106 @@ pub fn read_value_with<I>(
     raw: &serde_json::Value,
     read_ref: &impl Fn(&str, &serde_json::Value) -> Option<Ref<I>>,
 ) -> Value<I> {
+    read_value_reporting(
+        field_type,
+        raw,
+        &|target, raw| read_ref(target, raw).ok_or(()),
+        &mut |_| {},
+    )
+}
+
+/// where a raw value and the type it is read as part ways.
+pub(crate) enum Misfit<'a, E> {
+    /// `raw` is not what `field_type` holds as written.
+    Value {
+        field_type: &'a FieldType,
+        raw: &'a serde_json::Value,
+    },
+    /// a ref its reader refused.
+    Ref(E),
+}
+
+/// the one read of a raw value against a field type. it always answers a
+/// value and tells `misfit` each place the two part ways: a number written as
+/// text still reads as the number, text failing its type's format stays that
+/// text, and what the type cannot read at all is kept as json. a top-level
+/// null is null, since whether a field may be null is its schema's to say.
+pub(crate) fn read_value_reporting<'a, I, E>(
+    field_type: &'a FieldType,
+    raw: &'a serde_json::Value,
+    read_ref: &impl Fn(&str, &serde_json::Value) -> Result<Ref<I>, E>,
+    misfit: &mut impl FnMut(Misfit<'a, E>),
+) -> Value<I> {
     use serde_json::Value as Raw;
     if raw.is_null() {
         return Value::Null;
     }
-    let reference = |target: &str, raw: &Raw| read_ref(target, raw).map(Value::Ref);
-    let read = match field_type {
-        FieldType::Ref { target } => reference(target, raw),
-        FieldType::ListRef { target } => raw.as_array().and_then(|items| {
-            items
-                .iter()
-                .map(|item| reference(target, item))
-                .collect::<Option<Vec<_>>>()
-                .map(Value::List)
+    let mut element = |item: &'a FieldType, entry: &'a Raw| {
+        if entry.is_null() {
+            misfit(Misfit::Value {
+                field_type: item,
+                raw: entry,
+            });
+        }
+        read_value_reporting(item, entry, read_ref, misfit)
+    };
+    // `Some(true)` fits, `Some(false)` reads all the same, `None` does not read.
+    let read: Option<(Value<I>, bool)> = match field_type {
+        FieldType::Ref { target } => match read_ref(target, raw) {
+            Ok(reference) => Some((Value::Ref(reference), true)),
+            Err(error) => {
+                misfit(Misfit::Ref(error));
+                return Value::Json(raw.clone());
+            }
+        },
+        FieldType::ListRef { target } => raw.as_array().map(|items| {
+            let mut refs = Vec::with_capacity(items.len());
+            for item in items {
+                match read_ref(target, item) {
+                    Ok(reference) => refs.push(Value::Ref(reference)),
+                    Err(error) => misfit(Misfit::Ref(error)),
+                }
+            }
+            if refs.len() == items.len() {
+                (Value::List(refs), true)
+            } else {
+                // every refused ref is told already.
+                (Value::Json(raw.clone()), true)
+            }
         }),
         FieldType::List { item } => raw.as_array().map(|items| {
-            Value::List(
-                items
-                    .iter()
-                    .map(|entry| read_value_with(item, entry, read_ref))
-                    .collect(),
-            )
+            let items = items.iter().map(|entry| element(item, entry));
+            (Value::List(items.collect()), true)
         }),
         FieldType::Map { value } => raw.as_object().map(|entries| {
-            Value::Map(
-                entries
-                    .iter()
-                    .map(|(name, entry)| (name.clone(), read_value_with(value, entry, read_ref)))
-                    .collect(),
-            )
+            let entries = entries
+                .iter()
+                .map(|(name, entry)| (name.clone(), element(value, entry)));
+            (Value::Map(entries.collect()), true)
         }),
         FieldType::Int => match raw {
-            Raw::Number(number) => Int::from_number(number).map(Value::Int),
-            Raw::String(text) => text.trim().parse::<i128>().ok().and_then(|value| {
-                (i128::from(i64::MIN)..=i128::from(u64::MAX))
-                    .contains(&value)
-                    .then_some(Value::Int(Int(value)))
-            }),
-            _ => None,
+            Raw::Number(number) => Int::from_number(number)
+                .map(|int| (Value::Int(int), number.is_u64() || number.is_i64())),
+            Raw::String(text) => text
+                .trim()
+                .parse::<i128>()
+                .ok()
+                .filter(|value| (i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(value))
+                .map(|value| (Value::Int(Int(value)), false)),
+            Raw::Null | Raw::Bool(_) | Raw::Array(_) | Raw::Object(_) => None,
         },
         FieldType::Float => match raw {
-            Raw::Number(number) => number.as_f64().map(Value::Float),
+            Raw::Number(number) => number.as_f64().map(|float| (Value::Float(float), true)),
             Raw::String(text) => text
                 .trim()
                 .parse::<f64>()
                 .ok()
                 .filter(|value| value.is_finite())
-                .map(Value::Float),
-            _ => None,
+                .map(|float| (Value::Float(float), false)),
+            Raw::Null | Raw::Bool(_) | Raw::Array(_) | Raw::Object(_) => None,
         },
-        FieldType::Bool => raw.as_bool().map(Value::Bool),
-        FieldType::Json => None,
+        FieldType::Bool => raw.as_bool().map(|flag| (Value::Bool(flag), true)),
+        FieldType::Json => Some((Value::Json(raw.clone()), true)),
         FieldType::String
         | FieldType::Text
         | FieldType::Uuid
@@ -862,9 +926,15 @@ pub fn read_value_with<I>(
         | FieldType::Prefix
         | FieldType::Mac
         | FieldType::Slug
-        | FieldType::Enum { .. } => raw.as_str().map(Value::str),
+        | FieldType::Enum { .. } => raw
+            .as_str()
+            .map(|text| (Value::str(text), validation::holds_text(field_type, text))),
     };
-    read.unwrap_or_else(|| Value::Json(raw.clone()))
+    let (value, fits) = read.unwrap_or_else(|| (Value::Json(raw.clone()), false));
+    if !fits {
+        misfit(Misfit::Value { field_type, raw });
+    }
+    value
 }
 
 /// the backend id a raw ref value names: a number, a string, or the `id` of a
@@ -1238,6 +1308,78 @@ mod tests {
                 tree.get(uid(DEVICE)).unwrap().fields["site"],
                 Value::Ref(Ref::new("site", uid(second)))
             );
+        }
+    }
+
+    #[test]
+    fn join_says_what_a_field_holds_in_place_of_its_type() {
+        let cases = [
+            (
+                json!({ "mtu": "1500" }),
+                "device.mtu: expected int, got string",
+            ),
+            (
+                json!({ "mtu": 1500.0 }),
+                "device.mtu: expected int, got number",
+            ),
+            (
+                json!({ "weight": "1.5" }),
+                "device.weight: expected float, got string",
+            ),
+            (
+                json!({ "up": "yes" }),
+                "device.up: expected bool, got string",
+            ),
+            (
+                json!({ "name": "Leaf 01" }),
+                "device.name: expected slug, got Leaf 01",
+            ),
+            (
+                json!({ "name": 7 }),
+                "device.name: expected slug, got number",
+            ),
+            (
+                json!({ "status": "retired" }),
+                "device.status: expected enum(active|planned), got retired",
+            ),
+            (
+                json!({ "status": 3 }),
+                "device.status: expected enum, got number",
+            ),
+            (
+                json!({ "tags": "core" }),
+                "device.tags: expected list, got string",
+            ),
+            (
+                json!({ "tags": [null] }),
+                "device.tags: expected string, got null",
+            ),
+            (
+                json!({ "labels": { "a": "1" } }),
+                "device.labels: expected int, got string",
+            ),
+            (
+                json!({ "sites": SITE }),
+                "device.sites: expected list_ref, got string",
+            ),
+            (
+                json!({ "sites": ["fra1"] }),
+                "device.sites: expected uuid, got fra1",
+            ),
+            (
+                json!({ "sites": [3] }),
+                "device.sites: expected uuid, got number",
+            ),
+            (
+                json!({ "site": 3 }),
+                "device.site: expected uuid, got number",
+            ),
+            (json!({ "up": null }), "device.up: expected bool, got null"),
+        ];
+        for (device, said) in cases {
+            let report = Tree::join(&inventory(device.clone())).unwrap_err();
+            let errors: Vec<_> = report.errors.iter().map(ToString::to_string).collect();
+            assert_eq!(errors, [format!("invalid value for {said}")], "{device}");
         }
     }
 
@@ -1845,6 +1987,95 @@ mod tests {
         assert_eq!(
             observed_value(&sites, &json!([7, { "id": 8 }])),
             Value::List(vec![backend_ref(7), backend_ref(8)])
+        );
+    }
+
+    #[test]
+    fn a_read_answers_a_value_and_tells_where_it_parts_from_its_type() {
+        // the value read, and what was told: each misfit as its raw value, a
+        // refused ref as `ref`.
+        fn read(field_type: &FieldType, raw: serde_json::Value) -> (Value, Vec<String>) {
+            let mut told = Vec::new();
+            let value = read_value_reporting(
+                field_type,
+                &raw,
+                &|target, raw| {
+                    uid_from_json(raw)
+                        .map(|uid| Ref::new(target, uid))
+                        .ok_or(())
+                },
+                &mut |misfit| {
+                    told.push(match misfit {
+                        Misfit::Value { raw, .. } => raw.to_string(),
+                        Misfit::Ref(()) => "ref".to_string(),
+                    })
+                },
+            );
+            (value, told)
+        }
+        let fits = |value: Value| (value, Vec::<String>::new());
+        let list = |item: FieldType| FieldType::List {
+            item: Box::new(item),
+        };
+        let refs = FieldType::ListRef {
+            target: "site".to_string(),
+        };
+        let kind = FieldType::Enum {
+            values: vec!["leaf".to_string()],
+        };
+
+        assert_eq!(read(&FieldType::Int, json!(1500)), fits(Value::int(1500)));
+        assert_eq!(
+            read(&FieldType::Int, json!("1500")),
+            (Value::int(1500), vec![r#""1500""#.to_string()])
+        );
+        assert_eq!(
+            read(&FieldType::Int, json!(2.0)),
+            (Value::int(2), vec!["2.0".to_string()])
+        );
+        assert_eq!(
+            read(&FieldType::Int, json!(true)),
+            (Value::Json(json!(true)), vec!["true".to_string()])
+        );
+        assert_eq!(read(&FieldType::Float, json!(3)), fits(Value::Float(3.0)));
+        assert_eq!(
+            read(&FieldType::Float, json!("1.5")),
+            (Value::Float(1.5), vec![r#""1.5""#.to_string()])
+        );
+        assert_eq!(
+            read(&FieldType::Slug, json!("FRA 1")),
+            (Value::str("FRA 1"), vec![r#""FRA 1""#.to_string()])
+        );
+        assert_eq!(read(&kind, json!("leaf")), fits(Value::str("leaf")));
+        assert_eq!(
+            read(&kind, json!("spine")),
+            (Value::str("spine"), vec![r#""spine""#.to_string()])
+        );
+        assert_eq!(
+            read(&FieldType::Json, json!({"a": 1})),
+            fits(Value::Json(json!({"a": 1})))
+        );
+        assert_eq!(read(&FieldType::Int, json!(null)), fits(Value::Null));
+        // an element is read on its own: the rest of the list stays typed.
+        assert_eq!(
+            read(&list(FieldType::Int), json!([1, null, "x"])),
+            (
+                Value::List(vec![Value::int(1), Value::Null, Value::Json(json!("x"))]),
+                vec!["null".to_string(), r#""x""#.to_string()]
+            )
+        );
+        // a list of refs is refs throughout or kept as it came.
+        assert_eq!(
+            read(&refs, json!([SITE, "fra1"])),
+            (Value::Json(json!([SITE, "fra1"])), vec!["ref".to_string()])
+        );
+        assert_eq!(
+            read(&refs, json!([SITE])),
+            fits(Value::List(vec![site_ref()]))
+        );
+        assert_eq!(
+            read(&refs, json!(SITE)),
+            (Value::Json(json!(SITE)), vec![format!("{SITE:?}")])
         );
     }
 

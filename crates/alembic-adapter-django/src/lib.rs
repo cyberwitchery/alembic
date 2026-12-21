@@ -2,7 +2,7 @@
 
 use crate::emit::{CommandRunner, DjangoConfig};
 use alembic_adapter_sdk::{AppliedOp, ApplyReport, Op};
-use alembic_core::{FieldFormat, FieldType, Inventory, Key, Object, Schema, TypeSchema};
+use alembic_core::{FieldFormat, FieldType, Node, Schema, TypeSchema};
 use alembic_engine::{pluralize, Emitter, StateStore};
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
@@ -27,11 +27,7 @@ impl DjangoAdapter {
 #[async_trait]
 impl Emitter for DjangoAdapter {
     async fn write(&self, schema: &Schema, ops: &[Op], _state: &StateStore) -> Result<ApplyReport> {
-        let mut inventory = Inventory {
-            scope: None,
-            schema: schema.clone(),
-            objects: Vec::new(),
-        };
+        let mut nodes = Vec::new();
         let mut apply_report = ApplyReport::default();
 
         for op in ops {
@@ -41,7 +37,7 @@ impl Emitter for DjangoAdapter {
                     type_name,
                     desired,
                 } => {
-                    inventory.objects.push(desired.to_object());
+                    nodes.push(desired.clone());
                     apply_report.applied.push(AppliedOp {
                         uid: *uid,
                         type_name: type_name.clone(),
@@ -59,7 +55,7 @@ impl Emitter for DjangoAdapter {
         }
 
         let runner = CommandRunner::new();
-        emit::run_emit(&runner, &inventory, &self.config)?;
+        emit::run_emit(&runner, schema, &nodes, &self.config)?;
         Ok(apply_report)
     }
 }
@@ -334,17 +330,18 @@ fn validate_schema_names(schema: &Schema) -> Result<()> {
 
 pub fn emit_django_app(
     app_dir: &Path,
-    inventory: &Inventory,
+    schema: &Schema,
+    nodes: &[Node],
     options: DjangoEmitOptions,
 ) -> Result<()> {
-    validate_schema_names(&inventory.schema)?;
+    validate_schema_names(schema)?;
     fs::create_dir_all(app_dir)?;
     let app_name = app_dir
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("alembic_app");
 
-    let models = build_models(&inventory.schema)?;
+    let models = build_models(schema)?;
 
     let rendered = render_files(&models, &options);
     fs::write(app_dir.join(GENERATED_MODELS), rendered.models)?;
@@ -357,7 +354,7 @@ pub fn emit_django_app(
 
     let fixtures_dir = app_dir.join(FIXTURES_DIR);
     fs::create_dir_all(&fixtures_dir)?;
-    let entries = fixture_entries(app_name, &models, inventory)?;
+    let entries = fixture_entries(app_name, &models, nodes)?;
     fs::write(
         fixtures_dir.join(FIXTURE_FILE),
         format!("{}\n", serde_json::to_string_pretty(&entries)?),
@@ -973,9 +970,9 @@ fn serializer_fields(model: &ModelSpec) -> Vec<&str> {
 /// `datetime.fromisoformat` declines, and below python 3.11 `fromisoformat`
 /// declines a trailing `Z`. rfc 3339 lets the inventory write either case, so
 /// the two meet here rather than in `validate`.
-fn fixture_value(spec: &FieldSpec, value: &Value) -> Value {
+fn fixture_value(spec: &FieldSpec, value: &alembic_core::Value) -> Value {
     match (&spec.field_type, value) {
-        (DjangoFieldType::DateTime, Value::String(raw)) => {
+        (DjangoFieldType::DateTime, alembic_core::Value::Str(raw)) => {
             // rfc 3339 fixes the separator at index 10, after `full-date`.
             let mut out = raw.clone();
             if out.as_bytes().get(10) == Some(&b't') {
@@ -983,61 +980,50 @@ fn fixture_value(spec: &FieldSpec, value: &Value) -> Value {
             }
             Value::String(out)
         }
-        _ => value.clone(),
+        _ => value.to_json(),
     }
 }
 
-/// the ir objects as a django fixture: the uid is the primary key, so relations
+/// the nodes as a django fixture: the uid is the primary key, so relations
 /// carry over as-is and `loaddata` is idempotent across runs.
-fn fixture_entries(
-    app_name: &str,
-    models: &[ModelSpec],
-    inventory: &Inventory,
-) -> Result<Vec<Value>> {
-    let objects: &[Object] = &inventory.objects;
+fn fixture_entries(app_name: &str, models: &[ModelSpec], nodes: &[Node]) -> Result<Vec<Value>> {
     let by_type: BTreeMap<&str, &ModelSpec> = models
         .iter()
         .map(|model| (model.type_name.as_str(), model))
         .collect();
 
-    let mut entries: Vec<(String, String, Value)> = Vec::with_capacity(objects.len());
-    for object in objects {
-        let type_name = object.type_name.as_str();
+    let mut entries: Vec<(String, String, Value)> = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let type_name = node.type_name().as_str();
         let model = by_type.get(type_name).ok_or_else(|| {
             anyhow!(
                 "object {} has type '{type_name}' which is not in the schema",
-                object.uid
+                node.uid
             )
         })?;
 
         let mut fields = Map::new();
         for spec in &model.fields {
-            match object.fields.get(&spec.name) {
-                Some(Value::Null) | None => {}
+            match node.fields.get(&spec.name) {
+                Some(alembic_core::Value::Null) | None => {}
                 Some(value) => {
                     fields.insert(spec.name.clone(), fixture_value(spec, value));
                 }
             }
         }
         // whatever the schema does not model stays in the envelope blob, so
-        // nothing in the inventory is dropped on the way into the app.
-        let leftovers: Map<String, Value> = object
+        // nothing a node holds is dropped on the way into the app.
+        let leftovers: Map<String, Value> = node
             .fields
             .iter()
             .filter(|(name, _)| !model.fields.iter().any(|spec| &spec.name == *name))
-            .map(|(name, value)| (name.clone(), value.clone()))
+            .map(|(name, value)| (name.clone(), value.to_json()))
             .collect();
-        let key = inventory
-            .schema
-            .types
-            .get(type_name)
-            .and_then(|type_schema| Key::read(type_schema, &object.fields))
-            .ok_or_else(|| anyhow!("object {} has no key", object.uid))?;
-        fields.insert("key".to_string(), Value::String(key.to_string()));
+        fields.insert("key".to_string(), Value::String(node.key().to_string()));
         fields.insert("attrs".to_string(), Value::Object(leftovers));
 
         let model_label = format!("{app_name}.{}", model.class_name.to_lowercase());
-        let pk = object.uid.to_string();
+        let pk = node.uid.to_string();
         entries.push((
             model_label.clone(),
             pk.clone(),
@@ -1296,10 +1282,16 @@ fn default_views_stub() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alembic_core::{FieldSchema, JsonMap, TypeName};
+    use alembic_core::{FieldSchema, Inventory, JsonMap, Object, Tree, TypeName};
     use serde_json::json;
     use tempfile::tempdir;
     use uuid::Uuid;
+
+    /// emit `inventory` as the engine hands it over: joined with its schema.
+    fn emit(app_dir: &Path, inventory: &Inventory, options: DjangoEmitOptions) -> Result<()> {
+        let tree = Tree::join(inventory).unwrap_or_else(|report| panic!("{:?}", report.errors));
+        emit_django_app(app_dir, tree.schema(), tree.nodes(), options)
+    }
 
     fn attrs_map(pairs: Vec<(&str, Value)>) -> JsonMap {
         JsonMap::from(
@@ -1428,7 +1420,6 @@ mod tests {
                     ("site", json!(Uuid::from_u128(2).to_string())),
                     ("role", json!("leaf")),
                     ("device_type", json!("leaf-switch")),
-                    ("unmodelled", json!("kept in attrs")),
                 ]),
             ),
             obj(
@@ -1456,7 +1447,7 @@ mod tests {
 
     fn emit_to_temp(inventory: &Inventory) -> tempfile::TempDir {
         let dir = tempdir().unwrap();
-        emit_django_app(dir.path(), inventory, DjangoEmitOptions::default()).unwrap();
+        emit(dir.path(), inventory, DjangoEmitOptions::default()).unwrap();
         dir
     }
 
@@ -1841,7 +1832,7 @@ mod tests {
             objects: vec![],
         };
         let dir = tempdir().unwrap();
-        let err = emit_django_app(dir.path(), &inventory, DjangoEmitOptions::default())
+        let err = emit(dir.path(), &inventory, DjangoEmitOptions::default())
             .expect_err("colliding model names must fail");
         assert!(err.to_string().contains("DcimSite"), "{err}");
     }
@@ -1865,7 +1856,8 @@ mod tests {
             objects: vec![],
         };
         let dir = tempdir().unwrap();
-        let err = emit_django_app(dir.path(), &inventory, DjangoEmitOptions::default())
+        let options = DjangoEmitOptions::default();
+        let err = emit_django_app(dir.path(), &inventory.schema, &[], options)
             .expect_err("a relation to a type outside the model must fail");
         assert!(err.to_string().contains("dcim.site"), "{err}");
     }
@@ -1928,9 +1920,31 @@ mod tests {
             json!(Uuid::from_u128(2).to_string())
         );
         assert_eq!(device["fields"]["key"], json!("{\"name\":\"leaf01\"}"));
-        // what the schema does not model stays in the envelope blob.
+        assert_eq!(device["fields"]["attrs"], json!({}));
+    }
+
+    #[test]
+    fn a_field_the_schema_does_not_model_stays_in_attrs() {
+        let tree = Tree::join(&sample_inventory()).unwrap();
+        let mut device = tree.nodes()[0].clone();
+        device.fields.insert(
+            "unmodelled".to_string(),
+            alembic_core::Value::str("kept in attrs"),
+        );
+        let dir = tempdir().unwrap();
+        emit_django_app(
+            dir.path(),
+            tree.schema(),
+            &[device],
+            DjangoEmitOptions::default(),
+        )
+        .unwrap();
+        let fixture: Value = serde_json::from_str(
+            &fs::read_to_string(dir.path().join(FIXTURES_DIR).join(FIXTURE_FILE)).unwrap(),
+        )
+        .unwrap();
         assert_eq!(
-            device["fields"]["attrs"],
+            fixture[0]["fields"]["attrs"],
             json!({"unmodelled": "kept in attrs"})
         );
     }
@@ -2029,40 +2043,12 @@ mod tests {
     }
 
     #[test]
-    fn an_object_without_one_of_its_key_fields_is_refused() {
-        let mut inventory = keyed_inventory();
-        inventory.objects[1].fields.remove("site");
-        let err = emit_error(&inventory);
-        assert!(
-            err.contains(&format!("object {} has no key", Uuid::from_u128(1))),
-            "{err}"
-        );
-    }
-
-    #[test]
     fn key_fields_lead_the_model_in_key_order() {
         let inventory = keyed_inventory();
         let model = model_spec_from_schema("dcim.device", &inventory.schema.types["dcim.device"]);
         let names: Vec<&str> = model.fields.iter().map(|spec| spec.name.as_str()).collect();
         assert_eq!(names, ["site", "name", "unit"]);
         assert_eq!(model.key_fields, ["site", "name"]);
-    }
-
-    #[test]
-    fn a_plan_s_nodes_emit_the_fixture_their_objects_do() {
-        // `write` hands `emit` each created node as `to_object` gives it.
-        let inventory = keyed_inventory();
-        let tree = alembic_core::Tree::join(&inventory).unwrap();
-        let from_nodes = Inventory {
-            scope: None,
-            schema: inventory.schema.clone(),
-            objects: tree.nodes().iter().map(|node| node.to_object()).collect(),
-        };
-        // the model label carries the app directory's name, so compare the rest.
-        let (emitted, direct) = (fixture_of(&from_nodes), fixture_of(&inventory));
-        for uid in [1, 2] {
-            assert_eq!(fixture_fields(&emitted, uid), fixture_fields(&direct, uid));
-        }
     }
 
     #[test]
@@ -2113,7 +2099,7 @@ mod tests {
         fs::write(&models_path, "# user models\n").unwrap();
         fs::write(&admin_path, "# user admin\n").unwrap();
 
-        emit_django_app(
+        emit(
             dir.path(),
             &sample_inventory(),
             DjangoEmitOptions::default(),
@@ -2134,7 +2120,7 @@ mod tests {
         fs::write(&admin_path, default_admin_stub()).unwrap();
         fs::write(&views_path, default_views_stub()).unwrap();
 
-        emit_django_app(
+        emit(
             dir.path(),
             &sample_inventory(),
             DjangoEmitOptions::default(),
@@ -2225,7 +2211,7 @@ mod tests {
         // without django-filter installed there is no backend to honour them, and
         // a filter that silently returns everything is worse than none.
         let dir = tempdir().unwrap();
-        emit_django_app(
+        emit(
             dir.path(),
             &sample_inventory(),
             DjangoEmitOptions {
@@ -2238,7 +2224,7 @@ mod tests {
         assert!(!generated(&dir, GENERATED_VIEWS).contains("filterset_fields"));
 
         let dir = tempdir().unwrap();
-        emit_django_app(
+        emit(
             dir.path(),
             &sample_inventory(),
             DjangoEmitOptions {
@@ -2258,7 +2244,7 @@ mod tests {
     #[test]
     fn schema_route_is_wired_when_drf_can_serve_it() {
         let dir = tempdir().unwrap();
-        emit_django_app(
+        emit(
             dir.path(),
             &sample_inventory(),
             DjangoEmitOptions {
@@ -2302,7 +2288,7 @@ mod tests {
 
     fn emit_error(inventory: &Inventory) -> String {
         let dir = tempdir().unwrap();
-        let result = emit_django_app(dir.path(), inventory, DjangoEmitOptions::default());
+        let result = emit(dir.path(), inventory, DjangoEmitOptions::default());
         result
             .expect_err("expected emit to reject the schema")
             .to_string()
@@ -2429,7 +2415,7 @@ mod tests {
             schema: Schema { types },
             objects: vec![],
         };
-        emit_django_app(dir.path(), &inventory, DjangoEmitOptions::default()).unwrap();
+        emit(dir.path(), &inventory, DjangoEmitOptions::default()).unwrap();
     }
 
     #[test]

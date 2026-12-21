@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 
-/// full plan document.
+/// full plan document. reading one holds its ops to its schema.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "PlanFile")]
 pub struct Plan {
     /// schema definitions required for apply.
     pub schema: Schema,
@@ -31,6 +31,85 @@ pub struct Plan {
     /// `--no-adopt`), so apply's stale check re-diffs the same way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adopt_by_key: Option<bool>,
+}
+
+/// a plan as its document holds it, before its ops are held to its schema.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanFile {
+    schema: Schema,
+    ops: Vec<Op>,
+    summary: Option<PlanSummary>,
+    #[serde(default)]
+    schema_preview: Option<ProvisionReport>,
+    #[serde(default)]
+    effects: Option<Effects>,
+    #[serde(default)]
+    adopt_by_key: Option<bool>,
+}
+
+impl TryFrom<PlanFile> for Plan {
+    type Error = String;
+
+    fn try_from(file: PlanFile) -> Result<Self, Self::Error> {
+        let plan = Plan {
+            schema: file.schema,
+            ops: file.ops,
+            summary: file.summary,
+            schema_preview: file.schema_preview,
+            effects: file.effects,
+            adopt_by_key: file.adopt_by_key,
+        };
+        let unfit = plan.unfit();
+        if unfit.is_empty() {
+            Ok(plan)
+        } else {
+            Err(unfit.join("; "))
+        }
+    }
+}
+
+impl Plan {
+    /// what of the nodes this plan writes is not what its schema types: each
+    /// is keyed as its type is, and is what the join reads its plain form as.
+    fn unfit(&self) -> Vec<String> {
+        let declared = alembic_core::tree::types(&self.schema);
+        let desired: Vec<(usize, &Node)> = self
+            .ops
+            .iter()
+            .enumerate()
+            .filter_map(|(position, op)| match op {
+                Op::Create { desired, .. } | Op::Update { desired, .. } => {
+                    Some((position, desired))
+                }
+                Op::Delete { .. } => None,
+            })
+            .collect();
+        let mut unfit: Vec<(usize, String)> = desired
+            .iter()
+            .filter_map(|(position, node)| {
+                let ty = declared.get(node.type_name().as_str())?;
+                (node.ty.key != ty.key).then(|| {
+                    let said = format!(
+                        "{} is keyed on {}, which the plan's schema keys on {}",
+                        ty.name,
+                        node.ty.key.join(", "),
+                        ty.key.join(", ")
+                    );
+                    (*position, said)
+                })
+            })
+            .collect();
+        let nodes = desired.iter().map(|(_, node)| *node);
+        for (index, error) in alembic_core::validation::check_nodes(&self.schema, nodes) {
+            unfit.push((desired[index].0, error.to_string()));
+        }
+        unfit.sort();
+        unfit
+            .into_iter()
+            .map(|(position, said)| format!("ops[{position}]: {said}"))
+            .collect()
+    }
 }
 
 /// the kind of effects applying a plan has on its backend.
@@ -142,7 +221,8 @@ impl Observation {
 
     /// an observation of what an external adapter answered. `schema` keys
     /// each object of a type it declares: the adapter was handed it and need
-    /// not repeat the key, but may not contradict it.
+    /// not repeat the key, but may not contradict it. each declared field is
+    /// read as its type reads it.
     pub fn keyed(schema: &Schema, objects: impl IntoIterator<Item = Observed>) -> Result<Self> {
         let declared = alembic_core::tree::types(schema);
         let mut observation = Self::default();
@@ -157,6 +237,9 @@ impl Observation {
                     ));
                 }
                 object.ty = std::sync::Arc::clone(ty);
+            }
+            if let Some(type_schema) = schema.types.get(object.ty.name.as_str()) {
+                object = object.read_as(type_schema);
             }
             observation.insert(object)?;
         }
@@ -491,6 +574,7 @@ mod tests {
             "fields": {
                 "site": { "type": "ref", "target": "dcim.site" },
                 "name": { "type": "string" },
+                "units": { "type": "int" },
             },
         } } }))
         .unwrap()
@@ -525,6 +609,41 @@ mod tests {
             &observation.objects()[0].ty,
             &observation.objects()[1].ty
         ));
+    }
+
+    #[test]
+    fn keyed_reads_each_value_as_the_schema_types_it() {
+        use alembic_core::Ref;
+        let mut object = answered("dcim.device", &[], 1);
+        object.fields = [
+            // answered under tags that say nothing of the schema...
+            ("name".to_string(), Value::Json(json!("leaf01"))),
+            ("units".to_string(), Value::str("2")),
+            ("site".to_string(), Value::int(7)),
+            // ...and a field the schema does not declare.
+            ("serial".to_string(), Value::str("x1")),
+        ]
+        .into();
+        let mut generic = answered("dcim.device", &[], 2);
+        let vlan = Value::Ref(Ref::new("ipam.vlan", BackendId::Int(9)));
+        generic.fields = [("site".to_string(), vlan.clone())].into();
+
+        let observation = Observation::keyed(&schema(), [object, generic]).unwrap();
+
+        let [read, kept] = observation.objects() else {
+            panic!("expected two objects");
+        };
+        assert_eq!(read.fields["name"], Value::str("leaf01"));
+        assert_eq!(read.fields["units"], Value::int(2));
+        assert_eq!(
+            read.fields["site"],
+            Value::Ref(Ref::new("dcim.site", BackendId::Int(7)))
+        );
+        assert_eq!(read.fields["serial"], Value::str("x1"));
+        assert_eq!(
+            kept.fields["site"], vlan,
+            "an answered ref says its own type"
+        );
     }
 
     #[test]
@@ -639,31 +758,90 @@ mod tests {
         assert_eq!(plan.schema.types["dcim.cable"].key, ["label"]);
     }
 
-    /// a plan's ops hold the tree as it is: each value says what it is, so the
-    /// file reads back without the schema.
-    #[test]
-    fn a_plan_writes_its_ops_tagged_and_reads_them_back() {
-        let raw = json!({
-            "schema": { "types": {} },
+    /// a plan declaring a device keyed on `name`, with one create of `fields`.
+    fn plan_creating(
+        type_name: &str,
+        key: &[&str],
+        fields: serde_json::Value,
+    ) -> serde_json::Value {
+        json!({
+            "schema": { "types": { "dcim.device": {
+                "key": ["name"],
+                "fields": {
+                    "name": { "type": "string" },
+                    "units": { "type": "int" },
+                    "site": { "type": "ref", "target": "dcim.site" },
+                },
+            } } },
             "ops": [{
                 "op": "create",
                 "uid": "00000000-0000-0000-0000-000000000002",
-                "type_name": "dcim.device",
+                "type_name": type_name,
                 "desired": {
                     "uid": "00000000-0000-0000-0000-000000000002",
-                    "type": "dcim.device",
-                    "key": ["name"],
-                    "fields": {
-                        "name": { "str": "leaf01" },
-                        "units": { "int": 2 },
-                        "site": { "ref": {
-                            "type": "dcim.site",
-                            "id": "00000000-0000-0000-0000-000000000001",
-                        } },
-                    },
+                    "type": type_name,
+                    "key": key,
+                    "fields": fields,
                 },
             }],
-        });
+        })
+    }
+
+    fn site_ref(type_name: &str) -> serde_json::Value {
+        json!({ "ref": { "type": type_name, "id": "00000000-0000-0000-0000-000000000001" } })
+    }
+
+    #[test]
+    fn a_plan_whose_desired_node_is_not_what_its_schema_types_is_refused() {
+        let leaf = json!({ "str": "leaf01" });
+        let cases = [
+            (
+                plan_creating("dcim.device", &["name"], json!({ "name": leaf, "units": { "str": "2" } })),
+                r#"ops[0]: invalid value for dcim.device.units: expected int, got string"#,
+            ),
+            (
+                plan_creating("dcim.device", &["name"], json!({ "name": leaf, "units": { "json": 2 } })),
+                r#"ops[0]: invalid value for dcim.device.units: expected int, got {"json":2}"#,
+            ),
+            (
+                plan_creating("dcim.device", &["name"], json!({ "name": leaf, "site": site_ref("ipam.vlan") })),
+                "ops[0]: reference type mismatch dcim.device.site -> 00000000-0000-0000-0000-000000000001 (expected dcim.site, got ipam.vlan)",
+            ),
+            (
+                plan_creating("dcim.device", &["name"], json!({ "name": leaf, "serial": { "str": "x1" } })),
+                "ops[0]: extra field dcim.device.serial",
+            ),
+            (
+                plan_creating("dcim.device", &["name"], json!({ "units": { "int": 2 } })),
+                "ops[0]: missing key field dcim.device.name",
+            ),
+            (
+                plan_creating("dcim.rack", &["name"], json!({ "name": leaf })),
+                "ops[0]: unknown type: dcim.rack",
+            ),
+            (
+                plan_creating("dcim.device", &["site", "name"], json!({ "name": leaf })),
+                "ops[0]: dcim.device is keyed on site, name, which the plan's schema keys on name",
+            ),
+        ];
+        for (raw, said) in cases {
+            let err = serde_json::from_value::<Plan>(raw.clone()).unwrap_err();
+            assert_eq!(err.to_string(), said, "{raw}");
+        }
+    }
+
+    /// a plan's ops hold the tree as it is: each value says what it is.
+    #[test]
+    fn a_plan_writes_its_ops_tagged_and_reads_them_back() {
+        let raw = plan_creating(
+            "dcim.device",
+            &["name"],
+            json!({
+                "name": { "str": "leaf01" },
+                "units": { "int": 2 },
+                "site": site_ref("dcim.site"),
+            }),
+        );
         let plan: Plan = serde_json::from_value(raw.clone()).unwrap();
         let [Op::Create { desired, .. }] = plan.ops.as_slice() else {
             panic!("expected one create, got {:?}", plan.ops);

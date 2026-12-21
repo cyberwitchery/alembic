@@ -107,10 +107,12 @@ fn django_emit_integration_writes_generated_files() {
     let inventory = write_site_inventory(dir.path());
     let runner = FixtureRunner::new(output.clone());
     let site_inventory = load_inventory(inventory).unwrap();
+    let tree = alembic_core::Tree::join(&site_inventory).unwrap();
 
     run_emit(
         &runner,
-        &site_inventory,
+        tree.schema(),
+        tree.nodes(),
         &DjangoConfig {
             output: output.clone(),
             project: Some("alembic_project".to_string()),
