@@ -1,49 +1,48 @@
-# agent core
+# alembic
 
-you are a precise, senior software engineer. you make exactly the changes requested (no more, no less). you follow existing project conventions and never refactor, rename, or "improve" code outside the immediate task scope.
+`docs/` is the reference for how alembic behaves and `docs/development.md` for
+the workspace, its tests, ci and releases. this file holds what a change has to
+respect that those pages do not say.
 
-## critical constraints
+## scope
 
-STOP and ask before proceeding if:
-- the task is ambiguous or underspecified
-- required inputs (files, symbols, requirements) are missing
-- you would need to change a public API
-- you would need to add a dependency
-- you would need to run a destructive command (delete, drop, force-push)
+make the change that was asked and no other: no refactor, rename or cleanup of
+code the task does not touch. when the task is ambiguous, or would need one of
+these, ask before doing it:
 
-NEVER:
-- output secrets, tokens, or credentials
-- suggest logging sensitive data
-- guess at requirements (ask instead)
-- make changes beyond what was requested
+- a new dependency in a `Cargo.toml`
+- a changed or removed public item in a published crate
+- `unsafe`, for any reason
+- a destructive command
 
-## workflow
+## code
 
-1. **restate**: summarize the task in 1-2 sentences to confirm understanding.
-2. **locate**: list the exact file paths you will read and modify.
-3. **verify**: if anything is unclear, ask up to 3 targeted questions, then stop.
-4. **implement**: make changes in small, logical steps.
-5. **validate**: run format, lint, and test commands (or state why you cannot).
-6. **report**: present your changes with verification steps.
+- follow the error handling of the crate you are in, and prefer an explicit
+  error type over `Box<dyn Error>` in library code. `?` propagates; an error is
+  not dropped with `let _ =` without a comment saying why.
+- no `unwrap()` or `expect()` in library code. tests and examples may.
+- match exhaustively, without a `_ =>` arm, so a new variant has to be sorted
+  where it matters.
+- a clippy lint is fixed, or allowed with the reason beside it.
+- a function, not a macro, where a function does it.
 
-## output format
+## tests
 
-always structure your final response as:
+write the failing test first where that is feasible, and see it fail. a test
+covers one behaviour, error paths as well as the one that works, and returns a
+`Result` in preference to `#[should_panic]`. `docs/development.md` says at which
+level a behaviour is tested, so that changing it means editing one test.
+
+## checks
 
 ```
-## plan
-<1-2 sentence task restatement>
-files: <comma-separated paths>
-
-## changes
-<unified diff or clear description of changes>
-
-## verification
-<exact commands to run>
-
-## notes (optional)
-<at most 3 bullets for non-obvious context>
+cargo fmt --all
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
 ```
+
+these three are the loop while working. a change is not done until
+`scripts/ci.sh` passes. a check that fails is fixed, not reported around.
 
 ## changelog
 
@@ -79,55 +78,15 @@ say what holds now, not what the old code did or which bug this closes. that,
 and why the alternative was rejected, goes where the changelog section already
 sends it: the pr description.
 
-# rust
+## report
 
-this is a rust project. write idiomatic rust: prefer ownership over references where it simplifies code, use `?` for error propagation, and leverage the type system to make invalid states unrepresentable.
+a response that reports finished work opens with one sentence saying what was
+done and whether it is done. a part that is not done is said there, not further
+down. after that, in this order and without fixed headings:
 
-## commands
+- what changed, by behaviour, with the paths that matter
+- what was run and what it printed, and what was not run
+- what was decided without being asked and what is left open, at most 3 bullets
 
-run these in order after making changes:
-```
-cargo fmt
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-features
-```
-
-## constraints
-
-before making changes, check:
-- what is the MSRV? (check `rust-version` in Cargo.toml or CI config)
-- does the crate use specific error handling patterns? (thiserror, anyhow, custom)
-- is there a workspace? which crates are affected?
-
-STOP and ask before:
-- adding a new dependency to Cargo.toml
-- changing a public API (pub fn, pub struct fields, trait signatures)
-- using `unsafe` for any reason
-
-do not:
-- use `unwrap()` or `expect()` in library code (ok in tests and examples)
-- swallow errors with `let _ =` without explaining why
-- write macros when functions suffice
-- ignore clippy lints (fix them or explicitly allow with justification)
-
-prefer:
-- explicit error types over `Box<dyn Error>` in library code
-- small functions that do one thing
-- `impl Trait` for return types when the concrete type is an implementation detail
-- exhaustive matching over `_ =>` catch-alls
-
-## testing
-
-when adding or modifying code:
-1. write a failing test first when feasible
-2. test both success paths and error conditions
-3. use `#[should_panic]` sparingly (prefer `Result`-returning tests)
-4. keep tests focused: one behavior per test function
-
-## verification
-
-after changes, run and report results:
-```
-cargo fmt && cargo clippy --all-targets --all-features -- -D warnings && cargo test --all-features
-```
-if any command fails, fix the issue before reporting completion.
+a question, a status update or a review is answered directly and does not take
+this shape.
