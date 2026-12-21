@@ -1,19 +1,321 @@
+use crate::adapter_ops::{lower, Ids};
 use alembic_adapter_sdk::apply_retry::{
-    apply_non_delete_with_journal, JournalGuard, RetryApplyDriver, RetryApplyError,
-    RetryApplyResult,
+    apply_non_delete_with_journal, is_missing_ref_error, JournalGuard, RetryApplyDriver,
+    RetryApplyError, RetryApplyResult,
 };
-use alembic_adapter_sdk::{AppliedOp, ApplyReport, Op};
+use alembic_adapter_sdk::{AppliedOp, ApplyReport, BackendId, Op};
+use alembic_core::{Fields, Key, TypeName};
+use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 
-/// what `apply_journaled` needs from an adapter beyond the retry loop. the map its ops
-/// resolve references through stays the driver's, keyed in its backend's own id type.
+/// what a create answered.
+#[derive(Debug)]
+pub enum Created {
+    /// the new object's backend id.
+    New(BackendId),
+    /// the backend refused the create in a way an object already holding the key would
+    /// explain; holds the backend's error, for when no such object is found.
+    Conflict(anyhow::Error),
+}
+
+/// the writes a backend performs for [`apply_journaled`]. every object arrives as the
+/// backend holds it: a ref is the backend id of its target.
 #[async_trait]
-pub trait ApplyDriver: RetryApplyDriver {
-    /// add applied ops to the resolved map. `apply_journaled` calls it with the ops a
-    /// journal hands back, in place of `resume`, and with this run's before the deletes.
+pub trait Writer: Send {
+    async fn create(&mut self, type_name: &TypeName, fields: &Fields<BackendId>)
+        -> Result<Created>;
+
+    async fn update(
+        &mut self,
+        type_name: &TypeName,
+        id: &BackendId,
+        fields: &Fields<BackendId>,
+    ) -> Result<()>;
+
+    /// delete the object `id` names. one that is gone already is deleted.
+    async fn delete(&mut self, type_name: &TypeName, id: &BackendId) -> Result<()>;
+
+    /// the backend id of the object holding `key`, `None` when there is none. several
+    /// objects holding it is an error: alembic never picks among them.
+    async fn find(
+        &mut self,
+        type_name: &TypeName,
+        key: &Key<BackendId>,
+    ) -> Result<Option<BackendId>>;
+
+    /// how many consecutive creates, updates or deletes of one type the batch methods
+    /// take at once. 1, the default, sends every object on its own.
+    fn batch_size(&self) -> usize {
+        1
+    }
+
+    /// create `objects`, all or nothing, and return their backend ids in order. called
+    /// only by a writer raising `batch_size`.
+    async fn create_batch(
+        &mut self,
+        type_name: &TypeName,
+        _objects: &[Fields<BackendId>],
+    ) -> Result<Vec<BackendId>> {
+        Err(anyhow!("{type_name} takes no batch of creates"))
+    }
+
+    /// update `objects`, all or nothing. called only by a writer raising `batch_size`.
+    async fn update_batch(
+        &mut self,
+        type_name: &TypeName,
+        _objects: &[(BackendId, Fields<BackendId>)],
+    ) -> Result<()> {
+        Err(anyhow!("{type_name} takes no batch of updates"))
+    }
+
+    /// delete `ids`, all or nothing. called only by a writer raising `batch_size`.
+    async fn delete_batch(&mut self, type_name: &TypeName, _ids: &[BackendId]) -> Result<()> {
+        Err(anyhow!("{type_name} takes no batch of deletes"))
+    }
+}
+
+/// an internal adapter's whole apply: creates and updates through the journaled retry
+/// loop, then the deletes in plan order. the loop keeps the backend id of every uid,
+/// hands `writer` each object with its refs as those ids, binds a create the backend
+/// refuses to the object already holding its key, and finds by key what has no id.
+pub async fn apply_journaled<W: Writer>(
+    state: &crate::StateStore,
+    adapter_name: &str,
+    ops: &[Op],
+    writer: &mut W,
+) -> Result<ApplyReport> {
+    let mut ids = Ids::from_state(state);
+    // a create's uid may still be bound to the object it replaces.
+    for op in ops {
+        if let Op::Create { uid, type_name, .. } = op {
+            ids.remove(type_name.as_str(), uid);
+        }
+    }
+    drive(state, adapter_name, ops, &mut WriteLoop { writer, ids }).await
+}
+
+/// [`apply_journaled`]'s driver: the id map, and each op as calls on the writer.
+struct WriteLoop<'a, W> {
+    writer: &'a mut W,
+    ids: Ids,
+}
+
+impl<W: Writer> WriteLoop<'_, W> {
+    /// the backend id an update or delete addresses: the op's own, the one this run or
+    /// state bound, or the object holding `key`.
+    async fn id_of(
+        &mut self,
+        op: &Op,
+        backend_id: Option<&BackendId>,
+        key: &Key,
+    ) -> Result<Option<BackendId>> {
+        let type_name = op.type_name();
+        if let Some(id) = backend_id.or_else(|| self.ids.get(type_name.as_str(), &op.uid())) {
+            return Ok(Some(id.clone()));
+        }
+        let key = Key(lower(&key.0, &self.ids)?);
+        self.writer.find(type_name, &key).await
+    }
+
+    /// the backend id of an op in a batch, which is never looked up by key.
+    fn known_id(&self, op: &Op, backend_id: Option<&BackendId>) -> Result<BackendId> {
+        backend_id
+            .or_else(|| self.ids.get(op.type_name().as_str(), &op.uid()))
+            .cloned()
+            .ok_or_else(|| anyhow!("{} has no known backend id", op.type_name()))
+    }
+
+    fn bind(&mut self, op: &Op, id: BackendId, adopted: bool) -> AppliedOp {
+        self.ids
+            .insert(op.type_name().as_str(), op.uid(), id.clone());
+        AppliedOp {
+            uid: op.uid(),
+            type_name: op.type_name().clone(),
+            backend_id: Some(id),
+            adopted,
+        }
+    }
+}
+
+/// the report entry of a delete.
+fn deleted(op: &Op) -> AppliedOp {
+    AppliedOp {
+        uid: op.uid(),
+        type_name: op.type_name().clone(),
+        backend_id: None,
+        adopted: false,
+    }
+}
+
+#[async_trait]
+impl<W: Writer> RetryApplyDriver for WriteLoop<'_, W> {
+    type Error = anyhow::Error;
+
+    async fn apply_non_delete(&mut self, op: &Op) -> Result<AppliedOp> {
+        match op {
+            Op::Create {
+                type_name, desired, ..
+            } => {
+                let fields = lower(&desired.fields, &self.ids)?;
+                let id = match self.writer.create(type_name, &fields).await? {
+                    Created::New(id) => return Ok(self.bind(op, id, false)),
+                    Created::Conflict(refusal) => {
+                        let key = Key(lower(&desired.key().0, &self.ids)?);
+                        match self.writer.find(type_name, &key).await {
+                            Ok(Some(existing)) => existing,
+                            Ok(None) => return Err(refusal),
+                            // the lookup failing says more than the refusal it followed.
+                            Err(lookup) => {
+                                return Err(lookup.context(format!(
+                                    "look up the existing {type_name} after its create failed: {refusal:#}"
+                                )))
+                            }
+                        }
+                    }
+                };
+                Ok(self.bind(op, id, true))
+            }
+            Op::Update {
+                type_name,
+                desired,
+                backend_id,
+                ..
+            } => {
+                let fields = lower(&desired.fields, &self.ids)?;
+                let key = desired.key();
+                let id = self
+                    .id_of(op, backend_id.as_ref(), &key)
+                    .await
+                    .with_context(|| format!("resolve backend id for {type_name}"))?
+                    .ok_or_else(|| anyhow!("{type_name} not found for key {key}"))?;
+                self.writer.update(type_name, &id, &fields).await?;
+                Ok(self.bind(op, id, false))
+            }
+            Op::Delete { .. } => Err(anyhow!("a delete is not part of the retry loop")),
+        }
+    }
+
+    fn is_retryable(&self, err: &anyhow::Error) -> bool {
+        is_missing_ref_error(err.as_ref())
+    }
+
+    fn batch_size(&self) -> usize {
+        self.writer.batch_size()
+    }
+
+    async fn apply_non_delete_batch(&mut self, ops: &[Op]) -> Result<Vec<AppliedOp>> {
+        let Some(first) = ops.first() else {
+            return Ok(Vec::new());
+        };
+        let type_name = first.type_name();
+        let mut creates = Vec::new();
+        let mut updates = Vec::new();
+        for op in ops {
+            match op {
+                Op::Create { desired, .. } => creates.push(lower(&desired.fields, &self.ids)?),
+                Op::Update {
+                    desired,
+                    backend_id,
+                    ..
+                } => updates.push((
+                    self.known_id(op, backend_id.as_ref())?,
+                    lower(&desired.fields, &self.ids)?,
+                )),
+                Op::Delete { .. } => return Err(anyhow!("a batch holds creates or updates")),
+            }
+        }
+        let ids = match (creates.is_empty(), updates.is_empty()) {
+            (false, true) => {
+                let ids = self.writer.create_batch(type_name, &creates).await?;
+                if ids.len() != ops.len() {
+                    return Err(anyhow!(
+                        "{type_name}: created {} objects for {} creates",
+                        ids.len(),
+                        ops.len()
+                    ));
+                }
+                ids
+            }
+            (true, false) => {
+                self.writer.update_batch(type_name, &updates).await?;
+                updates.into_iter().map(|(id, _)| id).collect()
+            }
+            (true, true) | (false, false) => {
+                return Err(anyhow!("a batch holds creates or updates"))
+            }
+        };
+        Ok(ops
+            .iter()
+            .zip(ids)
+            .map(|(op, id)| self.bind(op, id, false))
+            .collect())
+    }
+}
+
+#[async_trait]
+impl<W: Writer> ApplyDriver for WriteLoop<'_, W> {
+    fn record_applied(&mut self, applied: &[AppliedOp]) {
+        for op in applied {
+            if let Some(id) = &op.backend_id {
+                self.ids.insert(op.type_name.as_str(), op.uid, id.clone());
+            }
+        }
+    }
+
+    fn missing_refs(&self, pending: &[Op]) -> String {
+        self.ids.missing_refs(pending)
+    }
+
+    async fn apply_delete(&mut self, op: &Op) -> Result<AppliedOp> {
+        let Op::Delete {
+            type_name,
+            key,
+            backend_id,
+            ..
+        } = op
+        else {
+            return Err(anyhow!("expected a delete"));
+        };
+        let id = self
+            .id_of(op, backend_id.as_ref(), key)
+            .await
+            .with_context(|| format!("resolve backend id for delete: {key}"))?;
+        match id {
+            Some(id) => self.writer.delete(type_name, &id).await?,
+            // nothing holds the key, so there is nothing left to delete.
+            None => tracing::warn!(type_name = %type_name, "delete target already gone"),
+        }
+        Ok(deleted(op))
+    }
+
+    fn delete_batch_size(&self) -> usize {
+        self.writer.batch_size()
+    }
+
+    async fn apply_delete_batch(&mut self, ops: &[Op]) -> Result<Vec<AppliedOp>> {
+        let Some(first) = ops.first() else {
+            return Ok(Vec::new());
+        };
+        let ids = ops
+            .iter()
+            .map(|op| match op {
+                Op::Delete { backend_id, .. } => self.known_id(op, backend_id.as_ref()),
+                Op::Create { .. } | Op::Update { .. } => Err(anyhow!("expected a delete")),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.writer.delete_batch(first.type_name(), &ids).await?;
+        Ok(ops.iter().map(deleted).collect())
+    }
+}
+
+/// what [`drive`] needs beyond the retry loop.
+#[async_trait]
+trait ApplyDriver: RetryApplyDriver {
+    /// add applied ops to the id map. `drive` calls it with the ops a journal hands
+    /// back, in place of `resume`, and with this run's before the deletes.
     fn record_applied(&mut self, applied: &[AppliedOp]);
 
-    /// the uids `pending` references that the resolved map lacks, comma-joined.
+    /// the uids `pending` references that the id map lacks, comma-joined.
     fn missing_refs(&self, pending: &[Op]) -> String;
 
     /// apply one `Op::Delete`. deletes run in plan order after every create and update,
@@ -27,7 +329,7 @@ pub trait ApplyDriver: RetryApplyDriver {
     }
 
     /// apply `ops`, consecutive deletes of one type, all or nothing: on an error none of
-    /// them is deleted, and `apply_journaled` applies each on its own instead. the default
+    /// them is deleted, and `drive` applies each on its own instead. the default
     /// applies them in turn, so a driver raising `delete_batch_size` overrides this too.
     async fn apply_delete_batch(&mut self, ops: &[Op]) -> Result<Vec<AppliedOp>, Self::Error> {
         let mut applied = Vec::with_capacity(ops.len());
@@ -43,10 +345,10 @@ pub trait ApplyDriver: RetryApplyDriver {
 #[error("unresolved references: {0}")]
 pub struct UnresolvedReferences(pub String);
 
-/// an internal adapter's whole apply: creates and updates through the journaled retry
-/// loop, then the deletes in plan order. the journal is finished only after the deletes,
-/// so a failed delete leaves it for a re-run to resume from.
-pub async fn apply_journaled<D: ApplyDriver>(
+/// creates and updates through the journaled retry loop, then the deletes in plan
+/// order. the journal is finished only after the deletes, so a failed delete leaves it
+/// for a re-run to resume from.
+async fn drive<D: ApplyDriver>(
     state: &crate::StateStore,
     adapter_name: &str,
     ops: &[Op],
@@ -564,7 +866,7 @@ mod tests {
         ops: &[Op],
         driver: &mut RefDriver,
     ) -> Result<ApplyReport> {
-        apply_journaled(state, "test", ops, driver).await
+        drive(state, "test", ops, driver).await
     }
 
     /// creates that carry a `site` ref, which must already resolve or the op comes
@@ -1553,7 +1855,7 @@ mod tests {
         format!("delete {}", Uid::from_u128(uid))
     }
 
-    /// `ops` through `apply_journaled` with a driver taking up to `size` deletes per batch.
+    /// `ops` through `drive` with a driver taking up to `size` deletes per batch.
     fn run_with_delete_batches(
         ops: &[Op],
         size: usize,
@@ -1678,5 +1980,471 @@ mod tests {
             ]
         );
         assert!(journal_path.exists(), "a re-run has to find it");
+    }
+
+    /// a writer that records each call, an object as the json a backend would be sent.
+    #[derive(Default)]
+    struct Recorder {
+        calls: Vec<String>,
+        next_id: u64,
+        refuse_creates: bool,
+        // what `find` answers, or an error when it is to fail
+        found: Option<BackendId>,
+        find_fails: bool,
+        batch_size: usize,
+    }
+
+    fn plain(fields: &Fields<BackendId>) -> serde_json::Value {
+        let plain: BTreeMap<_, _> = fields
+            .iter()
+            .map(|(field, value)| (field.as_str(), value.to_json()))
+            .collect();
+        serde_json::json!(plain)
+    }
+
+    #[async_trait]
+    impl Writer for Recorder {
+        async fn create(
+            &mut self,
+            type_name: &TypeName,
+            fields: &Fields<BackendId>,
+        ) -> Result<Created> {
+            self.calls
+                .push(format!("create {type_name} {}", plain(fields)));
+            if self.refuse_creates {
+                return Ok(Created::Conflict(anyhow!("the key is taken")));
+            }
+            self.next_id += 1;
+            Ok(Created::New(BackendId::Int(self.next_id)))
+        }
+
+        async fn update(
+            &mut self,
+            type_name: &TypeName,
+            id: &BackendId,
+            fields: &Fields<BackendId>,
+        ) -> Result<()> {
+            self.calls
+                .push(format!("update {type_name} {id} {}", plain(fields)));
+            Ok(())
+        }
+
+        async fn delete(&mut self, type_name: &TypeName, id: &BackendId) -> Result<()> {
+            self.calls.push(format!("delete {type_name} {id}"));
+            Ok(())
+        }
+
+        async fn find(
+            &mut self,
+            type_name: &TypeName,
+            key: &Key<BackendId>,
+        ) -> Result<Option<BackendId>> {
+            self.calls.push(format!("find {type_name} {key}"));
+            if self.find_fails {
+                return Err(anyhow!("the listing timed out"));
+            }
+            Ok(self.found.clone())
+        }
+
+        fn batch_size(&self) -> usize {
+            self.batch_size.max(1)
+        }
+
+        async fn create_batch(
+            &mut self,
+            type_name: &TypeName,
+            objects: &[Fields<BackendId>],
+        ) -> Result<Vec<BackendId>> {
+            let sent: Vec<_> = objects.iter().map(plain).collect();
+            self.calls.push(format!(
+                "create_batch {type_name} {}",
+                serde_json::json!(sent)
+            ));
+            Ok(objects
+                .iter()
+                .map(|_| {
+                    self.next_id += 1;
+                    BackendId::Int(self.next_id)
+                })
+                .collect())
+        }
+
+        async fn update_batch(
+            &mut self,
+            type_name: &TypeName,
+            objects: &[(BackendId, Fields<BackendId>)],
+        ) -> Result<()> {
+            let ids: Vec<_> = objects.iter().map(|(id, _)| id.to_string()).collect();
+            self.calls
+                .push(format!("update_batch {type_name} {}", ids.join(",")));
+            Ok(())
+        }
+
+        async fn delete_batch(&mut self, type_name: &TypeName, ids: &[BackendId]) -> Result<()> {
+            let ids: Vec<_> = ids.iter().map(BackendId::to_string).collect();
+            self.calls
+                .push(format!("delete_batch {type_name} {}", ids.join(",")));
+            Ok(())
+        }
+    }
+
+    /// a `dcim.site` keyed on `name`.
+    fn site(uid: u128, name: &str) -> Node {
+        Node::new(
+            Uid::from_u128(uid),
+            Arc::new(Type::new("dcim.site", ["name"])),
+            Fields::from([("name".to_string(), Value::str(name))]),
+        )
+    }
+
+    /// a `dcim.device` keyed on `site` and `name`.
+    fn device(uid: u128, name: &str, site: u128) -> Node {
+        Node::new(
+            Uid::from_u128(uid),
+            Arc::new(Type::new("dcim.device", ["site", "name"])),
+            Fields::from([
+                ("name".to_string(), Value::str(name)),
+                ("site".to_string(), to("dcim.site", Uid::from_u128(site))),
+            ]),
+        )
+    }
+
+    fn create(desired: Node) -> Op {
+        Op::Create {
+            uid: desired.uid,
+            type_name: desired.type_name().clone(),
+            desired,
+        }
+    }
+
+    fn update(desired: Node, backend_id: Option<u64>) -> Op {
+        Op::Update {
+            uid: desired.uid,
+            type_name: desired.type_name().clone(),
+            desired,
+            changes: vec![],
+            backend_id: backend_id.map(BackendId::Int),
+        }
+    }
+
+    fn delete(node: &Node, backend_id: Option<u64>) -> Op {
+        Op::Delete {
+            uid: node.uid,
+            type_name: node.type_name().clone(),
+            key: node.key(),
+            backend_id: backend_id.map(BackendId::Int),
+            refs: Default::default(),
+        }
+    }
+
+    /// a state binding each `(type, uid)` to a backend id.
+    fn state_binding(bound: &[(&str, u128, u64)]) -> crate::StateStore {
+        let mut data = StateData::default();
+        for &(type_name, uid, id) in bound {
+            data.mappings
+                .entry(TypeName::new(type_name))
+                .or_default()
+                .insert(Uid::from_u128(uid), BackendId::Int(id));
+        }
+        crate::StateStore::new(None, data)
+    }
+
+    fn write(state: &crate::StateStore, ops: &[Op], writer: &mut Recorder) -> Result<ApplyReport> {
+        block_on(apply_journaled(state, "test", ops, writer))
+    }
+
+    #[test]
+    fn a_writer_gets_each_ref_as_the_backend_id_state_binds() {
+        let state = state_binding(&[("dcim.site", 1, 7)]);
+        let mut writer = Recorder::default();
+
+        let report = write(&state, &[create(device(2, "leaf01", 1))], &mut writer).unwrap();
+
+        assert_eq!(
+            writer.calls,
+            [r#"create dcim.device {"name":"leaf01","site":7}"#]
+        );
+        assert_eq!(report.applied[0].backend_id, Some(BackendId::Int(1)));
+        assert!(!report.applied[0].adopted);
+    }
+
+    #[test]
+    fn a_ref_to_an_object_this_run_creates_waits_for_its_id() {
+        // the device is planned first, so its first attempt has no id for the site.
+        let state = state_binding(&[]);
+        let mut writer = Recorder::default();
+
+        write(
+            &state,
+            &[create(device(2, "leaf01", 1)), create(site(1, "FRA1"))],
+            &mut writer,
+        )
+        .unwrap();
+
+        assert_eq!(
+            writer.calls,
+            [
+                r#"create dcim.site {"name":"FRA1"}"#,
+                r#"create dcim.device {"name":"leaf01","site":1}"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_create_does_not_resolve_through_the_binding_it_replaces() {
+        // state still binds the site's uid to the object the create replaces.
+        let state = state_binding(&[("dcim.site", 1, 99)]);
+        let mut writer = Recorder::default();
+
+        write(
+            &state,
+            &[create(site(1, "FRA1")), create(device(2, "leaf01", 1))],
+            &mut writer,
+        )
+        .unwrap();
+
+        assert_eq!(
+            writer.calls[1],
+            r#"create dcim.device {"name":"leaf01","site":1}"#
+        );
+    }
+
+    #[test]
+    fn a_ref_nothing_ever_binds_fails_the_apply_naming_it() {
+        let state = state_binding(&[]);
+        let mut writer = Recorder::default();
+
+        let err = write(&state, &[create(device(2, "leaf01", 1))], &mut writer).unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!("unresolved references: {}", Uid::from_u128(1))
+        );
+        assert!(writer.calls.is_empty(), "{:?}", writer.calls);
+    }
+
+    #[test]
+    fn a_refused_create_binds_the_object_holding_its_key() {
+        let state = state_binding(&[("dcim.site", 1, 7)]);
+        let mut writer = Recorder {
+            refuse_creates: true,
+            found: Some(BackendId::Int(40)),
+            ..Default::default()
+        };
+
+        let report = write(&state, &[create(device(2, "leaf01", 1))], &mut writer).unwrap();
+
+        assert_eq!(
+            writer.calls,
+            [
+                r#"create dcim.device {"name":"leaf01","site":7}"#,
+                r#"find dcim.device {"name":"leaf01","site":7}"#,
+            ]
+        );
+        assert_eq!(report.applied[0].backend_id, Some(BackendId::Int(40)));
+        assert!(report.applied[0].adopted);
+    }
+
+    #[test]
+    fn a_refused_create_no_object_explains_fails_with_the_refusal() {
+        let mut writer = Recorder {
+            refuse_creates: true,
+            ..Default::default()
+        };
+
+        let err = write(&state_binding(&[]), &[create(site(1, "FRA1"))], &mut writer).unwrap_err();
+
+        assert_eq!(err.to_string(), "the key is taken");
+    }
+
+    #[test]
+    fn a_lookup_that_fails_after_a_refused_create_reports_both() {
+        let mut writer = Recorder {
+            refuse_creates: true,
+            find_fails: true,
+            ..Default::default()
+        };
+
+        let err = write(&state_binding(&[]), &[create(site(1, "FRA1"))], &mut writer).unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            "look up the existing dcim.site after its create failed: the key is taken: \
+             the listing timed out"
+        );
+    }
+
+    #[test]
+    fn an_update_addresses_the_id_its_op_carries() {
+        let state = state_binding(&[("dcim.site", 1, 7)]);
+        let mut writer = Recorder::default();
+
+        let report = write(&state, &[update(site(1, "FRA1"), Some(8))], &mut writer).unwrap();
+
+        assert_eq!(writer.calls, [r#"update dcim.site 8 {"name":"FRA1"}"#]);
+        assert_eq!(report.applied[0].backend_id, Some(BackendId::Int(8)));
+    }
+
+    #[test]
+    fn an_update_without_an_id_addresses_what_the_run_created() {
+        // a ref deferred to break a cycle: the create, then an update of the same object.
+        let mut writer = Recorder::default();
+
+        write(
+            &state_binding(&[]),
+            &[create(site(1, "FRA1")), update(site(1, "FRA1"), None)],
+            &mut writer,
+        )
+        .unwrap();
+
+        assert_eq!(writer.calls[1], r#"update dcim.site 1 {"name":"FRA1"}"#);
+    }
+
+    #[test]
+    fn an_update_nothing_binds_finds_its_object_by_key() {
+        let mut writer = Recorder {
+            found: Some(BackendId::Int(40)),
+            ..Default::default()
+        };
+
+        write(
+            &state_binding(&[]),
+            &[update(site(1, "FRA1"), None)],
+            &mut writer,
+        )
+        .unwrap();
+
+        assert_eq!(
+            writer.calls,
+            [
+                r#"find dcim.site {"name":"FRA1"}"#,
+                r#"update dcim.site 40 {"name":"FRA1"}"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn an_update_of_an_object_no_key_finds_fails() {
+        let mut writer = Recorder::default();
+
+        let err = write(
+            &state_binding(&[]),
+            &[update(site(1, "FRA1"), None)],
+            &mut writer,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            r#"dcim.site not found for key {"name":"FRA1"}"#
+        );
+    }
+
+    #[test]
+    fn a_delete_without_an_id_finds_its_object_by_key() {
+        let state = state_binding(&[("dcim.site", 1, 7)]);
+        let mut writer = Recorder {
+            found: Some(BackendId::Int(40)),
+            ..Default::default()
+        };
+
+        let report = write(
+            &state,
+            &[delete(&device(2, "leaf01", 1), None)],
+            &mut writer,
+        )
+        .unwrap();
+
+        assert_eq!(
+            writer.calls,
+            [
+                r#"find dcim.device {"name":"leaf01","site":7}"#,
+                "delete dcim.device 40",
+            ]
+        );
+        assert_eq!(report.applied[0].backend_id, None);
+    }
+
+    #[test]
+    fn a_delete_of_an_object_no_key_finds_is_done() {
+        let mut writer = Recorder::default();
+
+        let report = write(
+            &state_binding(&[]),
+            &[delete(&site(1, "FRA1"), None)],
+            &mut writer,
+        )
+        .unwrap();
+
+        assert_eq!(writer.calls, [r#"find dcim.site {"name":"FRA1"}"#]);
+        assert_eq!(report.applied.len(), 1);
+    }
+
+    #[test]
+    fn a_writer_with_a_batch_size_gets_runs_of_one_type_at_once() {
+        let state = state_binding(&[("dcim.site", 3, 30), ("dcim.site", 4, 40)]);
+        let mut writer = Recorder {
+            batch_size: 10,
+            ..Default::default()
+        };
+        let ops = [
+            create(site(1, "FRA1")),
+            create(site(2, "FRA2")),
+            update(site(3, "FRA3"), Some(30)),
+            update(site(4, "FRA4"), None),
+            delete(&site(5, "FRA5"), Some(50)),
+            delete(&site(6, "FRA6"), Some(60)),
+        ];
+
+        let report = write(&state, &ops, &mut writer).unwrap();
+
+        assert_eq!(
+            writer.calls,
+            [
+                r#"create_batch dcim.site [{"name":"FRA1"},{"name":"FRA2"}]"#,
+                "update_batch dcim.site 30,40",
+                "delete_batch dcim.site 50,60",
+            ]
+        );
+        let ids: Vec<_> = report
+            .applied
+            .iter()
+            .map(|op| op.backend_id.clone())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                Some(BackendId::Int(1)),
+                Some(BackendId::Int(2)),
+                Some(BackendId::Int(30)),
+                Some(BackendId::Int(40)),
+                None,
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_batch_holding_an_object_without_an_id_goes_one_at_a_time() {
+        let mut writer = Recorder {
+            batch_size: 10,
+            found: Some(BackendId::Int(40)),
+            ..Default::default()
+        };
+        let ops = [
+            delete(&site(5, "FRA5"), Some(50)),
+            delete(&site(6, "FRA6"), None),
+        ];
+
+        write(&state_binding(&[]), &ops, &mut writer).unwrap();
+
+        assert_eq!(
+            writer.calls,
+            [
+                "delete dcim.site 50",
+                r#"find dcim.site {"name":"FRA6"}"#,
+                "delete dcim.site 40",
+            ]
+        );
     }
 }

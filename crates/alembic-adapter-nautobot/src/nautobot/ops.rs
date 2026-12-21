@@ -3,17 +3,15 @@ use super::mapping::{
     describe_custom_field_update, merge_shared_field_properties, tags_from_value,
     validation_regex_for_schema, ExistingCustomField,
 };
-use super::registry::ObjectTypeRegistry;
-use super::state::resolved_from_state;
+use super::registry::{ObjectTypeInfo, ObjectTypeRegistry};
 use super::NautobotAdapter;
-use alembic_adapter_sdk::apply_retry::{is_missing_ref_error, RetryApplyDriver};
-use alembic_adapter_sdk::{AppliedOp, ApplyReport, BackendId, Op, ProvisionReport};
+use alembic_adapter_sdk::{ApplyReport, BackendId, Op, ProvisionReport};
 use alembic_core::{
     FieldSchema, FieldType, Fields, JsonMap, Key, Observed, Ref, Schema, Type, TypeName, TypeSchema,
 };
 use alembic_engine::{
-    apply_journaled, describe_missing_refs, query_filters_from_key, resolve_value, Adapter,
-    ApplyDriver, Emitter, Observation, Observer, ResolvedIds,
+    apply_journaled, query_filters_from_key, Adapter, Created, Emitter, Observation, Observer,
+    Writer,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -180,19 +178,12 @@ impl NautobotAdapter {
 impl Emitter for NautobotAdapter {
     async fn write(
         &self,
-        schema: &Schema,
+        _schema: &Schema,
         ops: &[Op],
         state: &alembic_engine::StateStore,
     ) -> Result<ApplyReport> {
         let registry: ObjectTypeRegistry = self.client.fetch_object_types().await?;
         let custom_fields_by_type = self.client.fetch_custom_fields().await?;
-        let mut resolved = resolved_from_state(state);
-
-        for op in ops {
-            if let Op::Create { uid, type_name, .. } = op {
-                resolved.remove(type_name.as_str(), uid);
-            }
-        }
 
         let mut created_tags = Vec::new();
         let mut missing_tags = tag_content_types(ops, &registry)?;
@@ -204,129 +195,12 @@ impl Emitter for NautobotAdapter {
             }
         }
 
-        struct Driver<'a> {
-            adapter: &'a NautobotAdapter,
-            resolved: ResolvedIds<String>,
-            registry: &'a ObjectTypeRegistry,
-            schema: &'a Schema,
-            custom_fields_by_type: &'a BTreeMap<String, BTreeSet<String>>,
-        }
-
-        #[async_trait]
-        impl RetryApplyDriver for Driver<'_> {
-            type Error = anyhow::Error;
-
-            async fn apply_non_delete(&mut self, op: &Op) -> Result<AppliedOp> {
-                match op {
-                    Op::Create { .. } => self
-                        .adapter
-                        .apply_create(
-                            op,
-                            &mut self.resolved,
-                            self.registry,
-                            self.schema,
-                            self.custom_fields_by_type,
-                        )
-                        .await
-                        .map(|(backend_id, adopted)| AppliedOp {
-                            uid: op.uid(),
-                            type_name: op.type_name().clone(),
-                            backend_id: Some(BackendId::String(backend_id)),
-                            adopted,
-                        }),
-                    Op::Update { .. } => self
-                        .adapter
-                        .apply_update(
-                            op,
-                            &self.resolved,
-                            self.registry,
-                            self.schema,
-                            self.custom_fields_by_type,
-                        )
-                        .await
-                        .map(|backend_id| AppliedOp {
-                            uid: op.uid(),
-                            type_name: op.type_name().clone(),
-                            backend_id: Some(BackendId::String(backend_id)),
-                            adopted: false,
-                        }),
-                    Op::Delete { .. } => unreachable!("delete ops filtered before retry"),
-                }
-            }
-
-            fn is_retryable(&self, err: &anyhow::Error) -> bool {
-                is_missing_ref_error(err.as_ref())
-            }
-        }
-
-        #[async_trait]
-        impl ApplyDriver for Driver<'_> {
-            fn record_applied(&mut self, applied: &[AppliedOp]) {
-                for op in applied {
-                    if let Some(BackendId::String(id)) = &op.backend_id {
-                        self.resolved
-                            .insert(op.type_name.as_str(), op.uid, id.clone());
-                    }
-                }
-            }
-
-            fn missing_refs(&self, pending: &[Op]) -> String {
-                describe_missing_refs(pending, &self.resolved)
-            }
-
-            async fn apply_delete(&mut self, op: &Op) -> Result<AppliedOp> {
-                let Op::Delete {
-                    uid,
-                    type_name,
-                    key,
-                    backend_id,
-                    ..
-                } = op
-                else {
-                    return Err(anyhow!("expected delete op"));
-                };
-                let info = self
-                    .registry
-                    .info_for(type_name)
-                    .ok_or_else(|| anyhow!("unsupported type {}", type_name))?;
-                let id = if let Some(BackendId::String(id)) = backend_id {
-                    id.clone()
-                } else if let Some(id) = self.resolved.get(type_name.as_str(), uid) {
-                    id.clone()
-                } else {
-                    self.adapter
-                        .lookup_backend_id(type_name, &info, key, &self.resolved)
-                        .await
-                        .and_then(|found| {
-                            found.ok_or_else(|| anyhow!("{} not found for key {}", type_name, key))
-                        })
-                        .with_context(|| format!("resolve backend id for delete: {key}"))?
-                };
-                let resource: Resource<Value> = self.adapter.client.resource(info.endpoint.clone());
-                match resource.delete(&id).await {
-                    Ok(_) => {}
-                    Err(err) if is_404_error(&err) => {
-                        tracing::warn!(type_name = %type_name, "object already deleted");
-                    }
-                    Err(err) => return Err(err.into()),
-                }
-                Ok(AppliedOp {
-                    uid: *uid,
-                    type_name: type_name.clone(),
-                    backend_id: None,
-                    adopted: false,
-                })
-            }
-        }
-
-        let mut driver = Driver {
+        let mut writer = NautobotWriter {
             adapter: self,
-            resolved,
             registry: &registry,
-            schema,
             custom_fields_by_type: &custom_fields_by_type,
         };
-        let mut report = apply_journaled(state, "nautobot", ops, &mut driver).await?;
+        let mut report = apply_journaled(state, "nautobot", ops, &mut writer).await?;
         report.provision.created_tags = created_tags;
         Ok(report)
     }
@@ -387,6 +261,118 @@ impl Emitter for NautobotAdapter {
 }
 
 impl Adapter for NautobotAdapter {}
+
+/// one apply's writes: each object encoded for its endpoint and sent.
+struct NautobotWriter<'a> {
+    adapter: &'a NautobotAdapter,
+    registry: &'a ObjectTypeRegistry,
+    custom_fields_by_type: &'a BTreeMap<String, BTreeSet<String>>,
+}
+
+impl NautobotWriter<'_> {
+    fn info(&self, type_name: &TypeName) -> Result<ObjectTypeInfo> {
+        self.registry
+            .info_for(type_name)
+            .ok_or_else(|| anyhow!("unsupported type {}", type_name))
+    }
+
+    fn body(&self, info: &ObjectTypeInfo, fields: &Fields<BackendId>) -> Result<Value> {
+        let no_custom_fields = BTreeSet::new();
+        let custom_fields = self
+            .custom_fields_by_type
+            .get(info.type_name.as_str())
+            .unwrap_or(&no_custom_fields);
+        build_request_body(fields, custom_fields)
+    }
+}
+
+#[async_trait]
+impl Writer for NautobotWriter<'_> {
+    async fn create(
+        &mut self,
+        type_name: &TypeName,
+        fields: &Fields<BackendId>,
+    ) -> Result<Created> {
+        let info = self.info(type_name)?;
+        let body = self.body(&info, fields)?;
+        let resource: Resource<Value> = self.adapter.client.resource(info.endpoint.clone());
+        let response = match resource.create(&body).await {
+            Ok(response) => response,
+            Err(err) if is_conflict_error(&err) => return Ok(Created::Conflict(err.into())),
+            Err(err) => return Err(err.into()),
+        };
+        let id = response
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("create {} returned no id", type_name))?;
+        Ok(Created::New(BackendId::String(id.to_string())))
+    }
+
+    async fn update(
+        &mut self,
+        type_name: &TypeName,
+        id: &BackendId,
+        fields: &Fields<BackendId>,
+    ) -> Result<()> {
+        let info = self.info(type_name)?;
+        let id = string_id(id)?;
+        let body = self.body(&info, fields)?;
+        let resource: Resource<Value> = self.adapter.client.resource(info.endpoint.clone());
+        resource.patch(id, &body).await?;
+        Ok(())
+    }
+
+    async fn delete(&mut self, type_name: &TypeName, id: &BackendId) -> Result<()> {
+        let info = self.info(type_name)?;
+        let resource: Resource<Value> = self.adapter.client.resource(info.endpoint.clone());
+        match resource.delete(string_id(id)?).await {
+            Ok(_) => Ok(()),
+            Err(err) if is_404_error(&err) => {
+                tracing::warn!(type_name = %type_name, "object already deleted");
+                Ok(())
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// lists the endpoint filtered by `key`. a key matching several backend objects
+    /// is an error naming the count.
+    async fn find(
+        &mut self,
+        type_name: &TypeName,
+        key: &Key<BackendId>,
+    ) -> Result<Option<BackendId>> {
+        let info = self.info(type_name)?;
+        let query = query_from_key(key)?;
+        let resource: Resource<Value> = self.adapter.client.resource(info.endpoint.clone());
+        let page = resource.list(Some(query)).await?;
+        if page.count > 1 {
+            return Err(anyhow!(
+                "{} backend objects match the {} key {}; alembic cannot pick one, so \
+                 resolve the collision or key the type the way the backend scopes uniqueness",
+                page.count,
+                type_name,
+                key
+            ));
+        }
+        let Some(item) = page.results.into_iter().next() else {
+            return Ok(None);
+        };
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("{} lookup missing id", type_name))?;
+        Ok(Some(BackendId::String(id.to_string())))
+    }
+}
+
+/// nautobot names every object by a uuid string.
+fn string_id(id: &BackendId) -> Result<&str> {
+    match id {
+        BackendId::String(id) => Ok(id),
+        BackendId::Int(_) => Err(anyhow!("nautobot requires string backend id")),
+    }
+}
 
 /// what a provision has to do to the declared custom fields: create the ones the
 /// backend lacks, converge the ones it has.
@@ -596,147 +582,6 @@ impl NautobotAdapter {
         }
 
         Ok(CustomFieldPlan { missing, updates })
-    }
-
-    async fn apply_create(
-        &self,
-        op: &Op,
-        resolved: &mut ResolvedIds<String>,
-        registry: &ObjectTypeRegistry,
-        schema: &Schema,
-        custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
-    ) -> Result<(String, bool)> {
-        let (uid, type_name, desired) = match op {
-            Op::Create {
-                uid,
-                type_name,
-                desired,
-            } => (*uid, type_name, desired),
-            _ => return Err(anyhow!("expected create operation")),
-        };
-        let info = registry
-            .info_for(type_name)
-            .ok_or_else(|| anyhow!("unsupported type {}", type_name))?;
-        let type_schema = schema
-            .types
-            .get(type_name.as_str())
-            .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
-        let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
-        let custom_fields = custom_fields_by_type
-            .get(info.type_name.as_str())
-            .cloned()
-            .unwrap_or_default();
-        let body = build_request_body(type_schema, &desired.fields, resolved, &custom_fields)?;
-        let response: Value = match resource.create(&body).await {
-            Ok(response) => response,
-            Err(err) if is_conflict_error(&err) => {
-                if let Some(existing) = self
-                    .lookup_backend_id(type_name, &info, &desired.key(), resolved)
-                    .await?
-                {
-                    resolved.insert(type_name.as_str(), uid, existing.clone());
-                    return Ok((existing, true));
-                }
-                return Err(err.into());
-            }
-            Err(err) => return Err(err.into()),
-        };
-        let backend_id = response
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("create {} returned no id", type_name))?
-            .to_string();
-        resolved.insert(type_name.as_str(), uid, backend_id.clone());
-        Ok((backend_id, false))
-    }
-
-    async fn apply_update(
-        &self,
-        op: &Op,
-        resolved: &ResolvedIds<String>,
-        registry: &ObjectTypeRegistry,
-        schema: &Schema,
-        custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
-    ) -> Result<String> {
-        let (uid, type_name, desired, backend_id) = match op {
-            Op::Update {
-                uid,
-                type_name,
-                desired,
-                backend_id,
-                ..
-            } => {
-                let id = match backend_id {
-                    Some(BackendId::String(id)) => Some(id.clone()),
-                    Some(_) => return Err(anyhow!("nautobot requires string backend id")),
-                    None => None,
-                };
-                (*uid, type_name, desired, id)
-            }
-            _ => return Err(anyhow!("expected update operation")),
-        };
-        let info = registry
-            .info_for(type_name)
-            .ok_or_else(|| anyhow!("unsupported type {}", type_name))?;
-        let type_schema = schema
-            .types
-            .get(type_name.as_str())
-            .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
-        let id = if let Some(id) = backend_id {
-            id
-        } else if let Some(id) = resolved.get(type_name.as_str(), &uid).cloned() {
-            id
-        } else {
-            let key = desired.key();
-            self.lookup_backend_id(type_name, &info, &key, resolved)
-                .await
-                .and_then(|found| {
-                    found.ok_or_else(|| anyhow!("{} not found for key {}", type_name, key))
-                })
-                .with_context(|| format!("resolve backend id for {}", type_name))?
-        };
-        let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
-        let custom_fields = custom_fields_by_type
-            .get(info.type_name.as_str())
-            .cloned()
-            .unwrap_or_default();
-        let body = build_request_body(type_schema, &desired.fields, resolved, &custom_fields)?;
-        let _response = resource.patch(&id, &body).await?;
-        Ok(id)
-    }
-
-    /// list the endpoint and return the backend id of the object whose key matches,
-    /// or `None` when no such object exists. used to recover from a create conflict.
-    /// a key matching several backend objects is an error naming the count:
-    /// alembic never picks among same-key objects.
-    async fn lookup_backend_id(
-        &self,
-        type_name: &TypeName,
-        info: &super::registry::ObjectTypeInfo,
-        key: &Key,
-        resolved: &ResolvedIds<String>,
-    ) -> Result<Option<String>> {
-        let query = query_from_key(key, resolved)?;
-        let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
-        let page = resource.list(Some(query)).await?;
-        if page.count > 1 {
-            return Err(anyhow!(
-                "{} backend objects match the {} key {}; alembic cannot pick one, so \
-                 resolve the collision or key the type the way the backend scopes uniqueness",
-                page.count,
-                type_name,
-                key
-            ));
-        }
-        let Some(item) = page.results.into_iter().next() else {
-            return Ok(None);
-        };
-        let id = item
-            .get("id")
-            .and_then(Value::as_str)
-            .map(|s| s.to_string())
-            .ok_or_else(|| anyhow!("{} lookup missing id", type_name))?;
-        Ok(Some(id))
     }
 
     /// creates each tag for the content types it is given, and returns the tags
@@ -1053,10 +898,10 @@ fn read_ref(target: &str, raw: &Value, registry: &ObjectTypeRegistry) -> Option<
     Some(Ref::new(target, BackendId::String(id.to_string())))
 }
 
+/// the body of a create or update: each field as nautobot takes it, a ref as the
+/// id of its target, a custom field under `custom_fields`.
 fn build_request_body(
-    type_schema: &TypeSchema,
-    fields: &Fields,
-    resolved: &ResolvedIds<String>,
+    fields: &Fields<BackendId>,
     custom_fields: &BTreeSet<String>,
 ) -> Result<Value> {
     let mut body = Map::new();
@@ -1070,11 +915,8 @@ fn build_request_body(
             continue;
         }
 
-        if !type_schema.fields.contains_key(key) {
-            return Err(anyhow!("missing schema for field {key}"));
-        }
         // a null clears the field
-        let encoded = resolve_value(value, resolved, |id| Value::String(id.clone()))?;
+        let encoded = value.to_json();
 
         if custom_fields.contains(key) {
             custom.insert(key.clone(), encoded);
@@ -1090,9 +932,9 @@ fn build_request_body(
     Ok(Value::Object(body))
 }
 
-fn query_from_key(key: &Key, resolved: &ResolvedIds<String>) -> Result<QueryBuilder> {
+fn query_from_key(key: &Key<BackendId>) -> Result<QueryBuilder> {
     let mut query = QueryBuilder::new();
-    for (field, value) in query_filters_from_key(key, resolved)? {
+    for (field, value) in query_filters_from_key(key)? {
         query = query.filter(field, value);
     }
     Ok(query)
@@ -1434,52 +1276,26 @@ mod tests {
 
     #[test]
     fn test_build_request_body() {
-        let device = type_schema(
-            &["name"],
-            [
-                ("name", name_field()),
-                ("site", ref_field(TypeName::new("dcim.site"))),
-            ],
-        );
-        let site_uid = Uid::from_u128(1);
-        let fields = Fields::from([(
-            "site".to_string(),
-            Typed::Ref(Ref::new("dcim.site", site_uid)),
-        )]);
+        let fields = Fields::from([("site".to_string(), backend_ref("dcim.site", "site-uuid"))]);
 
-        let mut resolved = ResolvedIds::default();
-        resolved.insert("dcim.site", site_uid, "site-uuid".to_string());
-
-        let body = build_request_body(&device, &fields, &resolved, &BTreeSet::new()).unwrap();
+        let body = build_request_body(&fields, &BTreeSet::new()).unwrap();
         assert_eq!(body.get("site").unwrap(), &json!("site-uuid"));
     }
 
-    // the key is fields like any other, so a body carries it, a ref in it
-    // resolved to the backend id.
+    // the key is fields like any other, so a body carries it, a ref in it as
+    // the backend id.
     #[test]
     fn test_build_request_body_carries_the_key_fields() {
-        let interface = type_schema(
-            &["device", "name"],
-            [
-                ("device", ref_field(TypeName::new("dcim.device"))),
-                ("name", name_field()),
-                ("mtu", field_schema(FieldType::Int, None)),
-            ],
-        );
-        let device_uid = Uid::from_u128(1);
         let fields = Fields::from([
             (
                 "device".to_string(),
-                Typed::Ref(Ref::new("dcim.device", device_uid)),
+                backend_ref("dcim.device", "device-uuid"),
             ),
             ("name".to_string(), Typed::str("eth1")),
             ("mtu".to_string(), Typed::int(9000)),
         ]);
 
-        let mut resolved = ResolvedIds::default();
-        resolved.insert("dcim.device", device_uid, "device-uuid".to_string());
-
-        let body = build_request_body(&interface, &fields, &resolved, &BTreeSet::new()).unwrap();
+        let body = build_request_body(&fields, &BTreeSet::new()).unwrap();
         assert_eq!(
             body,
             json!({ "device": "device-uuid", "name": "eth1", "mtu": 9000 })
@@ -1488,36 +1304,17 @@ mod tests {
 
     #[test]
     fn test_build_request_body_passes_null_ref_through_to_clear_it() {
-        let rack = FieldSchema {
-            required: false,
-            nullable: true,
-            ..ref_field(TypeName::new("dcim.rack"))
-        };
-        let device = type_schema(&["name"], [("name", name_field()), ("rack", rack)]);
         let fields = Fields::from([("rack".to_string(), Typed::Null)]);
 
-        let body = build_request_body(&device, &fields, &ResolvedIds::default(), &BTreeSet::new())
-            .unwrap();
+        let body = build_request_body(&fields, &BTreeSet::new()).unwrap();
         assert_eq!(body.get("rack").unwrap(), &json!(null));
     }
 
     #[test]
     fn test_build_request_body_null_custom_field_clears_via_custom_fields() {
-        let owner = FieldSchema {
-            required: false,
-            nullable: true,
-            ..ref_field(TypeName::new("dcim.device"))
-        };
-        let site = type_schema(&["name"], [("name", name_field()), ("owner", owner)]);
         let fields = Fields::from([("owner".to_string(), Typed::Null)]);
 
-        let body = build_request_body(
-            &site,
-            &fields,
-            &ResolvedIds::default(),
-            &BTreeSet::from(["owner".to_string()]),
-        )
-        .unwrap();
+        let body = build_request_body(&fields, &BTreeSet::from(["owner".to_string()])).unwrap();
         let custom = body
             .get("custom_fields")
             .and_then(Value::as_object)
@@ -1551,32 +1348,19 @@ mod tests {
 
         // write: it goes back out under its own name, with no `if_type` remap.
         let fields = Fields::from([("type".to_string(), Typed::str("1000base-t"))]);
-        let body = build_request_body(
-            &interface,
-            &fields,
-            &ResolvedIds::default(),
-            &BTreeSet::new(),
-        )
-        .unwrap();
+        let body = build_request_body(&fields, &BTreeSet::new()).unwrap();
         assert_eq!(body.get("type").unwrap(), &json!("1000base-t"));
         assert!(body.get("if_type").is_none());
     }
 
     #[test]
     fn test_query_from_key() {
-        let site_uid = Uid::from_u128(1);
-        let key = Key::from(Fields::from([
+        let key = Key(Fields::from([
             ("name".to_string(), Typed::str("leaf01")),
-            (
-                "site".to_string(),
-                Typed::Ref(Ref::new("dcim.site", site_uid)),
-            ),
+            ("site".to_string(), backend_ref("dcim.site", "site-uuid")),
         ]));
 
-        let mut resolved = ResolvedIds::default();
-        resolved.insert("dcim.site", site_uid, "site-uuid".to_string());
-
-        let query = query_from_key(&key, &resolved).unwrap();
+        let query = query_from_key(&key).unwrap();
         let json = serde_json::to_value(&query).unwrap();
         let pairs = json.as_array().unwrap();
         assert_eq!(pairs.len(), 2);

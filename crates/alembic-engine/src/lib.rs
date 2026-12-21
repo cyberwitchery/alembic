@@ -37,13 +37,10 @@ use anyhow::{Context, Result};
 #[cfg(test)]
 mod tests;
 
-pub use adapter_ops::{
-    build_request_body, collect_tag_names, describe_missing_refs, query_filters_from_key,
-    resolve_value, resolved_ids_from_state, resolved_ids_identity, ResolvedIds,
-};
+pub use adapter_ops::{collect_tag_names, query_filters_from_key};
 pub use alembic_adapter_sdk::journal::Journal;
 pub use apply_retry::{
-    apply_journaled, apply_non_delete_journaled, ApplyDriver, UnresolvedReferences,
+    apply_journaled, apply_non_delete_journaled, Created, UnresolvedReferences, Writer,
 };
 pub use document::{explain_parse_error, DocumentKind};
 pub use drift::{ChangedEntry, DriftEntry, DriftReport};

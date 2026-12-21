@@ -1,13 +1,10 @@
 //! generic rest adapter for alembic.
 
-use alembic_adapter_sdk::apply_retry::{is_missing_ref_error, RetryApplyDriver};
-use alembic_adapter_sdk::{http_unavailable, AppliedOp, ApplyReport, BackendId, Op};
-use alembic_core::{
-    Fields, JsonMap, Key, Node, Observed, Ref, Schema, Type, TypeName, TypeSchema, Uid, Value,
-};
+use alembic_adapter_sdk::{http_unavailable, ApplyReport, BackendId, Op};
+use alembic_core::tree::fields_to_json;
+use alembic_core::{Fields, JsonMap, Key, Observed, Schema, Type, TypeName, TypeSchema};
 use alembic_engine::{
-    apply_journaled, bullet_list, describe_missing_refs, resolved_ids_identity, Adapter,
-    ApplyDriver, Emitter, Observation, Observer, ResolvedIds,
+    apply_journaled, bullet_list, Adapter, Created, Emitter, Observation, Observer, Writer,
 };
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
@@ -128,173 +125,15 @@ impl GenericAdapter {
         Ok(Self { config, client })
     }
 
-    async fn apply_create(
-        &self,
-        uid: Uid,
-        type_name: &TypeName,
-        desired: &Node,
-        schema: &Schema,
-        resolved: &mut ResolvedIds<BackendId>,
-    ) -> Result<AppliedOp> {
-        let endpoint = self
-            .config
+    fn endpoint(&self, type_name: &TypeName) -> Result<&EndpointConfig> {
+        self.config
             .types
             .get(type_name.as_str())
-            .ok_or_else(|| anyhow!("no config for {}", type_name))?;
-        let type_schema = schema
-            .types
-            .get(type_name.as_str())
-            .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
-
-        let url = format!(
-            "{}/{}",
-            self.config.base_url.trim_end_matches('/'),
-            endpoint.path.trim_start_matches('/')
-        );
-        let body = request_body(desired, resolved)?;
-
-        let resp = self.client.post(&url).json(&body).send().await?;
-        let resp = match resp.error_for_status() {
-            Ok(resp) => resp,
-            Err(err) if err.status() == Some(reqwest::StatusCode::CONFLICT) => {
-                // a prior (possibly interrupted) run may already have created this
-                // object; report the existing one as adopted, and the engine decides
-                // whether the plan allows that.
-                if let Some(existing) = self
-                    .lookup_backend_id(desired, endpoint, type_schema, resolved)
-                    .await?
-                {
-                    resolved.insert(type_name.as_str(), uid, existing.clone());
-                    return Ok(AppliedOp {
-                        uid,
-                        type_name: type_name.clone(),
-                        backend_id: Some(existing),
-                        adopted: true,
-                    });
-                }
-                return Err(err.into());
-            }
-            Err(err) => return Err(err.into()),
-        };
-        let body: serde_json::Value = resp.json().await?;
-
-        let id_val = resolve_path(&body, &endpoint.id_path)?;
-        let backend_id = parse_backend_id(id_val)?;
-        resolved.insert(type_name.as_str(), uid, backend_id.clone());
-
-        Ok(AppliedOp {
-            uid,
-            type_name: type_name.clone(),
-            backend_id: Some(backend_id),
-            adopted: false,
-        })
-    }
-
-    /// list the endpoint and return the backend id of the object holding
-    /// `desired`'s key, or `None` when no such object exists. used to recover
-    /// from a create conflict.
-    async fn lookup_backend_id(
-        &self,
-        desired: &Node,
-        endpoint: &EndpointConfig,
-        type_schema: &TypeSchema,
-        resolved: &ResolvedIds<BackendId>,
-    ) -> Result<Option<BackendId>> {
-        let type_name = desired.type_name();
-        let key = desired.key();
-        let wanted = key_as_held(&key, resolved)?;
-        let results =
-            list_endpoint_results(&self.client, &self.config.base_url, endpoint, type_name).await?;
-
-        // collect every key match: several backend objects sharing the key is
-        // an error naming them all, never a pick among candidates.
-        let mut matches: Vec<BackendId> = Vec::new();
-        for item in results {
-            let id_val = resolve_path(&item, &endpoint.id_path)?;
-            let id = parse_backend_id(id_val)?;
-            let listed = observed(&desired.ty, type_schema, id.clone(), item)?;
-            // an object listed without a key field would never match and leave
-            // the conflict unexplained.
-            if let Some(field) = desired
-                .ty
-                .key
-                .iter()
-                .find(|field| !listed.fields.contains_key(*field))
-            {
-                return Err(anyhow!(
-                    "{} lists {type_name} {id} without its key field `{field}`: a key field \
-                     must be declared in `fields:` and returned by the backend",
-                    endpoint.path.trim_end_matches('/')
-                ));
-            }
-            if listed.key() == wanted {
-                matches.push(id);
-            }
-        }
-        match matches.as_slice() {
-            [] => {}
-            [_] => return Ok(Some(matches.remove(0))),
-            many => {
-                return Err(anyhow!(
-                    "{} backend objects match the {} key {}: backend ids {}; alembic cannot \
-                     pick one, so resolve the collision or key the type the way the backend \
-                     scopes uniqueness",
-                    many.len(),
-                    type_name,
-                    key,
-                    many.iter()
-                        .map(|id| id.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ))
-            }
-        }
-        Ok(None)
-    }
-
-    async fn apply_update(
-        &self,
-        uid: Uid,
-        type_name: &TypeName,
-        desired: &Node,
-        backend_id: Option<&BackendId>,
-        resolved: &ResolvedIds<BackendId>,
-    ) -> Result<AppliedOp> {
-        let endpoint = self
-            .config
-            .types
-            .get(type_name.as_str())
-            .ok_or_else(|| anyhow!("no config for {}", type_name))?;
-
-        // an update without a backend id follows a create of the same object in this
-        // write (a ref deferred to break a cycle), so the id is the one it just got
-        let id = backend_id
-            .or_else(|| resolved.get(type_name.as_str(), &uid))
-            .ok_or_else(|| anyhow!("update requires backend id"))?;
-        let url = self.backend_id_to_url(endpoint, id);
-        let body = request_body(desired, resolved)?;
-
-        let req = match endpoint.update_method.as_str() {
-            "PUT" => self.client.put(&url),
-            _ => self.client.patch(&url),
-        };
-
-        req.json(&body).send().await?.error_for_status()?;
-
-        Ok(AppliedOp {
-            uid,
-            type_name: type_name.clone(),
-            backend_id: Some(id.clone()),
-            adopted: false,
-        })
+            .ok_or_else(|| anyhow!("no config for {}", type_name))
     }
 
     async fn apply_delete(&self, type_name: &TypeName, id: &BackendId) -> Result<()> {
-        let endpoint = self
-            .config
-            .types
-            .get(type_name.as_str())
-            .ok_or_else(|| anyhow!("no config for {}", type_name))?;
+        let endpoint = self.endpoint(type_name)?;
 
         match endpoint.delete_strategy {
             DeleteStrategy::Standard => {
@@ -457,105 +296,142 @@ impl Emitter for GenericAdapter {
         state: &alembic_engine::StateStore,
     ) -> Result<ApplyReport> {
         self.guard_deletable_ops(ops)?;
-
-        let mut resolved = resolved_ids_identity(state);
-        for op in ops {
-            if let Op::Create { uid, type_name, .. } = op {
-                resolved.remove(type_name.as_str(), uid);
-            }
-        }
-
-        struct Driver<'a> {
-            adapter: &'a GenericAdapter,
-            resolved: ResolvedIds<BackendId>,
-            schema: &'a Schema,
-        }
-
-        #[async_trait]
-        impl RetryApplyDriver for Driver<'_> {
-            type Error = anyhow::Error;
-
-            async fn apply_non_delete(&mut self, op: &Op) -> Result<AppliedOp> {
-                match op {
-                    Op::Create {
-                        uid,
-                        type_name,
-                        desired,
-                    } => {
-                        self.adapter
-                            .apply_create(*uid, type_name, desired, self.schema, &mut self.resolved)
-                            .await
-                    }
-                    Op::Update {
-                        uid,
-                        type_name,
-                        desired,
-                        backend_id,
-                        ..
-                    } => {
-                        self.adapter
-                            .apply_update(
-                                *uid,
-                                type_name,
-                                desired,
-                                backend_id.as_ref(),
-                                &self.resolved,
-                            )
-                            .await
-                    }
-                    Op::Delete { .. } => unreachable!("delete ops filtered before retry"),
-                }
-            }
-
-            fn is_retryable(&self, err: &anyhow::Error) -> bool {
-                is_missing_ref_error(err.as_ref())
-            }
-        }
-
-        #[async_trait]
-        impl ApplyDriver for Driver<'_> {
-            fn record_applied(&mut self, applied: &[AppliedOp]) {
-                for op in applied {
-                    if let Some(backend_id) = &op.backend_id {
-                        self.resolved
-                            .insert(op.type_name.as_str(), op.uid, backend_id.clone());
-                    }
-                }
-            }
-
-            fn missing_refs(&self, pending: &[Op]) -> String {
-                describe_missing_refs(pending, &self.resolved)
-            }
-
-            async fn apply_delete(&mut self, op: &Op) -> Result<AppliedOp> {
-                let Op::Delete {
-                    uid,
-                    type_name,
-                    backend_id,
-                    ..
-                } = op
-                else {
-                    return Err(anyhow!("expected delete op"));
-                };
-                let id = backend_id
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("delete requires backend id"))?;
-                self.adapter.apply_delete(type_name, id).await?;
-                Ok(AppliedOp {
-                    uid: *uid,
-                    type_name: type_name.clone(),
-                    backend_id: None,
-                    adopted: false,
-                })
-            }
-        }
-
-        let mut driver = Driver {
+        let mut writer = GenericWriter {
             adapter: self,
-            resolved,
             schema,
         };
-        apply_journaled(state, "generic", ops, &mut driver).await
+        apply_journaled(state, "generic", ops, &mut writer).await
+    }
+}
+
+/// the writes of one apply: each object encoded and sent to its type's endpoint.
+struct GenericWriter<'a> {
+    adapter: &'a GenericAdapter,
+    schema: &'a Schema,
+}
+
+#[async_trait]
+impl Writer for GenericWriter<'_> {
+    async fn create(
+        &mut self,
+        type_name: &TypeName,
+        fields: &Fields<BackendId>,
+    ) -> Result<Created> {
+        let adapter = self.adapter;
+        let endpoint = adapter.endpoint(type_name)?;
+        let url = format!(
+            "{}/{}",
+            adapter.config.base_url.trim_end_matches('/'),
+            endpoint.path.trim_start_matches('/')
+        );
+
+        let resp = adapter
+            .client
+            .post(&url)
+            .json(&fields_to_json(fields))
+            .send()
+            .await?;
+        let resp = match resp.error_for_status() {
+            Ok(resp) => resp,
+            // a prior (possibly interrupted) run may already have created this object.
+            Err(err) if err.status() == Some(reqwest::StatusCode::CONFLICT) => {
+                return Ok(Created::Conflict(err.into()));
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let body: serde_json::Value = resp.json().await?;
+
+        let id_val = resolve_path(&body, &endpoint.id_path)?;
+        Ok(Created::New(parse_backend_id(id_val)?))
+    }
+
+    async fn update(
+        &mut self,
+        type_name: &TypeName,
+        id: &BackendId,
+        fields: &Fields<BackendId>,
+    ) -> Result<()> {
+        let adapter = self.adapter;
+        let endpoint = adapter.endpoint(type_name)?;
+        let url = adapter.backend_id_to_url(endpoint, id);
+
+        let req = match endpoint.update_method.as_str() {
+            "PUT" => adapter.client.put(&url),
+            _ => adapter.client.patch(&url),
+        };
+        req.json(&fields_to_json(fields))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    async fn delete(&mut self, type_name: &TypeName, id: &BackendId) -> Result<()> {
+        self.adapter.apply_delete(type_name, id).await
+    }
+
+    /// lists the endpoint and compares each object's key as the read returns it.
+    async fn find(
+        &mut self,
+        type_name: &TypeName,
+        key: &Key<BackendId>,
+    ) -> Result<Option<BackendId>> {
+        let adapter = self.adapter;
+        let endpoint = adapter.endpoint(type_name)?;
+        let type_schema = self
+            .schema
+            .types
+            .get(type_name.as_str())
+            .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
+        let ty = Type::of(type_name.as_str(), type_schema);
+        let results = list_endpoint_results(
+            &adapter.client,
+            &adapter.config.base_url,
+            endpoint,
+            type_name,
+        )
+        .await?;
+
+        // collect every key match: several backend objects sharing the key is
+        // an error naming them all, never a pick among candidates.
+        let mut matches: Vec<BackendId> = Vec::new();
+        for item in results {
+            let id_val = resolve_path(&item, &endpoint.id_path)?;
+            let id = parse_backend_id(id_val)?;
+            let listed = observed(&ty, type_schema, id.clone(), item)?;
+            // an object listed without a key field would never match and leave
+            // the conflict unexplained.
+            if let Some(field) = ty
+                .key
+                .iter()
+                .find(|field| !listed.fields.contains_key(*field))
+            {
+                return Err(anyhow!(
+                    "{} lists {type_name} {id} without its key field `{field}`: a key field \
+                     must be declared in `fields:` and returned by the backend",
+                    endpoint.path.trim_end_matches('/')
+                ));
+            }
+            if listed.key() == *key {
+                matches.push(id);
+            }
+        }
+        match matches.as_slice() {
+            [] => Ok(None),
+            [_] => Ok(Some(matches.remove(0))),
+            many => Err(anyhow!(
+                "{} backend objects match the {} key {}: backend ids {}; alembic cannot \
+                 pick one, so resolve the collision or key the type the way the backend \
+                 scopes uniqueness",
+                many.len(),
+                type_name,
+                key,
+                many.iter()
+                    .map(|id| id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        }
     }
 }
 
@@ -794,31 +670,6 @@ fn observed(
     };
     let raw: JsonMap = map.into_iter().collect::<BTreeMap<_, _>>().into();
     Ok(Observed::read(ty, type_schema, Some(backend_id), &raw))
-}
-
-/// `key` as the backend holds it, each ref as the backend id of its target.
-fn key_as_held(key: &Key, resolved: &ResolvedIds<BackendId>) -> Result<Fields<BackendId>> {
-    key.iter()
-        .map(|(field, value)| {
-            let held = value.clone().try_map_refs(&mut |reference: Ref| {
-                let id = resolved.require(reference.target.as_str(), &reference.id)?;
-                anyhow::Ok(Value::Ref(Ref {
-                    target: reference.target,
-                    id: id.clone(),
-                }))
-            })?;
-            Ok((field.clone(), held))
-        })
-        .collect()
-}
-
-/// the body of a write: every field of `desired`, a ref as the backend id
-/// (number or string) of its target.
-fn request_body(desired: &Node, resolved: &ResolvedIds<BackendId>) -> Result<serde_json::Value> {
-    alembic_engine::build_request_body(&desired.fields, resolved, |id| match id {
-        BackendId::Int(n) => serde_json::Value::Number((*n).into()),
-        BackendId::String(s) => serde_json::Value::String(s.clone()),
-    })
 }
 
 #[cfg(test)]

@@ -4,7 +4,6 @@ mod client;
 mod mapping;
 mod ops;
 mod registry;
-mod state;
 
 use anyhow::Result;
 
@@ -1018,8 +1017,8 @@ mod tests {
     #[tokio::test]
     async fn create_conflict_surfaces_lookup_failure() {
         // a create conflict whose recovery lookup itself fails (here the list
-        // returns 500) must surface the lookup failure, not mask it as the
-        // conflict, so the operator chases the real blocker.
+        // returns 500) fails with the lookup failure, the conflict as what led
+        // to it, so the operator chases the real blocker.
         let server = MockServer::start();
         let dir = tempdir().unwrap();
         let state = StateStore::load(dir.path().join("state.json")).unwrap();
@@ -1095,14 +1094,14 @@ mod tests {
         }];
 
         let err = adapter.write(&schema, &ops, &state).await.unwrap_err();
-        let chain = format!("{err:#}");
         assert!(
-            chain.contains("500"),
-            "expected the lookup (list) failure to surface, got: {chain}"
+            err.root_cause().to_string().contains("500"),
+            "expected the lookup (list) failure to surface, got: {err:#}"
         );
         assert!(
-            !chain.contains("already exists"),
-            "the conflict must not mask the lookup failure, got: {chain}"
+            err.to_string()
+                .starts_with("look up the existing dcim.site after its create failed"),
+            "the conflict is what led to the lookup, not the error, got: {err:#}"
         );
     }
 
@@ -2123,7 +2122,7 @@ mod tests {
                 (
                     "dcim.site".to_string(),
                     alembic_core::TypeSchema {
-                        key: std::collections::BTreeMap::from([("name".to_string(), string())]),
+                        key: vec!["name".to_string()],
                         fields: std::collections::BTreeMap::from([
                             ("name".to_string(), string()),
                             ("slug".to_string(), string()),
@@ -2133,7 +2132,7 @@ mod tests {
                 (
                     "dcim.device".to_string(),
                     alembic_core::TypeSchema {
-                        key: std::collections::BTreeMap::from([("name".to_string(), string())]),
+                        key: vec!["name".to_string()],
                         fields: std::collections::BTreeMap::from([
                             ("name".to_string(), string()),
                             (
@@ -2152,9 +2151,9 @@ mod tests {
                 uid: uid(1),
                 type_name: TypeName::new("dcim.site"),
                 desired: obj(
+                    &schema,
                     uid(1),
                     "dcim.site",
-                    key("name", json!("fra1")),
                     json!({ "name": "FRA1", "slug": "fra1" }),
                 ),
             },
@@ -2162,9 +2161,9 @@ mod tests {
                 uid: uid(2),
                 type_name: TypeName::new("dcim.device"),
                 desired: obj(
+                    &schema,
                     uid(2),
                     "dcim.device",
-                    key("name", json!("leaf01")),
                     json!({ "name": "leaf01", "site": uid(1).to_string() }),
                 ),
             },

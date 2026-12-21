@@ -7,7 +7,8 @@
 //! schema.
 
 use crate::ir::{
-    BackendId, FieldType, Inventory, JsonMap, Schema, SourceLocation, TypeName, TypeSchema, Uid,
+    uid_v5, BackendId, FieldType, Inventory, JsonMap, Schema, SourceLocation, TypeName, TypeSchema,
+    Uid,
 };
 use crate::validation::{self, ValidationReport};
 use serde::de::{self, MapAccess, Visitor};
@@ -420,7 +421,7 @@ impl Type {
     }
 
     /// the key `fields` hold for this type.
-    pub fn key_of(&self, fields: &Fields) -> Key {
+    pub fn key_of<I: Clone>(&self, fields: &Fields<I>) -> Key<I> {
         Key(self
             .key
             .iter()
@@ -440,26 +441,33 @@ pub fn types(schema: &Schema) -> BTreeMap<String, Arc<Type>> {
 
 /// the key fields of one object with their values: what identifies it among
 /// the objects of its type.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct Key(pub Fields);
+#[serde(bound(serialize = "I: Serialize", deserialize = "I: Deserialize<'de>"))]
+pub struct Key<I = Uid>(pub Fields<I>);
 
-impl Key {
+impl<I> Default for Key<I> {
+    fn default() -> Self {
+        Self(BTreeMap::new())
+    }
+}
+
+impl<I> Key<I> {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    pub fn get(&self, field: &str) -> Option<&Value> {
+    pub fn get(&self, field: &str) -> Option<&Value<I>> {
         self.0.get(field)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&String, &Value)> {
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &Value<I>)> {
         self.0.iter()
     }
 }
 
-impl From<Fields> for Key {
-    fn from(fields: Fields) -> Self {
+impl<I> From<Fields<I>> for Key<I> {
+    fn from(fields: Fields<I>) -> Self {
         Self(fields)
     }
 }
@@ -482,14 +490,68 @@ impl Key {
     }
 }
 
-/// the uid an authored ref holds.
+/// a uid written as what it derives from: `v5: { type, stable }` names
+/// `uid_v5(type, stable)`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UidExpr {
+    v5: UidV5,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UidV5 {
+    #[serde(rename = "type", alias = "kind")]
+    type_name: String,
+    stable: String,
+}
+
+impl UidExpr {
+    /// the uid the expression names.
+    pub fn mint(&self) -> Result<Uid, &'static str> {
+        let UidV5 { type_name, stable } = &self.v5;
+        if type_name.trim().is_empty() || stable.trim().is_empty() {
+            return Err("uid v5 requires non-empty type and stable values");
+        }
+        Ok(uid_v5(type_name, stable))
+    }
+}
+
+/// why a value written where a uid goes names none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoUid {
+    /// neither a uuid string nor a `v5` mapping.
+    NotAUid,
+    /// a `v5` mapping that names no uid, with what is wrong with it.
+    Expression(String),
+}
+
+/// the uid an authored ref holds: a uuid string, or a `v5` mapping.
+pub fn read_uid(raw: &serde_json::Value) -> Result<Uid, NoUid> {
+    match raw {
+        serde_json::Value::String(text) => Uid::parse_str(text).map_err(|_| NoUid::NotAUid),
+        serde_json::Value::Object(map) if map.contains_key("v5") => {
+            serde_json::from_value::<UidExpr>(raw.clone())
+                .map_err(|err| err.to_string())
+                .and_then(|expr| expr.mint().map_err(str::to_string))
+                .map_err(NoUid::Expression)
+        }
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::Array(_)
+        | serde_json::Value::Object(_) => Err(NoUid::NotAUid),
+    }
+}
+
+/// [`read_uid`] for a reader that keeps what names no uid as it is.
 pub fn uid_from_json(raw: &serde_json::Value) -> Option<Uid> {
-    raw.as_str().and_then(|text| Uid::parse_str(text).ok())
+    read_uid(raw).ok()
 }
 
 /// a key prints as the plain json map of its fields, sorted by name. a uid
 /// derived from a key is derived from this.
-impl fmt::Display for Key {
+impl<I: RefId> fmt::Display for Key<I> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
@@ -662,12 +724,8 @@ impl Observed {
     }
 
     /// the key fields with their values, refs still naming backend ids.
-    pub fn key(&self) -> Fields<BackendId> {
-        self.ty
-            .key
-            .iter()
-            .filter_map(|name| Some((name.clone(), self.fields.get(name)?.clone())))
-            .collect()
+    pub fn key(&self) -> Key<BackendId> {
+        self.ty.key_of(&self.fields)
     }
 
     pub fn type_name(&self) -> &TypeName {
@@ -1002,6 +1060,83 @@ mod tests {
     }
 
     #[test]
+    fn a_uid_is_read_from_a_uuid_string_or_a_v5_mapping() {
+        let minted = uid_v5("site", "fra1");
+        let cases = [
+            (json!(SITE), Ok(uid(SITE))),
+            (
+                json!({ "v5": { "type": "site", "stable": "fra1" } }),
+                Ok(minted),
+            ),
+            (
+                json!({ "v5": { "kind": "site", "stable": "fra1" } }),
+                Ok(minted),
+            ),
+            (json!("fra1"), Err(NoUid::NotAUid)),
+            (json!(7), Err(NoUid::NotAUid)),
+            (json!({ "name": "fra1" }), Err(NoUid::NotAUid)),
+            (
+                json!({ "v5": { "type": "site", "stable": " " } }),
+                Err(NoUid::Expression(
+                    "uid v5 requires non-empty type and stable values".to_string(),
+                )),
+            ),
+            (
+                json!({ "v5": { "type": "site" } }),
+                Err(NoUid::Expression("missing field `stable`".to_string())),
+            ),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(read_uid(&raw), expected, "{raw}");
+            assert_eq!(uid_from_json(&raw), expected.ok(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn join_reads_a_v5_mapping_wherever_a_ref_goes() {
+        let slug = json!({ "v5": { "type": "site", "stable": "fra1" } });
+        let mut inventory = inventory(json!({
+            "site": slug,
+            "sites": [slug],
+            // a json field is no ref, so its `v5` key is data.
+            "extra": slug
+        }));
+        inventory.objects[0].uid = uid_v5("site", "fra1");
+        let minted = Value::Ref(Ref::new("site", uid_v5("site", "fra1")));
+
+        let tree = Tree::join(&inventory).unwrap();
+
+        let device = tree.get(uid(DEVICE)).unwrap();
+        assert_eq!(device.fields["site"], minted);
+        assert_eq!(device.fields["sites"], Value::List(vec![minted.clone()]));
+        assert_eq!(device.fields["extra"], Value::Json(slug));
+        assert_eq!(device.key().get("site"), Some(&minted));
+        // written back, the ref is the uid the mapping named.
+        assert_eq!(
+            device.to_object().fields.get("site"),
+            Some(&json!(uid_v5("site", "fra1").to_string()))
+        );
+    }
+
+    #[test]
+    fn join_refuses_a_v5_mapping_that_names_no_uid() {
+        let inventory = inventory(json!({
+            "site": { "v5": { "type": "site", "stable": "fra1", "extra": 1 } }
+        }));
+
+        let report = Tree::join(&inventory).unwrap_err();
+
+        assert_eq!(
+            report
+                .errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["invalid uid expression in device.site: unknown field `extra`, expected one of `kind`, `type`, `stable`"]
+        );
+    }
+
+    #[test]
     fn join_reads_each_value_by_its_type() {
         let tree = Tree::join(&inventory(json!({
             "mtu": 1500,
@@ -1109,7 +1244,7 @@ mod tests {
             (u64::MAX, r#"{"id":18446744073709551615}"#),
             (u64::MAX - 1, r#"{"id":18446744073709551614}"#),
         ] {
-            let key = Key(BTreeMap::from([(
+            let key: Key = Key(BTreeMap::from([(
                 "id".to_string(),
                 Value::Int(Int::from(id)),
             )]));
@@ -1120,7 +1255,7 @@ mod tests {
     #[test]
     fn key_of_leaves_out_a_key_field_the_object_lacks() {
         let ty = Type::new("device", ["site", "name"]);
-        let fields = BTreeMap::from([
+        let fields: Fields = BTreeMap::from([
             ("name".to_string(), Value::str("leaf01")),
             ("mtu".to_string(), Value::int(1500)),
         ]);
@@ -1626,10 +1761,10 @@ mod tests {
     fn an_observed_key_holds_its_refs_as_backend_ids() {
         assert_eq!(
             observed_device().key(),
-            BTreeMap::from([
+            Key(BTreeMap::from([
                 ("site".to_string(), backend_ref(7)),
                 ("name".to_string(), Value::str("leaf01")),
-            ])
+            ]))
         );
     }
 

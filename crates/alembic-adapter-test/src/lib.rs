@@ -612,7 +612,8 @@ fn fails_read(error: &ValidationError) -> bool {
         ValidationError::MissingType
         | ValidationError::MissingKeyField { .. }
         | ValidationError::MissingField { .. }
-        | ValidationError::InvalidValue { .. } => true,
+        | ValidationError::InvalidValue { .. }
+        | ValidationError::InvalidUidExpression { .. } => true,
         // `import` drops an undeclared field, and `plan` diffs declared ones only.
         ValidationError::ExtraField { .. } => false,
         // how objects relate to each other or to the rest of the backend, which

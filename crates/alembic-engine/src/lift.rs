@@ -114,7 +114,7 @@ impl Lifter<'_> {
             Some(uid) => uid,
             None => {
                 self.uids[index] = Slot::Deriving;
-                let key = self.lift_fields(object, &object.key(), true);
+                let key = self.lift_fields(object, &object.key().0, true);
                 uid_v5(object.ty.name.as_str(), &object.ty.key_of(&key).to_string())
             }
         };

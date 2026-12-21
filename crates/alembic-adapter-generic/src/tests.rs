@@ -1,7 +1,7 @@
 use super::*;
 use alembic_adapter_sdk::StateData;
 use alembic_core::tree::{read_value, uid_from_json};
-use alembic_core::{FieldSchema, FieldType};
+use alembic_core::{FieldSchema, FieldType, Key, Node, Ref, Uid, Value};
 use alembic_engine::{lift, ObservedState, StateStore};
 use httpmock::prelude::*;
 use httpmock::Method::PATCH;
@@ -221,190 +221,47 @@ fn test_parse_backend_id() {
     }
 }
 
-enum Body {
-    Ok(serde_json::Value),
-    Err(&'static str),
-    MissingRef,
-}
-
-// these drive request_body (which delegates to the shared engine
-// build_request_body), exercising the generic encode closure for int/string
-// backend ids, the ref/list-ref resolution and MissingRef path surfaced by the
-// shared helper, refs nested in list and map fields (matching netbox/nautobot),
-// and the null passthrough that clears a nullable field.
 #[test]
-fn test_request_body() {
-    let uid = |n: u128| Uid::from_u128(0x550e8400_e29b_41d4_a716_446655440000 + n);
-    let cases = vec![
+fn a_body_spells_each_held_value_as_plain_json() {
+    let to = |target: &str, id: BackendId| Value::Ref(Ref::new(target, id));
+    let cases: Vec<(Value<BackendId>, serde_json::Value)> = vec![
+        // a ref is the backend id of its target, a number or a string.
+        (to("site", BackendId::Int(123)), serde_json::json!(123)),
         (
-            "f",
-            ref_to("site"),
-            serde_json::json!({"f": uid(0).to_string()}),
-            vec![("site", uid(0), BackendId::Int(123))],
-            Body::Ok(serde_json::json!({"f": 123})),
+            to("site", BackendId::String("abc-123".to_string())),
+            serde_json::json!("abc-123"),
         ),
         (
-            "f",
-            FieldType::ListRef {
-                target: "tag".to_string(),
-            },
-            serde_json::json!({"f": [uid(1).to_string(), uid(2).to_string()]}),
-            vec![
-                ("tag", uid(1), BackendId::Int(1)),
-                ("tag", uid(2), BackendId::String("abc".to_string())),
-            ],
-            Body::Ok(serde_json::json!({"f": [1, "abc"]})),
-        ),
-        // the encode closure for a string backend id.
-        (
-            "f",
-            ref_to("site"),
-            serde_json::json!({"f": uid(0).to_string()}),
-            vec![("site", uid(0), BackendId::String("abc-123".to_string()))],
-            Body::Ok(serde_json::json!({"f": "abc-123"})),
-        ),
-        // an unresolved ref uid still surfaces the shared MissingRef error.
-        (
-            "f",
-            ref_to("site"),
-            serde_json::json!({"f": uid(0).to_string()}),
-            vec![],
-            Body::Err("missing referenced uid"),
-        ),
-        // a ref bound under another type only is as missing as an unbound one.
-        (
-            "f",
-            ref_to("site"),
-            serde_json::json!({"f": uid(0).to_string()}),
-            vec![("zone", uid(0), BackendId::Int(9))],
-            Body::MissingRef,
-        ),
-        // a null passes straight through as json null, to clear the field on
-        // the backend.
-        (
-            "f",
-            ref_to("site"),
-            serde_json::json!({"f": null}),
-            vec![],
-            Body::Ok(serde_json::json!({"f": null})),
+            Value::List(vec![
+                to("tag", BackendId::Int(1)),
+                to("tag", BackendId::String("abc".to_string())),
+            ]),
+            serde_json::json!([1, "abc"]),
         ),
         (
-            "name",
-            FieldType::String,
-            serde_json::json!({"name": "site1"}),
-            vec![],
-            Body::Ok(serde_json::json!({"name": "site1"})),
+            Value::Map(BTreeMap::from([(
+                "primary".to_string(),
+                to("site", BackendId::String("dev-9".to_string())),
+            )])),
+            serde_json::json!({"primary": "dev-9"}),
         ),
+        // a null goes out as json null, to clear the field on the backend.
+        (Value::Null, serde_json::Value::Null),
         // typed scalars go out as the json they are.
-        (
-            "mtu",
-            FieldType::Int,
-            serde_json::json!({"mtu": 9000}),
-            vec![],
-            Body::Ok(serde_json::json!({"mtu": 9000})),
-        ),
-        (
-            "members",
-            FieldType::List {
-                item: Box::new(ref_to("site")),
-            },
-            serde_json::json!({"members": [uid(0).to_string()]}),
-            vec![("site", uid(0), BackendId::Int(123))],
-            Body::Ok(serde_json::json!({"members": [123]})),
-        ),
-        (
-            "links",
-            FieldType::Map {
-                value: Box::new(ref_to("site")),
-            },
-            serde_json::json!({"links": {"primary": uid(0).to_string()}}),
-            vec![("site", uid(0), BackendId::String("dev-9".to_string()))],
-            Body::Ok(serde_json::json!({"links": {"primary": "dev-9"}})),
-        ),
-        // the nested uid cannot be resolved, and the retry loop needs MissingRef.
-        (
-            "members",
-            FieldType::List {
-                item: Box::new(ref_to("site")),
-            },
-            serde_json::json!({"members": [uid(0).to_string()]}),
-            vec![],
-            Body::MissingRef,
-        ),
+        (Value::str("site1"), serde_json::json!("site1")),
+        (Value::int(9000), serde_json::json!(9000)),
     ];
-    for (field, field_type, fields, bound, expected) in cases {
-        let label = format!("{field_type:?} {fields}");
-        let mut resolved = ResolvedIds::default();
-        for (type_name, uid, id) in bound {
-            resolved.insert(type_name, uid, id);
-        }
-        let schema = Schema {
-            types: BTreeMap::from([(
-                "thing".to_string(),
-                type_schema(&[field], [(field, field_schema(field_type))]),
-            )]),
-        };
-        let desired = node_in(&schema, "thing", uid(99), fields);
-        let result = request_body(&desired, &resolved);
-        match expected {
-            Body::Ok(body) => assert_eq!(result.unwrap(), body, "{label}"),
-            Body::Err(message) => {
-                let err = result.unwrap_err();
-                assert!(err.to_string().contains(message), "{label}: {err}");
-            }
-            Body::MissingRef => {
-                let err = result.unwrap_err();
-                assert!(is_missing_ref_error(err.as_ref()), "{label}: {err}");
-            }
-        }
+    for (value, expected) in cases {
+        let label = format!("{value:?}");
+        let fields = Fields::from([("f".to_string(), value)]);
+        assert_eq!(
+            serde_json::json!(fields_to_json(&fields)),
+            serde_json::json!({ "f": expected }),
+            "{label}"
+        );
     }
 }
 
-#[test]
-fn a_body_carries_the_key_fields_with_their_refs_as_backend_ids() {
-    let device_uid = Uid::new_v4();
-    let mut resolved = ResolvedIds::default();
-    resolved.insert("device", device_uid, BackendId::Int(5));
-    let desired = node(
-        "interface",
-        Uid::new_v4(),
-        serde_json::json!({"device": device_uid.to_string(), "name": "eth0"}),
-    );
-
-    assert_eq!(
-        request_body(&desired, &resolved).unwrap(),
-        serde_json::json!({"device": 5, "name": "eth0"})
-    );
-}
-
-#[test]
-fn key_as_held_spells_a_ref_as_its_backend_id() {
-    let device_uid = Uid::new_v4();
-    let mut resolved = ResolvedIds::default();
-    let desired = node(
-        "interface",
-        Uid::new_v4(),
-        serde_json::json!({"device": device_uid.to_string(), "name": "eth0"}),
-    );
-
-    // the parent is not bound yet: the retry loop needs MissingRef.
-    let err = key_as_held(&desired.key(), &resolved).unwrap_err();
-    assert!(is_missing_ref_error(err.as_ref()), "{err}");
-
-    resolved.insert("device", device_uid, BackendId::Int(5));
-    assert_eq!(
-        key_as_held(&desired.key(), &resolved).unwrap(),
-        Fields::from([
-            (
-                "device".to_string(),
-                Value::Ref(Ref::new("device", BackendId::Int(5)))
-            ),
-            ("name".to_string(), Value::str("eth0")),
-        ])
-    );
-}
-
-// tests for GenericAdapter::new
 #[test]
 fn test_generic_adapter_new_invalid_header_name() {
     let mut config = test_config("http://example.com");
@@ -1186,25 +1043,67 @@ async fn test_apply_delete_refusal_names_every_cause() {
     update.assert_calls(0);
 }
 
-#[tokio::test]
-async fn test_apply_update_missing_backend_id() {
-    let config = test_config("http://example.com");
-    let adapter = GenericAdapter::new(config).unwrap();
-    let schema = test_schema();
-
+/// an update of a `site` named `test` that carries no backend id.
+fn unbound_site_update() -> Vec<Op> {
     let uid = Uid::new_v4();
-
-    let ops = vec![Op::Update {
+    vec![Op::Update {
         uid,
         type_name: TypeName::new("site".to_string()),
         desired: node("site", uid, serde_json::json!({"name": "test"})),
         backend_id: None,
         changes: vec![],
-    }];
+    }]
+}
 
-    let state = new_state_store();
-    let err = adapter.write(&schema, &ops, &state).await.unwrap_err();
-    assert!(err.to_string().contains("update requires backend id"));
+#[tokio::test]
+async fn test_apply_update_without_a_backend_id_finds_its_object_by_key() {
+    let server = MockServer::start();
+    let list = server.mock(|when, then| {
+        when.method(GET).path("/api/sites");
+        then.status(200)
+            .header("content-type", "application/json")
+            .json_body(serde_json::json!([
+                {"id": 6, "name": "other"},
+                {"id": 7, "name": "test"}
+            ]));
+    });
+    let update = server.mock(|when, then| {
+        when.method(PUT)
+            .path("/api/sites/7")
+            .json_body(serde_json::json!({"name": "test"}));
+        then.status(200)
+            .header("content-type", "application/json")
+            .json_body(serde_json::json!({"id": 7, "name": "test"}));
+    });
+
+    let adapter = GenericAdapter::new(test_config(&server.base_url())).unwrap();
+    let report = adapter
+        .write(&test_schema(), &unbound_site_update(), &new_state_store())
+        .await
+        .unwrap();
+
+    list.assert();
+    update.assert();
+    assert_eq!(report.applied[0].backend_id, Some(BackendId::Int(7)));
+}
+
+#[tokio::test]
+async fn test_apply_update_of_an_object_nothing_finds_fails() {
+    let server = MockServer::start();
+    server.mock(|when, then| {
+        when.method(GET).path("/api/sites");
+        then.status(200)
+            .header("content-type", "application/json")
+            .json_body(serde_json::json!([{"id": 6, "name": "other"}]));
+    });
+
+    let adapter = GenericAdapter::new(test_config(&server.base_url())).unwrap();
+    let err = adapter
+        .write(&test_schema(), &unbound_site_update(), &new_state_store())
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.to_string(), r#"site not found for key {"name":"test"}"#);
 }
 
 #[tokio::test]

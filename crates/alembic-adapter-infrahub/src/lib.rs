@@ -1,13 +1,9 @@
 //! infrahub graphql adapter for alembic.
 
-use alembic_adapter_sdk::apply_retry::{is_missing_ref_error, RetryApplyDriver};
-use alembic_adapter_sdk::{
-    http_unavailable, AppliedOp, ApplyReport, BackendId, Op, ProvisionReport,
-};
+use alembic_adapter_sdk::{http_unavailable, ApplyReport, BackendId, Op, ProvisionReport};
 use alembic_core::{FieldType, Fields, JsonMap, Key, Observed, Ref, Schema, Type, TypeName};
 use alembic_engine::{
-    apply_journaled, describe_missing_refs, resolve_value, resolved_ids_identity, Adapter,
-    ApplyDriver, Emitter, Observation, Observer, ResolvedIds, StateStore,
+    apply_journaled, Adapter, Created, Emitter, Observation, Observer, StateStore, Writer,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -207,241 +203,15 @@ impl InfrahubAdapter {
         Ok(observed)
     }
 
-    async fn apply_create(
-        &self,
-        op: &Op,
-        schema: &Schema,
-        resolved: &mut ResolvedIds<BackendId>,
-    ) -> Result<AppliedOp> {
-        let (uid, type_name, desired) = match op {
-            Op::Create {
-                uid,
-                type_name,
-                desired,
-            } => (*uid, type_name, desired),
-            _ => return Err(anyhow!("expected create op")),
-        };
-        let type_schema = schema
-            .types
-            .get(type_name.as_str())
-            .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
-        let gql_type = gql_type_name(type_name);
-
-        let data = build_input(&desired.fields, type_schema, resolved)?;
-        let mutation = format!(
-            "mutation($data: {type_name}CreateInput!) {{ {type_name}Create(data: $data) {{ ok object {{ id }} }} }}",
-            type_name = gql_type
-        );
-
-        let response = match self
-            .client
-            .execute_raw(&mutation, Some(json!({ "data": data })), None)
-            .await
-        {
-            Ok(response) => response,
-            Err(err) => {
-                // a prior (possibly interrupted) run may already have created this
-                // object; report a matching existing object as adopted (the engine
-                // decides whether the plan allows that), surface a genuine create
-                // failure, and don't mask a failure of the lookup itself.
-                match self
-                    .find_backend_id(type_name, type_schema, &desired.key(), resolved)
-                    .await
-                {
-                    // already there: report the existing object.
-                    Ok(Some(existing)) => {
-                        let backend_id = BackendId::String(existing);
-                        resolved.insert(type_name.as_str(), uid, backend_id.clone());
-                        return Ok(AppliedOp {
-                            uid,
-                            type_name: type_name.clone(),
-                            backend_id: Some(backend_id),
-                            adopted: true,
-                        });
-                    }
-                    // genuinely absent: surface the original create error.
-                    Ok(None) => {
-                        return Err(anyhow::Error::new(err).context("execute infrahub create"));
-                    }
-                    // could not verify: surface the lookup failure rather than the create error.
-                    Err(lookup_err) => {
-                        return Err(lookup_err.context(format!(
-                            "look up existing object after infrahub create error: {err}"
-                        )));
-                    }
-                }
-            }
-        };
-        let data = response
-            .data
-            .ok_or_else(|| anyhow!("missing data in infrahub response"))?;
-        let root = data
-            .get(format!("{}Create", gql_type))
-            .ok_or_else(|| anyhow!("missing create response for {}", gql_type))?;
-        let backend_id = root
-            .get("object")
-            .and_then(|obj| obj.get("id"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("missing id in infrahub create response"))?
-            .to_string();
-
-        let backend_id = BackendId::String(backend_id);
-        resolved.insert(type_name.as_str(), uid, backend_id.clone());
-
-        Ok(AppliedOp {
-            uid,
-            type_name: type_name.clone(),
-            backend_id: Some(backend_id),
-            adopted: false,
-        })
-    }
-
-    async fn apply_update(
-        &self,
-        op: &Op,
-        schema: &Schema,
-        resolved: &ResolvedIds<BackendId>,
-    ) -> Result<AppliedOp> {
-        let (uid, type_name, desired, backend_id) = match op {
-            Op::Update {
-                uid,
-                type_name,
-                desired,
-                backend_id,
-                ..
-            } => (*uid, type_name, desired, backend_id),
-            _ => return Err(anyhow!("expected update op")),
-        };
-        let type_schema = schema
-            .types
-            .get(type_name.as_str())
-            .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
-        let gql_type = gql_type_name(type_name);
-
-        let id = if let Some(BackendId::String(id)) = backend_id {
-            id.clone()
-        } else if let Some(BackendId::String(id)) = resolved.get(type_name.as_str(), &uid) {
-            id.clone()
-        } else {
-            self.lookup_backend_id(type_name, type_schema, &desired.key(), resolved)
-                .await?
-        };
-
-        let mut data = build_input(&desired.fields, type_schema, resolved)?;
-        let map = data
-            .as_object_mut()
-            .ok_or_else(|| anyhow!("expected object for infrahub input"))?;
-        map.insert("id".to_string(), Value::String(id.clone()));
-
-        let mutation = format!(
-            "mutation($data: {type_name}UpdateInput!) {{ {type_name}Update(data: $data) {{ ok object {{ id }} }} }}",
-            type_name = gql_type
-        );
-        self.client
-            .execute_raw(&mutation, Some(json!({ "data": data })), None)
-            .await
-            .context("execute infrahub update")?;
-
-        Ok(AppliedOp {
-            uid,
-            type_name: type_name.clone(),
-            backend_id: Some(BackendId::String(id)),
-            adopted: false,
-        })
-    }
-
-    async fn apply_delete(
-        &self,
-        op: &Op,
-        schema: &Schema,
-        resolved: &ResolvedIds<BackendId>,
-    ) -> Result<AppliedOp> {
-        let (uid, type_name, backend_id, key) = match op {
-            Op::Delete {
-                uid,
-                type_name,
-                backend_id,
-                key,
-                ..
-            } => (*uid, type_name, backend_id, key),
-            _ => return Err(anyhow!("expected delete op")),
-        };
-        let type_schema = schema
-            .types
-            .get(type_name.as_str())
-            .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
-        let gql_type = gql_type_name(type_name);
-
-        let id = if let Some(BackendId::String(id)) = backend_id {
-            Some(id.clone())
-        } else if let Some(BackendId::String(id)) = resolved.get(type_name.as_str(), &uid) {
-            Some(id.clone())
-        } else {
-            self.find_backend_id(type_name, type_schema, key, resolved)
-                .await?
-        };
-
-        // no object with this key means it is already gone; the delete is a no-op.
-        let Some(id) = id else {
-            tracing::warn!(type_name = %type_name, "delete target already gone");
-            return Ok(AppliedOp {
-                uid,
-                type_name: type_name.clone(),
-                backend_id: None,
-                adopted: false,
-            });
-        };
-
-        let mutation = format!(
-            "mutation($data: DeleteInput!) {{ {type_name}Delete(data: $data) {{ ok }} }}",
-            type_name = gql_type
-        );
-        if let Err(err) = self
-            .client
-            .execute_raw(&mutation, Some(json!({ "data": { "id": id } })), None)
-            .await
-        {
-            // the object may have been removed already (e.g. by a prior run); tolerate
-            // that, surface a genuine delete failure, and don't mask a failure of the
-            // re-check itself.
-            match self
-                .find_backend_id(type_name, type_schema, key, resolved)
-                .await
-            {
-                // already gone: the delete is effectively done.
-                Ok(None) => {
-                    tracing::warn!(type_name = %type_name, "delete target already gone");
-                }
-                // still present: the delete genuinely failed.
-                Ok(Some(_)) => {
-                    return Err(anyhow::Error::new(err).context("execute infrahub delete"));
-                }
-                // could not verify: surface the re-check failure rather than the delete error.
-                Err(recheck_err) => {
-                    return Err(recheck_err
-                        .context(format!("verify infrahub delete after delete error: {err}")));
-                }
-            }
-        }
-
-        Ok(AppliedOp {
-            uid,
-            type_name: type_name.clone(),
-            backend_id: None,
-            adopted: false,
-        })
-    }
-
-    /// look up the backend id of an existing object by key, returning `None` when
-    /// no object with that key exists (as opposed to a lookup failure).
+    /// the backend id of the object holding `key`, `None` when no object holds
+    /// it (as opposed to a lookup failure).
     async fn find_backend_id(
         &self,
         type_name: &TypeName,
         type_schema: &alembic_core::TypeSchema,
-        key: &Key,
-        resolved: &ResolvedIds<BackendId>,
-    ) -> Result<Option<String>> {
-        let wanted = key_as_held(key, resolved)?;
+        key: &Key<BackendId>,
+    ) -> Result<Option<BackendId>> {
+        let wanted = key_as_read(key);
         let schema_info = self.load_schema_info().await?;
         let objects = self
             .read_type_objects(&schema_info, type_name, type_schema)
@@ -449,40 +219,44 @@ impl InfrahubAdapter {
         let ty = Type::of(type_name.as_str(), type_schema);
         // collect every key match: several backend objects sharing the key is
         // an error naming them all, never a pick among candidates.
-        let mut matches: Vec<String> = Vec::new();
+        let mut matches: Vec<BackendId> = Vec::new();
         for (backend_id, raw) in objects {
             let listed = Observed::read(&ty, type_schema, Some(backend_id), &raw);
             if listed.key() == wanted {
-                if let Some(BackendId::String(id)) = listed.backend_id {
-                    matches.push(id);
-                }
+                matches.extend(listed.backend_id);
             }
         }
         match matches.as_slice() {
             [] => Ok(None),
-            [_] => Ok(Some(matches.remove(0))),
+            [_] => Ok(matches.pop()),
             many => Err(anyhow!(
                 "{} backend objects match the {} key {}: backend ids {}; alembic cannot \
                  pick one, so resolve the collision or key the type the way the backend \
                  scopes uniqueness",
                 many.len(),
                 type_name,
-                key,
-                many.join(", ")
+                wanted,
+                many.iter()
+                    .map(BackendId::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )),
         }
     }
 
-    async fn lookup_backend_id(
+    /// whether infrahub still lists an object of `type_name` under `id`.
+    async fn holds(
         &self,
         type_name: &TypeName,
         type_schema: &alembic_core::TypeSchema,
-        key: &Key,
-        resolved: &ResolvedIds<BackendId>,
-    ) -> Result<String> {
-        self.find_backend_id(type_name, type_schema, key, resolved)
-            .await?
-            .ok_or_else(|| anyhow!("missing infrahub object with key {key}"))
+        id: &BackendId,
+    ) -> Result<bool> {
+        let schema_info = self.load_schema_info().await?;
+        let objects = self
+            .read_type_objects(&schema_info, type_name, type_schema)
+            .await?;
+        let id = id.to_string();
+        Ok(objects.iter().any(|(listed, _)| listed.to_string() == id))
     }
 
     async fn apply_schema_infrahubctl(&self, config: &SchemaPushConfig) -> Result<()> {
@@ -769,72 +543,11 @@ impl Emitter for InfrahubAdapter {
         let schema_info = self.load_schema_info().await?;
         validate_schema(schema, &schema_info)?;
 
-        let mut resolved = resolved_ids_identity(state);
-        for op in ops {
-            if let Op::Create { uid, type_name, .. } = op {
-                resolved.remove(type_name.as_str(), uid);
-            }
-        }
-
-        struct Driver<'a> {
-            adapter: &'a InfrahubAdapter,
-            schema: &'a Schema,
-            resolved: ResolvedIds<BackendId>,
-        }
-
-        #[async_trait]
-        impl RetryApplyDriver for Driver<'_> {
-            type Error = anyhow::Error;
-
-            async fn apply_non_delete(&mut self, op: &Op) -> Result<AppliedOp> {
-                match op {
-                    Op::Create { .. } => {
-                        self.adapter
-                            .apply_create(op, self.schema, &mut self.resolved)
-                            .await
-                    }
-                    Op::Update { .. } => {
-                        self.adapter
-                            .apply_update(op, self.schema, &self.resolved)
-                            .await
-                    }
-                    Op::Delete { .. } => Err(anyhow!("delete ops not supported here")),
-                }
-            }
-
-            fn is_retryable(&self, err: &anyhow::Error) -> bool {
-                is_missing_ref_error(err.as_ref())
-            }
-        }
-
-        #[async_trait]
-        impl ApplyDriver for Driver<'_> {
-            fn record_applied(&mut self, applied: &[AppliedOp]) {
-                for op in applied {
-                    if let Some(backend_id) = &op.backend_id {
-                        self.resolved
-                            .insert(op.type_name.as_str(), op.uid, backend_id.clone());
-                    }
-                }
-            }
-
-            fn missing_refs(&self, pending: &[Op]) -> String {
-                describe_missing_refs(pending, &self.resolved)
-            }
-
-            async fn apply_delete(&mut self, op: &Op) -> Result<AppliedOp> {
-                self.adapter
-                    .apply_delete(op, self.schema, &self.resolved)
-                    .await
-            }
-        }
-
-        let mut driver = Driver {
+        let mut writer = InfrahubWriter {
             adapter: self,
             schema,
-            resolved,
         };
-        apply_journaled(state, "infrahub", ops, &mut driver).await
+        apply_journaled(state, "infrahub", ops, &mut writer).await
     }
 
     async fn ensure_schema(&self, schema: &Schema) -> Result<ProvisionReport> {
@@ -889,6 +602,139 @@ impl Emitter for InfrahubAdapter {
 }
 
 impl Adapter for InfrahubAdapter {}
+
+/// the writes of one apply: each object as a mutation on its graphql type.
+struct InfrahubWriter<'a> {
+    adapter: &'a InfrahubAdapter,
+    schema: &'a Schema,
+}
+
+impl InfrahubWriter<'_> {
+    fn type_schema(&self, type_name: &TypeName) -> Result<&alembic_core::TypeSchema> {
+        self.schema
+            .types
+            .get(type_name.as_str())
+            .ok_or_else(|| anyhow!("missing schema for {}", type_name))
+    }
+}
+
+#[async_trait]
+impl Writer for InfrahubWriter<'_> {
+    async fn create(
+        &mut self,
+        type_name: &TypeName,
+        fields: &Fields<BackendId>,
+    ) -> Result<Created> {
+        let gql_type = gql_type_name(type_name);
+        let data = build_input(fields, self.type_schema(type_name)?)?;
+        let mutation = format!(
+            "mutation($data: {type_name}CreateInput!) {{ {type_name}Create(data: $data) {{ ok object {{ id }} }} }}",
+            type_name = gql_type
+        );
+
+        let response = match self
+            .adapter
+            .client
+            .execute_raw(&mutation, Some(json!({ "data": data })), None)
+            .await
+        {
+            Ok(response) => response,
+            // infrahub does not mark a create an existing object refuses, so any
+            // failed create may be one.
+            Err(err) => {
+                return Ok(Created::Conflict(
+                    anyhow::Error::new(err).context("execute infrahub create"),
+                ))
+            }
+        };
+        let data = response
+            .data
+            .ok_or_else(|| anyhow!("missing data in infrahub response"))?;
+        let root = data
+            .get(format!("{}Create", gql_type))
+            .ok_or_else(|| anyhow!("missing create response for {}", gql_type))?;
+        let backend_id = root
+            .get("object")
+            .and_then(|obj| obj.get("id"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("missing id in infrahub create response"))?
+            .to_string();
+        Ok(Created::New(BackendId::String(backend_id)))
+    }
+
+    async fn update(
+        &mut self,
+        type_name: &TypeName,
+        id: &BackendId,
+        fields: &Fields<BackendId>,
+    ) -> Result<()> {
+        let gql_type = gql_type_name(type_name);
+        let mut data = build_input(fields, self.type_schema(type_name)?)?;
+        let map = data
+            .as_object_mut()
+            .ok_or_else(|| anyhow!("expected object for infrahub input"))?;
+        map.insert("id".to_string(), Value::String(id.to_string()));
+
+        let mutation = format!(
+            "mutation($data: {type_name}UpdateInput!) {{ {type_name}Update(data: $data) {{ ok object {{ id }} }} }}",
+            type_name = gql_type
+        );
+        self.adapter
+            .client
+            .execute_raw(&mutation, Some(json!({ "data": data })), None)
+            .await
+            .context("execute infrahub update")?;
+        Ok(())
+    }
+
+    async fn delete(&mut self, type_name: &TypeName, id: &BackendId) -> Result<()> {
+        let mutation = format!(
+            "mutation($data: DeleteInput!) {{ {type_name}Delete(data: $data) {{ ok }} }}",
+            type_name = gql_type_name(type_name)
+        );
+        let Err(err) = self
+            .adapter
+            .client
+            .execute_raw(
+                &mutation,
+                Some(json!({ "data": { "id": id.to_string() } })),
+                None,
+            )
+            .await
+        else {
+            return Ok(());
+        };
+        // the object may have been removed already (e.g. by a prior run); tolerate
+        // that, surface a genuine delete failure, and don't mask a failure of the
+        // re-check itself.
+        let type_schema = self.type_schema(type_name)?;
+        match self.adapter.holds(type_name, type_schema, id).await {
+            // already gone: the delete is effectively done.
+            Ok(false) => {
+                tracing::warn!(type_name = %type_name, "delete target already gone");
+                Ok(())
+            }
+            // still present: the delete genuinely failed.
+            Ok(true) => Err(anyhow::Error::new(err).context("execute infrahub delete")),
+            // could not verify: surface the re-check failure rather than the delete error.
+            Err(recheck_err) => {
+                Err(recheck_err
+                    .context(format!("verify infrahub delete after delete error: {err}")))
+            }
+        }
+    }
+
+    async fn find(
+        &mut self,
+        type_name: &TypeName,
+        key: &Key<BackendId>,
+    ) -> Result<Option<BackendId>> {
+        let type_schema = self.type_schema(type_name)?;
+        self.adapter
+            .find_backend_id(type_name, type_schema, key)
+            .await
+    }
+}
 
 #[derive(Debug, Clone)]
 struct GraphField {
@@ -989,7 +835,9 @@ impl SchemaInfo {
                 .get(field)
                 .ok_or_else(|| anyhow!("infrahub schema missing field {}.{}", type_name, field))?;
             let kind = self.kind_for_field(graph);
-            let field_schema = field_schema_for(type_schema, field)
+            let field_schema = type_schema
+                .fields
+                .get(field)
                 .ok_or_else(|| anyhow!("missing alembic schema for {}.{}", type_name, field))?;
             validate_kind(type_name, field, &field_schema.r#type, &kind)?;
             kinds.insert(field.clone(), kind);
@@ -2158,124 +2006,69 @@ fn validate_kind(
     }
 }
 
-fn field_schema_for<'a>(
-    type_schema: &'a alembic_core::TypeSchema,
-    field: &str,
-) -> Option<&'a alembic_core::FieldSchema> {
-    type_schema.fields.get(field)
-}
-
 /// the input of a create or update: every field of the object, an attribute as
 /// `{ value }` and a relationship as the `{ id }` of its peer.
 fn build_input(
-    fields: &Fields,
+    fields: &Fields<BackendId>,
     type_schema: &alembic_core::TypeSchema,
-    resolved: &ResolvedIds<BackendId>,
 ) -> Result<Value> {
     let mut map = Map::new();
     for (field, value) in fields {
-        let field_schema = field_schema_for(type_schema, field)
+        // a null or an empty list does not say whether it is a relationship, so
+        // the schema does.
+        let field_schema = type_schema
+            .fields
+            .get(field)
             .ok_or_else(|| anyhow!("missing schema for field {field}"))?;
-        validate_value(field, &field_schema.r#type, value)?;
-        let resolved_value = resolve_value(value, resolved, |id| match id {
-            BackendId::Int(n) => json!({ "id": n.to_string() }),
-            BackendId::String(s) => json!({ "id": s }),
-        })?;
+        let input = input_value(value);
         // a null attribute keeps the `{ "value": … }` wrapper like every non-null attribute; only a null ref/list_ref goes out bare, to clear the relationship.
         match field_relation(&field_schema.r#type) {
             FieldRelation::Single | FieldRelation::List => {
-                map.insert(field.clone(), resolved_value);
+                map.insert(field.clone(), input);
             }
             FieldRelation::Attribute => {
-                map.insert(field.clone(), json!({ "value": resolved_value }));
+                map.insert(field.clone(), json!({ "value": input }));
             }
         }
     }
     Ok(Value::Object(map))
 }
 
-/// `key` as infrahub holds it, each ref as the backend id of its target, to
-/// compare against the key of an object as read. a target with no backend id
-/// is the shared `MissingRef` error.
-fn key_as_held(key: &Key, resolved: &ResolvedIds<BackendId>) -> Result<Fields<BackendId>> {
-    key.iter()
-        .map(|(field, value)| {
-            let held = value.clone().try_map_refs(&mut |reference: Ref| {
-                // infrahub ids read back as strings.
-                let id = match resolved.require(reference.target.as_str(), &reference.id)? {
-                    BackendId::String(id) => id.clone(),
-                    BackendId::Int(id) => id.to_string(),
-                };
-                anyhow::Ok(alembic_core::Value::Ref(Ref {
-                    target: reference.target,
-                    id: BackendId::String(id),
-                }))
-            })?;
-            Ok((field.clone(), held))
-        })
-        .collect()
+/// `value` as an input spells it, a ref as the `{ id }` of its peer.
+fn input_value(value: &alembic_core::Value<BackendId>) -> Value {
+    use alembic_core::Value as Held;
+    match value {
+        Held::Ref(reference) => json!({ "id": reference.id.to_string() }),
+        Held::List(items) => Value::Array(items.iter().map(input_value).collect()),
+        Held::Map(entries) => Value::Object(
+            entries
+                .iter()
+                .map(|(name, item)| (name.clone(), input_value(item)))
+                .collect(),
+        ),
+        Held::Null
+        | Held::Bool(_)
+        | Held::Int(_)
+        | Held::Float(_)
+        | Held::Str(_)
+        | Held::Json(_) => value.to_json(),
+    }
 }
 
-fn validate_value(field: &str, field_type: &FieldType, value: &alembic_core::Value) -> Result<()> {
-    use alembic_core::Value as Held;
-    if value.is_null() {
-        return Ok(());
-    }
-    match field_type {
-        FieldType::String
-        | FieldType::Text
-        | FieldType::Uuid
-        | FieldType::Date
-        | FieldType::Datetime
-        | FieldType::Time
-        | FieldType::IpAddress
-        | FieldType::Cidr
-        | FieldType::Prefix
-        | FieldType::Mac
-        | FieldType::Slug
-        | FieldType::Enum { .. } => {
-            if !matches!(value, Held::Str(_)) {
-                return Err(anyhow!("field {field} expects a string"));
-            }
-        }
-        FieldType::Int => {
-            if !matches!(value, Held::Int(_)) {
-                return Err(anyhow!("field {field} expects an integer"));
-            }
-        }
-        FieldType::Float => {
-            if !matches!(value, Held::Float(_) | Held::Int(_)) {
-                return Err(anyhow!("field {field} expects a number"));
-            }
-        }
-        FieldType::Bool => {
-            if !matches!(value, Held::Bool(_)) {
-                return Err(anyhow!("field {field} expects a boolean"));
-            }
-        }
-        FieldType::List { .. } => {
-            if !matches!(value, Held::List(_)) {
-                return Err(anyhow!("field {field} expects a list"));
-            }
-        }
-        FieldType::Map { .. } => {
-            if !matches!(value, Held::Map(_)) {
-                return Err(anyhow!("field {field} expects a map"));
-            }
-        }
-        FieldType::Json => {}
-        FieldType::Ref { .. } => {
-            if !matches!(value, Held::Ref(_)) {
-                return Err(anyhow!("field {field} expects a ref"));
-            }
-        }
-        FieldType::ListRef { .. } => {
-            if !matches!(value, Held::List(_)) {
-                return Err(anyhow!("field {field} expects a list of refs"));
-            }
-        }
-    }
-    Ok(())
+/// `key` as a read returns it: infrahub ids read back as strings.
+fn key_as_read(key: &Key<BackendId>) -> Key<BackendId> {
+    key.iter()
+        .map(|(field, value)| {
+            let read = value.clone().map_refs(&mut |reference: Ref<BackendId>| {
+                alembic_core::Value::Ref(Ref {
+                    target: reference.target,
+                    id: BackendId::String(reference.id.to_string()),
+                })
+            });
+            (field.clone(), read)
+        })
+        .collect::<Fields<BackendId>>()
+        .into()
 }
 
 #[cfg(test)]
@@ -2330,7 +2123,7 @@ mod tests {
 
     use super::*;
     use alembic_adapter_sdk::StateData;
-    use alembic_core::tree::{read_value, uid_from_json};
+    use alembic_core::tree::{observed_value, read_value, uid_from_json};
     use alembic_core::{
         FieldSchema, FieldType, JsonMap, Key, Node, Schema, TypeName, TypeSchema, Uid,
     };
@@ -2412,6 +2205,19 @@ schema { query: Query }
             .map(|(name, value)| {
                 let field_type = &type_schema.fields[name].r#type;
                 (name.clone(), read_value(field_type, value, &uid_from_json))
+            })
+            .collect()
+    }
+
+    /// `raw` as infrahub holds an object of `type_schema`, a ref written as the
+    /// backend id of its peer.
+    fn held_fields(type_schema: &TypeSchema, raw: Value) -> Fields<BackendId> {
+        raw.as_object()
+            .unwrap()
+            .iter()
+            .map(|(name, value)| {
+                let field_type = &type_schema.fields[name].r#type;
+                (name.clone(), observed_value(field_type, value))
             })
             .collect()
     }
@@ -2880,7 +2686,7 @@ schema { query: Query }
     }
 
     #[test]
-    fn build_input_and_validate_value() {
+    fn build_input_wraps_an_attribute_and_names_a_peer_by_its_id() {
         let type_schema = type_schema(
             Vec::new(),
             vec![
@@ -2907,39 +2713,27 @@ schema { query: Query }
             ],
         );
 
-        let uid_parent = Uid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
-        let uid_tag_a = Uid::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
-        let uid_tag_b = Uid::parse_str("00000000-0000-0000-0000-000000000003").unwrap();
-
-        let fields = fields_of(
+        // an integer id goes out as the string infrahub addresses a node by.
+        let fields = held_fields(
             &type_schema,
             json!({
                 "name": "Site-1",
                 "count": 5,
-                "parent": uid_parent.to_string(),
-                "tags": [uid_tag_a.to_string(), uid_tag_b.to_string()],
+                "parent": "p1",
+                "tags": ["t1", 2],
             }),
         );
 
-        let mut resolved = ResolvedIds::default();
-        resolved.insert("dcim.site", uid_parent, BackendId::String("p1".to_string()));
-        resolved.insert("dcim.tag", uid_tag_a, BackendId::String("t1".to_string()));
-        resolved.insert("dcim.tag", uid_tag_b, BackendId::String("t2".to_string()));
-
-        let input = build_input(&fields, &type_schema, &resolved).unwrap();
+        let input = build_input(&fields, &type_schema).unwrap();
         assert_eq!(
             input,
             json!({
                 "name": {"value": "Site-1"},
                 "count": {"value": 5},
                 "parent": {"id": "p1"},
-                "tags": [{"id": "t1"}, {"id": "t2"}],
+                "tags": [{"id": "t1"}, {"id": "2"}],
             })
         );
-
-        let err = validate_value("count", &FieldType::Int, &alembic_core::Value::str("oops"))
-            .unwrap_err();
-        assert!(err.to_string().contains("expects an integer"));
     }
 
     #[test]
@@ -2960,10 +2754,9 @@ schema { query: Query }
             ],
         );
 
-        let fields = fields_of(&type_schema, json!({ "description": null, "parent": null }));
+        let fields = held_fields(&type_schema, json!({ "description": null, "parent": null }));
 
-        let resolved = ResolvedIds::default();
-        let input = build_input(&fields, &type_schema, &resolved).unwrap();
+        let input = build_input(&fields, &type_schema).unwrap();
         assert_eq!(
             input,
             json!({
@@ -3611,12 +3404,12 @@ schema { query: Query }
         let err = adapter.write(&schema, &ops, &state).await.unwrap_err();
         let chain = format!("{err:#}");
         assert!(
-            chain.contains("look up existing object"),
+            chain.starts_with("look up the existing dcim.site after its create failed"),
             "expected the lookup failure to surface, got: {chain}"
         );
         assert!(
-            !chain.contains("execute infrahub create"),
-            "the lookup failure must not be masked as the create error, got: {chain}"
+            chain.contains("execute infrahub query"),
+            "the lookup failure must be the cause, not the refused create, got: {chain}"
         );
     }
 
@@ -3823,7 +3616,48 @@ schema { query: Query }
     }
 
     #[tokio::test]
-    async fn lookup_backend_id_resolves() {
+    async fn write_delete_rechecks_by_backend_id() {
+        // the delete failed and the type still lists an object with the same key
+        // under another id: the one the delete named is gone.
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/schema.graphql");
+            then.status(200).body(GRAPHQL_SCHEMA);
+        });
+        server.mock(|when, then| {
+            when.method(POST).path("/graphql").body_includes("Delete");
+            then.status(200).json_body(json!({
+                "data": null,
+                "errors": [{ "message": "Node not found" }]
+            }));
+        });
+        server.mock(|when, then| {
+            when.method(POST).path("/graphql").body_includes("DcimSite");
+            then.status(200).json_body(json!({
+                "data": { "DcimSite": { "count": 1, "edges": [
+                    { "node": { "id": "site-2", "hfid": "site-2", "name": { "value": "Site A" } } }
+                ] } },
+                "errors": []
+            }));
+        });
+
+        let adapter = InfrahubAdapter::new(&server.base_url(), "token", None).unwrap();
+        let schema = name_keyed_site_schema();
+        let ops = vec![Op::Delete {
+            uid: Uid::from_u128(0x204),
+            type_name: TypeName::new("dcim.site"),
+            key: key_of(&schema, "dcim.site", json!({ "name": "Site A" })),
+            backend_id: Some(BackendId::String("site-1".to_string())),
+            refs: Default::default(),
+        }];
+
+        let state = StateStore::new(None, StateData::default());
+        let report = adapter.write(&schema, &ops, &state).await.unwrap();
+        assert_eq!(report.applied.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn find_backend_id_resolves() {
         let server = MockServer::start();
         server.mock(|when, then| {
             when.method(GET).path("/schema.graphql");
@@ -3851,24 +3685,19 @@ schema { query: Query }
             vec![("name", field_schema(FieldType::String, true))],
             vec![],
         );
-        let key = Key::from(fields_of(&type_schema, json!({ "name": "Site Z" })));
+        let key = Key(held_fields(&type_schema, json!({ "name": "Site Z" })));
         let id = adapter
-            .lookup_backend_id(
-                &TypeName::new("dcim.site"),
-                &type_schema,
-                &key,
-                &ResolvedIds::default(),
-            )
+            .find_backend_id(&TypeName::new("dcim.site"), &type_schema, &key)
             .await
             .unwrap();
-        assert_eq!(id, "site-42");
+        assert_eq!(id, Some(BackendId::String("site-42".to_string())));
     }
 
     #[test]
-    fn key_as_held_names_a_ref_by_its_backend_id() {
-        // a key whose fields are a ref (device) and a scalar (name). the ref goes
-        // from its uid to the backend id an object as read names it by; the
-        // scalar is unchanged.
+    fn key_as_read_names_a_peer_the_way_a_read_returns_it() {
+        // a key whose fields are a ref (device) and a scalar (name). a read
+        // returns the peer's id as a string, whatever form the key holds it in;
+        // the scalar is unchanged.
         let type_schema = type_schema(
             vec![
                 (
@@ -3884,61 +3713,27 @@ schema { query: Query }
             ],
             vec![],
         );
-
-        let uid_device = Uid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
-        let mut resolved = ResolvedIds::default();
-        resolved.insert(
-            "dcim.device",
-            uid_device,
-            BackendId::String("dev-1".to_string()),
-        );
-
-        let key = Key::from(fields_of(
+        let key = Key(held_fields(
             &type_schema,
-            json!({ "device": uid_device.to_string(), "name": "eth0" }),
+            json!({ "device": 7, "name": "eth0" }),
         ));
 
         // the same object as infrahub returns it.
         let raw = JsonMap::from(BTreeMap::from([
-            ("device".to_string(), json!("dev-1")),
+            ("device".to_string(), json!("7")),
             ("name".to_string(), json!("eth0")),
         ]));
         let ty = Type::of("dcim.interface", &type_schema);
         let listed = Observed::read(&ty, &type_schema, None, &raw);
 
-        assert_eq!(key_as_held(&key, &resolved).unwrap(), listed.key());
-    }
-
-    #[test]
-    fn key_as_held_reports_a_ref_with_no_backend_id() {
-        let type_schema = type_schema(
-            vec![(
-                "device",
-                field_schema(
-                    FieldType::Ref {
-                        target: "dcim.device".to_string(),
-                    },
-                    true,
-                ),
-            )],
-            vec![],
-        );
-        let key = Key::from(fields_of(
-            &type_schema,
-            json!({ "device": "00000000-0000-0000-0000-000000000001" }),
-        ));
-
-        let err = key_as_held(&key, &ResolvedIds::default()).unwrap_err();
-        assert!(is_missing_ref_error(err.as_ref()), "{err:#}");
+        assert_ne!(key, listed.key());
+        assert_eq!(key_as_read(&key), listed.key());
     }
 
     #[tokio::test]
     async fn find_backend_id_resolves_ref_keyed_type() {
-        // a type keyed partly by a ref field (parent). the observed object carries
-        // the parent as a backend id; the desired key carries it as a canonical
-        // uid. find_backend_id must resolve the key before comparing, otherwise it
-        // never matches the existing object (and, for deletes, swallows a real
-        // delete error as "already gone").
+        // a type keyed partly by a ref field (parent). the listed object and the
+        // key both name the parent by its backend id.
         let server = MockServer::start();
         server.mock(|when, then| {
             when.method(GET).path("/schema.graphql");
@@ -3983,23 +3778,16 @@ schema { query: Query }
             vec![],
         );
 
-        let uid_parent = Uid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
-        let key = Key::from(fields_of(
+        let key = Key(held_fields(
             &type_schema,
-            json!({ "name": "Site Z", "parent": uid_parent.to_string() }),
+            json!({ "name": "Site Z", "parent": "parent-7" }),
         ));
-        let mut resolved = ResolvedIds::default();
-        resolved.insert(
-            "dcim.site",
-            uid_parent,
-            BackendId::String("parent-7".to_string()),
-        );
 
         let id = adapter
-            .find_backend_id(&TypeName::new("dcim.site"), &type_schema, &key, &resolved)
+            .find_backend_id(&TypeName::new("dcim.site"), &type_schema, &key)
             .await
             .unwrap();
-        assert_eq!(id, Some("site-42".to_string()));
+        assert_eq!(id, Some(BackendId::String("site-42".to_string())));
     }
 
     /// a site keyed by its name and its parent.
@@ -4053,26 +3841,25 @@ schema { query: Query }
         let adapter = InfrahubAdapter::new(&server.base_url(), "token", None).unwrap();
         let schema = parent_keyed_site_schema();
         let type_schema = &schema.types["dcim.site"];
-        let mut resolved = ResolvedIds::default();
-        for (uid, id) in [(6, "parent-6"), (7, "parent-7"), (8, "parent-8")] {
-            resolved.insert(
-                "dcim.site",
-                Uid::from_u128(uid),
-                BackendId::String(id.to_string()),
-            );
-        }
 
-        for (parent, expected) in [(6, Some("site-41")), (7, Some("site-42")), (8, None)] {
-            let key = key_of(
-                &schema,
-                "dcim.site",
-                json!({ "name": "Site Z", "parent": Uid::from_u128(parent).to_string() }),
-            );
+        for (parent, expected) in [
+            ("parent-6", Some("site-41")),
+            ("parent-7", Some("site-42")),
+            ("parent-8", None),
+        ] {
+            let key = Key(held_fields(
+                type_schema,
+                json!({ "name": "Site Z", "parent": parent }),
+            ));
             let id = adapter
-                .find_backend_id(&TypeName::new("dcim.site"), type_schema, &key, &resolved)
+                .find_backend_id(&TypeName::new("dcim.site"), type_schema, &key)
                 .await
                 .unwrap();
-            assert_eq!(id.as_deref(), expected, "parent {parent}");
+            assert_eq!(
+                id,
+                expected.map(|id| BackendId::String(id.to_string())),
+                "parent {parent}"
+            );
         }
     }
 

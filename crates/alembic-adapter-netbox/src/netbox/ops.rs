@@ -6,19 +6,15 @@ use super::mapping::{
     describe_custom_field_update, merge_shared_field_properties, slugify, supports_feature,
     tags_from_value, validation_regex_for_schema, ExistingCustomField,
 };
-use super::registry::ObjectTypeRegistry;
-use super::state::resolved_from_state;
+use super::registry::{ObjectTypeInfo, ObjectTypeRegistry};
 use super::NetBoxAdapter;
-use alembic_adapter_sdk::apply_retry::{is_missing_ref_error, RetryApplyDriver};
-use alembic_adapter_sdk::{
-    AdapterApplyError, AppliedOp, ApplyReport, BackendId, Op, ProvisionReport,
-};
+use alembic_adapter_sdk::{AdapterApplyError, ApplyReport, BackendId, Op, ProvisionReport};
 use alembic_core::{
-    FieldSchema, FieldType, JsonMap, Key, Observed, Ref, Schema, Type, TypeName, TypeSchema,
+    FieldSchema, FieldType, Fields, JsonMap, Key, Observed, Ref, Schema, Type, TypeName, TypeSchema,
 };
 use alembic_engine::{
-    apply_journaled, collect_tag_names, describe_missing_refs, query_filters_from_key,
-    resolve_value, Adapter, ApplyDriver, Emitter, Observation, Observer, ResolvedIds,
+    apply_journaled, collect_tag_names, query_filters_from_key, Adapter, Created, Emitter,
+    Observation, Observer, Writer,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -246,13 +242,6 @@ impl Emitter for NetBoxAdapter {
     ) -> Result<ApplyReport> {
         let registry: ObjectTypeRegistry = build_registry_for_schema(self, schema).await?;
         let custom_fields_by_type = self.client.fetch_custom_fields().await?;
-        let mut resolved = resolved_from_state(state);
-
-        for op in ops {
-            if let Op::Create { uid, type_name, .. } = op {
-                resolved.remove(type_name.as_str(), uid);
-            }
-        }
 
         let mut created_tags = Vec::new();
         let tag_names = collect_tag_names(ops, |tn| registry.info_for(tn).map(|i| i.features))?;
@@ -267,145 +256,12 @@ impl Emitter for NetBoxAdapter {
             }
         }
 
-        struct Driver<'a> {
-            adapter: &'a NetBoxAdapter,
-            resolved: &'a mut ResolvedIds<u64>,
-            registry: &'a ObjectTypeRegistry,
-            schema: &'a Schema,
-            custom_fields_by_type: &'a BTreeMap<String, BTreeSet<String>>,
-        }
-
-        #[async_trait]
-        impl RetryApplyDriver for Driver<'_> {
-            type Error = anyhow::Error;
-
-            async fn apply_non_delete(&mut self, op: &Op) -> Result<AppliedOp> {
-                match op {
-                    Op::Create { .. } => self
-                        .adapter
-                        .apply_create(
-                            op,
-                            self.resolved,
-                            self.registry,
-                            self.schema,
-                            self.custom_fields_by_type,
-                        )
-                        .await
-                        .map(|(backend_id, adopted)| AppliedOp {
-                            uid: op.uid(),
-                            type_name: op.type_name().clone(),
-                            backend_id: Some(BackendId::Int(backend_id)),
-                            adopted,
-                        }),
-                    Op::Update { .. } => self
-                        .adapter
-                        .apply_update(
-                            op,
-                            self.resolved,
-                            self.registry,
-                            self.schema,
-                            self.custom_fields_by_type,
-                        )
-                        .await
-                        .map(|backend_id| AppliedOp {
-                            uid: op.uid(),
-                            type_name: op.type_name().clone(),
-                            backend_id: Some(BackendId::Int(backend_id)),
-                            adopted: false,
-                        }),
-                    Op::Delete { .. } => unreachable!("delete ops filtered before retry"),
-                }
-            }
-
-            fn is_retryable(&self, err: &anyhow::Error) -> bool {
-                is_missing_ref_error(err.as_ref())
-            }
-
-            fn batch_size(&self) -> usize {
-                BULK_WRITE_SIZE
-            }
-
-            async fn apply_non_delete_batch(&mut self, ops: &[Op]) -> Result<Vec<AppliedOp>> {
-                let ids = match ops.first() {
-                    Some(Op::Create { .. }) => {
-                        self.adapter
-                            .apply_create_batch(
-                                ops,
-                                self.resolved,
-                                self.registry,
-                                self.schema,
-                                self.custom_fields_by_type,
-                            )
-                            .await?
-                    }
-                    Some(Op::Update { .. }) => {
-                        self.adapter
-                            .apply_update_batch(
-                                ops,
-                                self.resolved,
-                                self.registry,
-                                self.schema,
-                                self.custom_fields_by_type,
-                            )
-                            .await?
-                    }
-                    _ => return Err(anyhow!("a batch holds creates or updates")),
-                };
-                Ok(ops
-                    .iter()
-                    .zip(ids)
-                    .map(|(op, id)| AppliedOp {
-                        uid: op.uid(),
-                        type_name: op.type_name().clone(),
-                        backend_id: Some(BackendId::Int(id)),
-                        adopted: false,
-                    })
-                    .collect())
-            }
-        }
-
-        #[async_trait]
-        impl ApplyDriver for Driver<'_> {
-            fn record_applied(&mut self, applied: &[AppliedOp]) {
-                for op in applied {
-                    if let Some(BackendId::Int(id)) = &op.backend_id {
-                        self.resolved.insert(op.type_name.as_str(), op.uid, *id);
-                    }
-                }
-            }
-
-            fn missing_refs(&self, pending: &[Op]) -> String {
-                describe_missing_refs(pending, self.resolved)
-            }
-
-            async fn apply_delete(&mut self, op: &Op) -> Result<AppliedOp> {
-                self.adapter
-                    .apply_delete(op, self.registry, self.resolved)
-                    .await?;
-                Ok(deleted(op))
-            }
-
-            fn delete_batch_size(&self) -> usize {
-                BULK_WRITE_SIZE
-            }
-
-            // netbox applies a bulk delete all or nothing
-            async fn apply_delete_batch(&mut self, ops: &[Op]) -> Result<Vec<AppliedOp>> {
-                self.adapter
-                    .delete_batch(ops, self.registry, self.resolved)
-                    .await?;
-                Ok(ops.iter().map(deleted).collect())
-            }
-        }
-
-        let mut driver = Driver {
+        let mut writer = NetBoxWriter {
             adapter: self,
-            resolved: &mut resolved,
             registry: &registry,
-            schema,
             custom_fields_by_type: &custom_fields_by_type,
         };
-        let mut report = apply_journaled(state, "netbox", ops, &mut driver).await?;
+        let mut report = apply_journaled(state, "netbox", ops, &mut writer).await?;
         report.provision.created_tags = created_tags;
         Ok(report)
     }
@@ -754,265 +610,96 @@ fn nested_generic_ref(
     )
 }
 
-impl NetBoxAdapter {
-    async fn apply_create(
-        &self,
-        op: &Op,
-        resolved: &mut ResolvedIds<u64>,
-        registry: &ObjectTypeRegistry,
-        schema: &Schema,
-        custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
-    ) -> Result<(u64, bool)> {
-        let (uid, type_name, desired) = match op {
-            Op::Create {
-                uid,
-                type_name,
-                desired,
-            } => (*uid, type_name, desired),
-            _ => return Err(anyhow!("expected create operation")),
-        };
-        let (info, body) = write_body(op, resolved, registry, schema, custom_fields_by_type)?;
-        let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
-        let response: Value = match resource.create(&body).await {
+/// the writes of one apply: each object encoded for its endpoint and sent.
+struct NetBoxWriter<'a> {
+    adapter: &'a NetBoxAdapter,
+    registry: &'a ObjectTypeRegistry,
+    custom_fields_by_type: &'a BTreeMap<String, BTreeSet<String>>,
+}
+
+impl NetBoxWriter<'_> {
+    fn info(&self, type_name: &TypeName) -> Result<ObjectTypeInfo> {
+        self.registry
+            .info_for(type_name)
+            .ok_or_else(|| anyhow!("unsupported type {}", type_name))
+    }
+
+    fn resource(&self, type_name: &TypeName) -> Result<Resource<Value>> {
+        Ok(self.adapter.client.resource(self.info(type_name)?.endpoint))
+    }
+
+    /// the request body of a create or update.
+    fn body(&self, type_name: &TypeName, fields: &Fields<BackendId>) -> Result<Value> {
+        let info = self.info(type_name)?;
+        let custom_fields = self
+            .custom_fields_by_type
+            .get(&content_type_of(self.registry, type_name.as_str()))
+            .cloned()
+            .unwrap_or_default();
+        build_request_body(
+            type_name,
+            fields,
+            &custom_fields,
+            &info.features,
+            self.registry,
+        )
+    }
+}
+
+#[async_trait]
+impl Writer for NetBoxWriter<'_> {
+    async fn create(
+        &mut self,
+        type_name: &TypeName,
+        fields: &Fields<BackendId>,
+    ) -> Result<Created> {
+        let body = self.body(type_name, fields)?;
+        let response: Value = match self.resource(type_name)?.create(&body).await {
             Ok(response) => response,
-            Err(err) if is_conflict_error(&err) => {
-                if let Some(existing) = self
-                    .lookup_backend_id(type_name, &info, &desired.key(), resolved)
-                    .await?
-                {
-                    resolved.insert(type_name.as_str(), uid, existing);
-                    return Ok((existing, true));
-                }
-                return Err(err.into());
-            }
+            Err(err) if is_conflict_error(&err) => return Ok(Created::Conflict(err.into())),
             Err(err) => return Err(err.into()),
         };
-        let backend_id = response
+        let id = response
             .get("id")
             .and_then(Value::as_u64)
             .ok_or_else(|| anyhow!("create {} returned no id", type_name))?;
-        resolved.insert(type_name.as_str(), uid, backend_id);
-        Ok((backend_id, false))
+        Ok(Created::New(BackendId::Int(id)))
     }
 
-    async fn apply_update(
-        &self,
-        op: &Op,
-        resolved: &ResolvedIds<u64>,
-        registry: &ObjectTypeRegistry,
-        schema: &Schema,
-        custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
-    ) -> Result<u64> {
-        let (uid, type_name, desired, backend_id) = match op {
-            Op::Update {
-                uid,
-                type_name,
-                desired,
-                backend_id,
-                ..
-            } => {
-                let id = match backend_id {
-                    Some(BackendId::Int(id)) => Some(*id),
-                    Some(_) => return Err(anyhow!("netbox requires integer backend id")),
-                    None => None,
-                };
-                (*uid, type_name, desired, id)
-            }
-            _ => return Err(anyhow!("expected update operation")),
-        };
-        let (info, body) = write_body(op, resolved, registry, schema, custom_fields_by_type)?;
-        let id = if let Some(id) = backend_id {
-            id
-        } else if let Some(id) = resolved.get(type_name.as_str(), &uid).copied() {
-            id
-        } else {
-            let key = desired.key();
-            self.lookup_backend_id(type_name, &info, &key, resolved)
-                .await
-                .and_then(|found| {
-                    found.ok_or_else(|| anyhow!("{} not found for key {}", type_name, key))
-                })
-                .with_context(|| format!("resolve backend id for {}", type_name))?
-        };
-        let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
-        let _response = resource.patch(api_id(id)?, &body).await?;
-        Ok(id)
-    }
-
-    /// delete `ops`, all of one type and each with a known backend id, in one request.
-    async fn delete_batch(
-        &self,
-        ops: &[Op],
-        registry: &ObjectTypeRegistry,
-        resolved: &ResolvedIds<u64>,
+    async fn update(
+        &mut self,
+        type_name: &TypeName,
+        id: &BackendId,
+        fields: &Fields<BackendId>,
     ) -> Result<()> {
-        let ids = ops
-            .iter()
-            .map(|op| {
-                let id = match op {
-                    Op::Delete {
-                        backend_id: Some(BackendId::Int(id)),
-                        ..
-                    } => Some(*id),
-                    Op::Delete { uid, type_name, .. } => {
-                        resolved.get(type_name.as_str(), uid).copied()
-                    }
-                    _ => None,
-                }
-                .ok_or_else(|| anyhow!("a delete in the batch has no known backend id"))?;
-                Ok(BulkDelete::new(api_id(id)?))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let type_name = ops[0].type_name();
-        let info = registry
-            .info_for(type_name)
-            .ok_or_else(|| anyhow!("unsupported type {}", type_name))?;
-        let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
-        resource.bulk_delete(&ids).await?;
+        let id = object_id(id)?;
+        let body = self.body(type_name, fields)?;
+        self.resource(type_name)?.patch(id, &body).await?;
         Ok(())
     }
 
-    async fn apply_delete(
-        &self,
-        op: &Op,
-        registry: &ObjectTypeRegistry,
-        resolved: &ResolvedIds<u64>,
-    ) -> Result<()> {
-        let Op::Delete {
-            uid,
-            type_name,
-            key,
-            backend_id,
-            ..
-        } = op
-        else {
-            return Err(anyhow!("expected delete operation"));
-        };
-        let id = if let Some(BackendId::Int(id)) = backend_id {
-            *id
-        } else if let Some(id) = resolved.get(type_name.as_str(), uid).copied() {
-            id
-        } else {
-            let info = registry
-                .info_for(type_name)
-                .ok_or_else(|| anyhow!("unsupported type {}", type_name))?;
-            self.lookup_backend_id(type_name, &info, key, resolved)
-                .await
-                .and_then(|found| {
-                    found.ok_or_else(|| anyhow!("{} not found for key {}", type_name, key))
-                })
-                .with_context(|| format!("resolve backend id for delete: {key}"))?
-        };
-        let info = registry
-            .info_for(type_name)
-            .ok_or_else(|| anyhow!("unsupported type {}", type_name))?;
-        let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
-        match resource.bulk_delete(&[BulkDelete::new(api_id(id)?)]).await {
-            Ok(_) => {}
+    async fn delete(&mut self, type_name: &TypeName, id: &BackendId) -> Result<()> {
+        let target = BulkDelete::new(object_id(id)?);
+        match self.resource(type_name)?.bulk_delete(&[target]).await {
+            Ok(_) => Ok(()),
             Err(err) if is_404_error(&err) => {
                 tracing::warn!(type_name = %type_name, "object already deleted");
+                Ok(())
             }
-            Err(err) => return Err(err.into()),
+            Err(err) => Err(err.into()),
         }
-        Ok(())
     }
 
-    /// create `ops`, all of one type, in one request. netbox creates them in one
-    /// transaction and answers in request order.
-    async fn apply_create_batch(
-        &self,
-        ops: &[Op],
-        resolved: &mut ResolvedIds<u64>,
-        registry: &ObjectTypeRegistry,
-        schema: &Schema,
-        custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
-    ) -> Result<Vec<u64>> {
-        let mut endpoint = None;
-        let mut bodies = Vec::with_capacity(ops.len());
-        for op in ops {
-            let (info, body) = write_body(op, resolved, registry, schema, custom_fields_by_type)?;
-            endpoint.get_or_insert(info.endpoint);
-            bodies.push(body);
-        }
-        let endpoint = endpoint.ok_or_else(|| anyhow!("empty create batch"))?;
-        let resource: Resource<Value> = self.client.resource(endpoint.clone());
-        let created = resource.bulk_create(&bodies).await?;
-        if created.len() != ops.len() {
-            return Err(anyhow!(
-                "{endpoint}: created {} objects for {} creates",
-                created.len(),
-                ops.len()
-            ));
-        }
-        let ids = created
-            .iter()
-            .map(|object| {
-                object
-                    .get("id")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| anyhow!("{endpoint}: create returned no id"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        for (op, id) in ops.iter().zip(&ids) {
-            resolved.insert(op.type_name().as_str(), op.uid(), *id);
-        }
-        Ok(ids)
-    }
-
-    /// update `ops`, all of one type and each with a known backend id, in one request,
-    /// which netbox applies in one transaction.
-    async fn apply_update_batch(
-        &self,
-        ops: &[Op],
-        resolved: &ResolvedIds<u64>,
-        registry: &ObjectTypeRegistry,
-        schema: &Schema,
-        custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
-    ) -> Result<Vec<u64>> {
-        let mut endpoint = None;
-        let mut ids = Vec::with_capacity(ops.len());
-        let mut bodies = Vec::with_capacity(ops.len());
-        for op in ops {
-            let id = match op {
-                Op::Update {
-                    backend_id: Some(BackendId::Int(id)),
-                    ..
-                } => *id,
-                Op::Update { uid, type_name, .. } => resolved
-                    .get(type_name.as_str(), uid)
-                    .copied()
-                    .ok_or_else(|| anyhow!("{} has no known backend id", op.type_name()))?,
-                _ => return Err(anyhow!("expected update operation")),
-            };
-            let (info, mut body) =
-                write_body(op, resolved, registry, schema, custom_fields_by_type)?;
-            endpoint.get_or_insert(info.endpoint);
-            if let Value::Object(fields) = &mut body {
-                fields.insert("id".to_string(), Value::from(id));
-            }
-            ids.push(id);
-            bodies.push(body);
-        }
-        let endpoint = endpoint.ok_or_else(|| anyhow!("empty update batch"))?;
-        let resource: Resource<Value> = self.client.resource(endpoint);
-        resource.bulk_patch(&bodies).await?;
-        Ok(ids)
-    }
-
-    /// list the endpoint and return the backend id of the object whose key matches,
-    /// or `None` when no such object exists. used to recover from a create conflict.
-    /// a key matching several backend objects is an error naming the count:
-    /// alembic never picks among same-key objects.
-    async fn lookup_backend_id(
-        &self,
+    /// lists the endpoint filtered by `key`.
+    async fn find(
+        &mut self,
         type_name: &TypeName,
-        info: &super::registry::ObjectTypeInfo,
-        key: &Key,
-        resolved: &ResolvedIds<u64>,
-    ) -> Result<Option<u64>> {
-        let query = query_from_key(key, resolved)?;
-        let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
-        let page = resource.list(Some(query)).await?;
+        key: &Key<BackendId>,
+    ) -> Result<Option<BackendId>> {
+        let page = self
+            .resource(type_name)?
+            .list(Some(query_from_key(key)?))
+            .await?;
         if page.count > 1 {
             return Err(anyhow!(
                 "{} backend objects match the {} key {}; alembic cannot pick one, so \
@@ -1029,9 +716,70 @@ impl NetBoxAdapter {
             .get("id")
             .and_then(Value::as_u64)
             .ok_or_else(|| anyhow!("{} lookup missing id", type_name))?;
-        Ok(Some(id))
+        Ok(Some(BackendId::Int(id)))
     }
 
+    fn batch_size(&self) -> usize {
+        BULK_WRITE_SIZE
+    }
+
+    /// one request, which netbox applies in one transaction and answers in
+    /// request order.
+    async fn create_batch(
+        &mut self,
+        type_name: &TypeName,
+        objects: &[Fields<BackendId>],
+    ) -> Result<Vec<BackendId>> {
+        let bodies = objects
+            .iter()
+            .map(|fields| self.body(type_name, fields))
+            .collect::<Result<Vec<_>>>()?;
+        let created = self.resource(type_name)?.bulk_create(&bodies).await?;
+        created
+            .iter()
+            .map(|object| {
+                object
+                    .get("id")
+                    .and_then(Value::as_u64)
+                    .map(BackendId::Int)
+                    .ok_or_else(|| anyhow!("create {} returned no id", type_name))
+            })
+            .collect()
+    }
+
+    /// one request, which netbox applies in one transaction.
+    async fn update_batch(
+        &mut self,
+        type_name: &TypeName,
+        objects: &[(BackendId, Fields<BackendId>)],
+    ) -> Result<()> {
+        let bodies = objects
+            .iter()
+            .map(|(id, fields)| {
+                let id = object_id(id)?;
+                let mut body = self.body(type_name, fields)?;
+                if let Value::Object(fields) = &mut body {
+                    fields.insert("id".to_string(), Value::from(id));
+                }
+                Ok(body)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.resource(type_name)?.bulk_patch(&bodies).await?;
+        Ok(())
+    }
+
+    /// one request, which netbox applies all or nothing.
+    async fn delete_batch(&mut self, type_name: &TypeName, ids: &[BackendId]) -> Result<()> {
+        let targets = ids
+            .iter()
+            .map(|id| object_id(id).map(BulkDelete::new))
+            .collect::<Result<Vec<_>>>()?;
+        self.resource(type_name)?.bulk_delete(&targets).await?;
+        Ok(())
+    }
+}
+
+impl NetBoxAdapter {
     /// returns the tags this call created. a tag that lost the race and already
     /// existed is not one of them.
     async fn create_tags(&self, tags: &[String]) -> Result<Vec<String>> {
@@ -1660,6 +1408,14 @@ fn api_id(id: u64) -> Result<i64> {
     i64::try_from(id).map_err(|_| anyhow!("backend id {id} is out of netbox's range"))
 }
 
+/// the id of an object netbox holds, which is always an integer.
+fn object_id(id: &BackendId) -> Result<i64> {
+    match id {
+        BackendId::Int(id) => api_id(*id),
+        BackendId::String(_) => Err(anyhow!("netbox requires integer backend id")),
+    }
+}
+
 fn as_u64(value: &Value) -> Option<u64> {
     match value {
         Value::Number(num) => num.as_u64(),
@@ -1668,61 +1424,11 @@ fn as_u64(value: &Value) -> Option<u64> {
     }
 }
 
-/// the report entry for a delete.
-fn deleted(op: &Op) -> AppliedOp {
-    AppliedOp {
-        uid: op.uid(),
-        type_name: op.type_name().clone(),
-        backend_id: None,
-        adopted: false,
-    }
-}
-
-/// the type's registry entry and schema, and the request body for a create or update.
-fn write_body(
-    op: &Op,
-    resolved: &ResolvedIds<u64>,
-    registry: &ObjectTypeRegistry,
-    schema: &Schema,
-    custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
-) -> Result<(super::registry::ObjectTypeInfo, Value)> {
-    let (type_name, desired) = match op {
-        Op::Create {
-            type_name, desired, ..
-        }
-        | Op::Update {
-            type_name, desired, ..
-        } => (type_name, desired),
-        Op::Delete { .. } => return Err(anyhow!("a delete has no body")),
-    };
-    let info = registry
-        .info_for(type_name)
-        .ok_or_else(|| anyhow!("unsupported type {}", type_name))?;
-    let type_schema = schema
-        .types
-        .get(type_name.as_str())
-        .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
-    let custom_fields = custom_fields_by_type
-        .get(&content_type_of(registry, type_name.as_str()))
-        .cloned()
-        .unwrap_or_default();
-    let body = build_request_body(
-        type_name,
-        type_schema,
-        &desired.fields,
-        resolved,
-        &custom_fields,
-        &info.features,
-        registry,
-    )?;
-    Ok((info, body))
-}
-
+/// the body of a create or update: `fields` as netbox holds them, the ones in
+/// `custom_fields` under `custom_fields`.
 fn build_request_body(
     type_name: &TypeName,
-    type_schema: &TypeSchema,
-    fields: &alembic_core::Fields,
-    resolved: &ResolvedIds<u64>,
+    fields: &Fields<BackendId>,
     custom_fields: &BTreeSet<String>,
     features: &BTreeSet<String>,
     registry: &ObjectTypeRegistry,
@@ -1743,20 +1449,16 @@ fn build_request_body(
             continue;
         }
 
-        if !type_schema.fields.contains_key(key) {
-            return Err(anyhow!("missing schema for field {key}"));
-        }
-
-        // generic foreign keys are encoded from the schema-derived metadata: a
-        // nested `{ object_type, object_id }` (single or array) or a split
-        // `<field>_type` / `<field>_id` pair, depending on how NetBox models it.
+        // a generic foreign key goes out as a nested `{ object_type, object_id }`
+        // (single or array) or a split `<field>_type` / `<field>_id` pair,
+        // depending on how NetBox models it.
         if let Some(encoding) = netbox::generic_fk_encoding(content_type, key) {
-            encode_generic_fk(&mut body, key.as_str(), encoding, value, resolved, registry)?;
+            encode_generic_fk(&mut body, key.as_str(), encoding, value, registry)?;
             continue;
         }
 
-        // a null clears the field
-        let encoded = backend_value(value, resolved)?;
+        // a null clears the field, and a ref is the id of its target.
+        let encoded = value.to_json();
 
         if custom_fields.contains(key) {
             if !supports_feature(features, &["custom-fields"]) {
@@ -1792,11 +1494,10 @@ fn encode_generic_fk(
     body: &mut Map<String, Value>,
     key: &str,
     encoding: netbox::GenericFkEncoding,
-    value: &alembic_core::Value,
-    resolved: &ResolvedIds<u64>,
+    value: &alembic_core::Value<BackendId>,
     registry: &ObjectTypeRegistry,
 ) -> Result<()> {
-    let pair = |value: &alembic_core::Value| -> Result<(Value, Value)> {
+    let pair = |value: &alembic_core::Value<BackendId>| -> Result<(Value, Value)> {
         let alembic_core::Value::Ref(reference) = value else {
             return Err(anyhow!(
                 "generic foreign key {key} must be a ref, got {value}"
@@ -1804,7 +1505,7 @@ fn encode_generic_fk(
         };
         Ok((
             Value::String(content_type_of(registry, reference.target.as_str())),
-            backend_value(value, resolved)?,
+            value.to_json(),
         ))
     };
     match encoding {
@@ -1849,14 +1550,10 @@ fn encode_generic_fk(
     Ok(())
 }
 
-/// `value` as netbox takes it, a ref as the integer id of its target.
-fn backend_value(value: &alembic_core::Value, resolved: &ResolvedIds<u64>) -> Result<Value> {
-    resolve_value(value, resolved, |id| Value::Number((*id).into()))
-}
-
-fn query_from_key(key: &Key, resolved: &ResolvedIds<u64>) -> Result<QueryBuilder> {
+/// the listing query that selects the object holding `key`.
+fn query_from_key(key: &Key<BackendId>) -> Result<QueryBuilder> {
     let mut query = QueryBuilder::new();
-    for (field, value) in query_filters_from_key(key, resolved)? {
+    for (field, value) in query_filters_from_key(key)? {
         query = query.filter(field, value);
     }
     Ok(query)
@@ -2557,17 +2254,9 @@ mod tests {
 #[cfg(test)]
 mod test_normalization {
     use super::*;
-    use alembic_core::{format_regex, FieldFormat, FieldSchema, Fields, Uid, Value as Typed};
+    use alembic_core::{format_regex, FieldFormat, FieldSchema, Fields, Value as Typed};
     use netbox::models::ObjectType;
     use serde_json::json;
-
-    fn resolved_ids(entries: &[(&str, u128, u64)]) -> ResolvedIds<u64> {
-        let mut resolved = ResolvedIds::default();
-        for &(type_name, n, id) in entries {
-            resolved.insert(type_name, Uid::from_u128(n), id);
-        }
-        resolved
-    }
 
     fn schema(types: Value) -> Schema {
         serde_json::from_value(json!({ "types": types })).unwrap()
@@ -2587,10 +2276,6 @@ mod test_normalization {
                 .collect(),
         )
         .unwrap()
-    }
-
-    fn uid_ref(target: &str, n: u128) -> Typed {
-        Typed::Ref(Ref::new(target, Uid::from_u128(n)))
     }
 
     fn id_ref(target: &str, id: u64) -> Typed<BackendId> {
@@ -2718,15 +2403,13 @@ mod test_normalization {
         assert!(!observed.fields.contains_key("if_type"));
 
         // write: it goes back out under its own name, with no `if_type` remap.
-        let fields: Fields = Fields::from([
+        let fields: Fields<BackendId> = Fields::from([
             ("name".to_string(), Typed::str("eth0")),
             ("type".to_string(), Typed::str("1000base-t")),
         ]);
         let body = build_request_body(
             &TypeName::new("dcim.interface"),
-            type_schema,
             &fields,
-            &ResolvedIds::default(),
             &BTreeSet::new(),
             &BTreeSet::new(),
             &registry,
@@ -2737,27 +2420,15 @@ mod test_normalization {
     }
 
     #[test]
-    fn a_body_carries_the_key_fields_and_resolves_each_ref() {
-        let schema = schema(json!({
-            "dcim.interface": {
-                "key": ["device", "name"],
-                "fields": {
-                    "device": { "type": "ref", "target": "dcim.device" },
-                    "name": { "type": "string" },
-                    "mtu": { "type": "int" }
-                }
-            }
-        }));
-        let fields: Fields = Fields::from([
-            ("device".to_string(), uid_ref("dcim.device", 1)),
+    fn a_body_carries_the_key_fields_and_each_ref_as_its_id() {
+        let fields: Fields<BackendId> = Fields::from([
+            ("device".to_string(), id_ref("dcim.device", 42)),
             ("name".to_string(), Typed::str("eth0")),
             ("mtu".to_string(), Typed::int(9000)),
         ]);
         let body = build_request_body(
             &TypeName::new("dcim.interface"),
-            &schema.types["dcim.interface"],
             &fields,
-            &resolved_ids(&[("dcim.device", 1, 42)]),
             &BTreeSet::new(),
             &BTreeSet::new(),
             &ObjectTypeRegistry::default(),
@@ -2767,52 +2438,12 @@ mod test_normalization {
     }
 
     #[test]
-    fn a_body_refuses_a_ref_whose_target_has_no_backend_id() {
-        let schema = schema(json!({
-            "dcim.interface": {
-                "key": ["name"],
-                "fields": {
-                    "name": { "type": "string" },
-                    "device": { "type": "ref", "target": "dcim.device" }
-                }
-            }
-        }));
-        let fields: Fields = Fields::from([
-            ("name".to_string(), Typed::str("eth0")),
-            ("device".to_string(), uid_ref("dcim.device", 1)),
-        ]);
-        // the uid is bound, but under another type.
-        let err = build_request_body(
-            &TypeName::new("dcim.interface"),
-            &schema.types["dcim.interface"],
-            &fields,
-            &resolved_ids(&[("dcim.site", 1, 42)]),
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-            &ObjectTypeRegistry::default(),
-        )
-        .unwrap_err();
-        assert!(is_missing_ref_error(err.as_ref()), "{err}");
-    }
-
-    #[test]
     fn test_build_request_body_passes_null_ref_through_to_clear_it() {
-        let schema = schema(json!({
-            "dcim.device": {
-                "key": ["name"],
-                "fields": {
-                    "name": { "type": "string" },
-                    "rack": { "type": "ref", "target": "dcim.rack", "nullable": true }
-                }
-            }
-        }));
-        let fields: Fields = Fields::from([("rack".to_string(), Typed::Null)]);
+        let fields: Fields<BackendId> = Fields::from([("rack".to_string(), Typed::Null)]);
 
         let body = build_request_body(
             &TypeName::new("dcim.device"),
-            &schema.types["dcim.device"],
             &fields,
-            &ResolvedIds::default(),
             &BTreeSet::new(),
             &BTreeSet::new(),
             &ObjectTypeRegistry::default(),
@@ -2823,22 +2454,11 @@ mod test_normalization {
 
     #[test]
     fn test_build_request_body_null_custom_field_clears_via_custom_data() {
-        let schema = schema(json!({
-            "dcim.device": {
-                "key": ["name"],
-                "fields": {
-                    "name": { "type": "string" },
-                    "owner": { "type": "ref", "target": "dcim.device", "nullable": true }
-                }
-            }
-        }));
-        let fields: Fields = Fields::from([("owner".to_string(), Typed::Null)]);
+        let fields: Fields<BackendId> = Fields::from([("owner".to_string(), Typed::Null)]);
 
         let body = build_request_body(
             &TypeName::new("dcim.device"),
-            &schema.types["dcim.device"],
             &fields,
-            &ResolvedIds::default(),
             &BTreeSet::from(["owner".to_string()]),
             &BTreeSet::from(["custom-fields".to_string()]),
             &ObjectTypeRegistry::default(),
@@ -2857,14 +2477,12 @@ mod test_normalization {
         // an ip address's `assigned_object` is written as a split
         // `assigned_object_type` / `assigned_object_id` pair.
         let registry = ObjectTypeRegistry::default();
-        let resolved = resolved_ids(&[("dcim.interface", 1, 42)]);
         let mut body = Map::new();
         encode_generic_fk(
             &mut body,
             "assigned_object",
             netbox::GenericFkEncoding::Split,
-            &uid_ref("dcim.interface", 1),
-            &resolved,
+            &id_ref("dcim.interface", 42),
             &registry,
         )
         .unwrap();
@@ -2877,22 +2495,16 @@ mod test_normalization {
 
     #[test]
     fn a_generic_fk_takes_its_content_type_from_the_ref_it_holds() {
-        // one uid bound under two types: the ref says which object it means,
-        // and each entry of a list says so for itself.
+        // the ref says which type its object is of, and each entry of a list
+        // says so for itself.
         let registry = ObjectTypeRegistry::default();
-        let resolved = resolved_ids(&[
-            ("dcim.interface", 1, 42),
-            ("virtualization.vminterface", 1, 7),
-            ("dcim.frontport", 2, 1000),
-        ]);
 
         let mut body = Map::new();
         encode_generic_fk(
             &mut body,
             "assigned_object",
             netbox::GenericFkEncoding::Split,
-            &uid_ref("virtualization.vminterface", 1),
-            &resolved,
+            &id_ref("virtualization.vminterface", 7),
             &registry,
         )
         .unwrap();
@@ -2910,10 +2522,9 @@ mod test_normalization {
             "a_terminations",
             netbox::GenericFkEncoding::NestedList,
             &Typed::List(vec![
-                uid_ref("dcim.interface", 1),
-                uid_ref("dcim.frontport", 2),
+                id_ref("dcim.interface", 42),
+                id_ref("dcim.frontport", 1000),
             ]),
-            &resolved,
             &registry,
         )
         .unwrap();
@@ -2929,14 +2540,12 @@ mod test_normalization {
     #[test]
     fn a_generic_fk_that_is_not_a_ref_is_refused() {
         let registry = ObjectTypeRegistry::default();
-        let resolved = ResolvedIds::<u64>::default();
         let mut body = Map::new();
         let err = encode_generic_fk(
             &mut body,
             "assigned_object",
             netbox::GenericFkEncoding::Split,
             &Typed::str("eth0"),
-            &resolved,
             &registry,
         )
         .unwrap_err()
@@ -2947,8 +2556,7 @@ mod test_normalization {
             &mut body,
             "a_terminations",
             netbox::GenericFkEncoding::NestedList,
-            &uid_ref("dcim.interface", 1),
-            &resolved,
+            &id_ref("dcim.interface", 1),
             &registry,
         )
         .unwrap_err()
@@ -2961,7 +2569,6 @@ mod test_normalization {
         // a null generic fk clears: both split components null, the nested field
         // null, or an empty array for a nested list.
         let registry = ObjectTypeRegistry::default();
-        let resolved = ResolvedIds::<u64>::default();
 
         let mut body = Map::new();
         encode_generic_fk(
@@ -2969,7 +2576,6 @@ mod test_normalization {
             "assigned_object",
             netbox::GenericFkEncoding::Split,
             &Typed::Null,
-            &resolved,
             &registry,
         )
         .unwrap();
@@ -2982,7 +2588,6 @@ mod test_normalization {
             "scope",
             netbox::GenericFkEncoding::Nested,
             &Typed::Null,
-            &resolved,
             &registry,
         )
         .unwrap();
@@ -2994,7 +2599,6 @@ mod test_normalization {
             "a_terminations",
             netbox::GenericFkEncoding::NestedList,
             &Typed::Null,
-            &resolved,
             &registry,
         )
         .unwrap();
@@ -3006,17 +2610,15 @@ mod test_normalization {
         // a cable's terminations are written as an array of nested
         // `{ object_type, object_id }`.
         let registry = ObjectTypeRegistry::default();
-        let resolved = resolved_ids(&[("dcim.interface", 1, 42), ("dcim.interface", 2, 1000)]);
         let mut body = Map::new();
         encode_generic_fk(
             &mut body,
             "a_terminations",
             netbox::GenericFkEncoding::NestedList,
             &Typed::List(vec![
-                uid_ref("dcim.interface", 2),
-                uid_ref("dcim.interface", 1),
+                id_ref("dcim.interface", 1000),
+                id_ref("dcim.interface", 42),
             ]),
-            &resolved,
             &registry,
         )
         .unwrap();
@@ -3123,11 +2725,10 @@ mod test_normalization {
     fn test_query_from_key() {
         let key = Key(Fields::from([
             ("name".to_string(), Typed::str("leaf01")),
-            ("site".to_string(), uid_ref("dcim.site", 1)),
+            ("site".to_string(), id_ref("dcim.site", 5)),
         ]));
-        let resolved = resolved_ids(&[("dcim.site", 1, 5)]);
 
-        let query = query_from_key(&key, &resolved).unwrap();
+        let query = query_from_key(&key).unwrap();
         let json = serde_json::to_value(&query).unwrap();
         let pairs = json.as_array().unwrap();
         assert_eq!(pairs.len(), 2);

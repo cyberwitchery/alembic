@@ -1,7 +1,7 @@
 //! validation utilities for the ir.
 
 use crate::ir::{FieldFormat, FieldType, Inventory, Object, Schema, SourceLocation, TypeName, Uid};
-use crate::tree::{self, Fields, Int, Key, Node, Ref, Value as Read};
+use crate::tree::{self, Fields, Int, Key, NoUid, Node, Ref, Value as Read};
 use ipnet::IpNet;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -37,6 +37,8 @@ pub enum ValidationError {
         expected: String,
         actual: String,
     },
+    #[error("invalid uid expression in {field}: {reason}")]
+    InvalidUidExpression { field: String, reason: String },
     #[error("unknown type: {0}")]
     UnknownType(String),
     #[error("missing reference {field} -> {target}")]
@@ -126,6 +128,7 @@ impl ValidationError {
             | ValidationError::MissingField { .. }
             | ValidationError::ExtraField { .. }
             | ValidationError::InvalidValue { .. }
+            | ValidationError::InvalidUidExpression { .. }
             | ValidationError::UnknownType(_)
             | ValidationError::UnknownRefTarget { .. }
             | ValidationError::InvalidSchemaPattern { .. }
@@ -160,6 +163,7 @@ impl ValidationError {
             | ValidationError::MissingField { .. }
             | ValidationError::ExtraField { .. }
             | ValidationError::InvalidValue { .. }
+            | ValidationError::InvalidUidExpression { .. }
             | ValidationError::UnknownType(_)
             | ValidationError::MissingReference { .. }
             | ValidationError::ReferenceTypeMismatch { .. }
@@ -199,7 +203,8 @@ impl ValidationError {
             | ValidationError::ScopeUnknownType { type_name }
             | ValidationError::ScopeNonKeyField { type_name, .. }
             | ValidationError::ScopeInvalidValue { type_name, .. } => Some(type_name.clone()),
-            ValidationError::InvalidValue { field, .. } => {
+            ValidationError::InvalidValue { field, .. }
+            | ValidationError::InvalidUidExpression { field, .. } => {
                 field.split('.').next().map(|s| s.to_string())
             }
             ValidationError::MissingReference { field, .. }
@@ -216,6 +221,7 @@ impl ValidationError {
     pub fn field(&self) -> Option<&str> {
         match self {
             ValidationError::InvalidValue { field, .. }
+            | ValidationError::InvalidUidExpression { field, .. }
             | ValidationError::MissingReference { field, .. }
             | ValidationError::ReferenceTypeMismatch { field, .. } => Some(field),
             // exhaustive on purpose (see uid())
@@ -1129,15 +1135,25 @@ fn read_ref(
     uid_to_type: &BTreeMap<Uid, TypeName>,
     report: &mut ValidationReport,
 ) -> Option<Ref> {
-    let Some(uid) = parse_uid(value) else {
-        // `parse_uid` fails on both halves of the check, so it takes the same
-        // split as the field types: a uuid check on a string is a format check.
-        report.errors.push(ValidationError::InvalidValue {
-            field: format!("{type_name}.{field}"),
-            expected: "uuid".to_string(),
-            actual: mismatch_actual(value, &FieldType::Uuid),
-        });
-        return None;
+    let uid = match tree::read_uid(value) {
+        Ok(uid) => uid,
+        Err(NoUid::Expression(reason)) => {
+            report.errors.push(ValidationError::InvalidUidExpression {
+                field: format!("{type_name}.{field}"),
+                reason,
+            });
+            return None;
+        }
+        Err(NoUid::NotAUid) => {
+            // a string that is no uuid and a value that is no string take the
+            // same split as the field types: the first is a format check.
+            report.errors.push(ValidationError::InvalidValue {
+                field: format!("{type_name}.{field}"),
+                expected: "uuid".to_string(),
+                actual: mismatch_actual(value, &FieldType::Uuid),
+            });
+            return None;
+        }
     };
     let Some(actual) = uid_to_type.get(&uid) else {
         report.errors.push(ValidationError::MissingReference {
@@ -3583,6 +3599,7 @@ mod tests {
             ValidationError::MissingField { .. } => "missing_field",
             ValidationError::ExtraField { .. } => "extra_field",
             ValidationError::InvalidValue { .. } => "invalid_value",
+            ValidationError::InvalidUidExpression { .. } => "invalid_uid_expression",
             ValidationError::UnknownType(_) => "unknown_type",
             ValidationError::MissingReference { .. } => "missing_reference",
             ValidationError::ReferenceTypeMismatch { .. } => "reference_type_mismatch",

@@ -4,7 +4,6 @@ mod client;
 mod mapping;
 mod ops;
 mod registry;
-mod state;
 
 use anyhow::Result;
 use std::sync::Arc;
@@ -1567,8 +1566,8 @@ mod tests {
     #[tokio::test]
     async fn create_conflict_surfaces_lookup_failure() {
         // a create conflict whose recovery lookup itself fails (here the list
-        // returns 500) must surface the lookup failure, not mask it as the
-        // conflict, so the operator chases the real blocker.
+        // returns 500) fails with the lookup failure as its cause, beside the
+        // conflict it followed, so the operator chases the real blocker.
         let server = MockServer::start();
         let dir = tempdir().unwrap();
         mock_content_types(&server);
@@ -1596,12 +1595,13 @@ mod tests {
             .unwrap_err();
         let chain = format!("{err:#}");
         assert!(
-            chain.contains("500"),
-            "expected the lookup (list) failure to surface, got: {chain}"
+            err.root_cause().to_string().contains("500"),
+            "expected the lookup (list) failure as the cause, got: {chain}"
         );
         assert!(
-            !chain.contains("already exists"),
-            "the conflict must not mask the lookup failure, got: {chain}"
+            err.to_string()
+                .starts_with("look up the existing dcim.site after its create failed: "),
+            "the failure is the lookup's, got: {chain}"
         );
     }
 
@@ -1815,7 +1815,7 @@ mod tests {
         let ops = vec![Op::Delete {
             uid: uid(1),
             type_name: TypeName::new("dcim.site"),
-            key: key("name", json!("FRA1")),
+            key: key("name", "FRA1"),
             backend_id: None,
             refs: Default::default(),
         }];
@@ -1855,13 +1855,7 @@ mod tests {
                 .json_body(json!({ "id": site_id, "name": "FRA1" }));
         });
 
-        let desired = Object::new(
-            uid(1),
-            TypeName::new("dcim.site"),
-            key("name", json!("FRA1")),
-            attrs(json!({ "name": "FRA1", "slug": "fra1" })),
-        )
-        .unwrap();
+        let desired = site(&site_schema(), json!({ "name": "FRA1", "slug": "fra1" }));
         let ops = vec![
             Op::Create {
                 uid: uid(1),
