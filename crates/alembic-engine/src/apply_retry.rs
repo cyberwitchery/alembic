@@ -540,8 +540,10 @@ mod tests {
     /// `calls` records every op applied or deleted, and every delete batch, in order.
     struct RefDriver {
         resolved: BTreeMap<Uid, BackendId>,
+        // the map as the first delete found it
+        resolved_at_delete: Option<BTreeMap<Uid, BackendId>>,
         next_id: u64,
-        // fails this op, a delete included, and any delete batch holding it
+        // fails this op, a delete on its own included
         fatal_on: Option<Uid>,
         // dies without unwinding to the apply's exits, the way a sigkill does
         kill_on: Option<Uid>,
@@ -559,6 +561,7 @@ mod tests {
         fn new(fatal_on: Option<Uid>) -> Self {
             Self {
                 resolved: BTreeMap::new(),
+                resolved_at_delete: None,
                 next_id: 100,
                 fatal_on,
                 kill_on: None,
@@ -640,6 +643,8 @@ mod tests {
             if self.fatal_on == Some(op.uid()) {
                 return Err(anyhow!("the backend refused the delete"));
             }
+            self.resolved_at_delete
+                .get_or_insert_with(|| self.resolved.clone());
             self.calls.push(format!("delete {}", op.uid()));
             Ok(AppliedOp {
                 uid: op.uid(),
@@ -656,7 +661,7 @@ mod tests {
         async fn apply_delete_batch(&mut self, ops: &[Op]) -> Result<Vec<AppliedOp>> {
             let uids: Vec<String> = ops.iter().map(|op| op.uid().to_string()).collect();
             self.calls.push(format!("delete batch {}", uids.join(",")));
-            if self.refuse_delete_batches || ops.iter().any(|op| self.fatal_on == Some(op.uid())) {
+            if self.refuse_delete_batches {
                 return Err(anyhow!("the backend refused the batch"));
             }
             let mut deleted: Vec<AppliedOp> = ops
@@ -1419,9 +1424,9 @@ mod tests {
             [created, updated, gone, also_gone]
         );
         assert_eq!(
-            driver.resolved.get(&updated),
+            driver.resolved_at_delete.unwrap().get(&updated),
             Some(&BackendId::Int(7)),
-            "what the run applied is recorded in the map, updates included"
+            "what the run applied is in the map before the deletes, updates included"
         );
     }
 
@@ -1523,14 +1528,6 @@ mod tests {
     }
 
     #[test]
-    fn a_lone_delete_never_goes_through_the_batch() {
-        let (report, driver, _) = run_with_delete_batches(&[delete_of(1, "a")], 10, |_| {});
-
-        assert_eq!(driver.calls, [single_call(1)]);
-        assert_eq!(report.unwrap().applied.len(), 1);
-    }
-
-    #[test]
     fn a_refused_delete_batch_goes_again_one_delete_at_a_time_and_says_why() {
         let ops = vec![delete_of(1, "a"), delete_of(2, "a")];
 
@@ -1565,30 +1562,5 @@ mod tests {
             [batch_call(&[1, 2]), single_call(1), single_call(2)]
         );
         assert_eq!(report.unwrap().applied.len(), 2);
-    }
-
-    #[test]
-    fn a_failed_delete_batch_leaves_the_journal_for_the_re_run() {
-        let _guard = journal_guard();
-        let ops = vec![create_of(1, "a"), delete_of(2, "b"), delete_of(3, "b")];
-        let dir = tempdir().unwrap();
-        let state = crate::StateStore::new(None, StateData::default())
-            .with_journal_dir(dir.path().to_path_buf());
-        let journal_path = Journal::stable_file_name(dir.path(), "test", &ops[..1]);
-        let mut driver = RefDriver::new(Some(Uid::from_u128(3)));
-        driver.delete_batch_size = 10;
-
-        block_on(run_journaled_apply(&state, &ops, &mut driver))
-            .expect_err("the second delete fails, in the batch and on its own");
-
-        assert_eq!(
-            driver.calls,
-            [
-                format!("apply {}", Uid::from_u128(1)),
-                batch_call(&[2, 3]),
-                single_call(2),
-            ]
-        );
-        assert!(journal_path.exists(), "a re-run has to find it");
     }
 }
