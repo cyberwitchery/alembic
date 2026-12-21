@@ -323,8 +323,8 @@ fn stopped_after(applied: usize, total: usize, journal: &str) -> String {
 #[must_use = "the deletes still have to run: `finish` the journal once they are through, or the file stays behind"]
 pub struct JournalGuard<'a>(Option<JournalRef<'a>>);
 
-/// `apply_non_delete_journaled` builds the journal itself and hands it back owned; a
-/// caller driving the retry loop with its own journal gets a guard over the borrow, so
+/// [`apply_non_delete_with_journal`] builds the journal itself and hands it back owned;
+/// a caller driving the retry loop with its own journal gets a guard over the borrow, so
 /// there is one rule for both.
 #[derive(Debug)]
 enum JournalRef<'a> {

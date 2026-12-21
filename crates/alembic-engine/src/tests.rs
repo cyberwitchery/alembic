@@ -3223,27 +3223,45 @@ fn guard_stale_plan_re_diffs_a_bound_object_under_a_no_adopt_plan() {
     );
 }
 
-/// writes through the shared apply loop with a driver that meets a same-key object
-/// for every create, as a built-in writer does on a conflict.
+/// writes through the shared apply loop with a writer whose every create is refused
+/// and finds object 7 holding the key.
 struct TwinEmitter;
 
-struct TwinDriver;
+struct TwinWriter;
 
 #[async_trait::async_trait]
-impl alembic_adapter_sdk::apply_retry::RetryApplyDriver for TwinDriver {
+impl alembic_adapter_sdk::Writer for TwinWriter {
     type Error = anyhow::Error;
 
-    async fn apply_non_delete(&mut self, op: &Op) -> anyhow::Result<AppliedOp> {
-        Ok(AppliedOp {
-            uid: op.uid(),
-            type_name: op.type_name().clone(),
-            backend_id: Some(BackendId::Int(7)),
-            adopted: true,
-        })
+    async fn create(
+        &mut self,
+        _type_name: &TypeName,
+        _fields: &alembic_core::Fields<BackendId>,
+    ) -> anyhow::Result<alembic_adapter_sdk::Created<anyhow::Error>> {
+        Ok(alembic_adapter_sdk::Created::Conflict(anyhow::anyhow!(
+            "the key is taken"
+        )))
     }
 
-    fn is_retryable(&self, _err: &anyhow::Error) -> bool {
-        false
+    async fn update(
+        &mut self,
+        type_name: &TypeName,
+        _id: &BackendId,
+        _fields: &alembic_core::Fields<BackendId>,
+    ) -> anyhow::Result<()> {
+        Err(anyhow::anyhow!("{type_name} is not updated here"))
+    }
+
+    async fn delete(&mut self, type_name: &TypeName, _id: &BackendId) -> anyhow::Result<()> {
+        Err(anyhow::anyhow!("{type_name} is not deleted here"))
+    }
+
+    async fn find(
+        &mut self,
+        _type_name: &TypeName,
+        _key: &alembic_core::Key<BackendId>,
+    ) -> anyhow::Result<Option<BackendId>> {
+        Ok(Some(BackendId::Int(7)))
     }
 }
 
@@ -3255,13 +3273,7 @@ impl Emitter for TwinEmitter {
         ops: &[Op],
         state: &StateStore,
     ) -> anyhow::Result<ApplyReport> {
-        let (result, _, journal) =
-            crate::apply_non_delete_journaled(state, "twin", ops, &mut TwinDriver).await?;
-        journal.finish().await?;
-        Ok(ApplyReport {
-            applied: result.applied,
-            ..Default::default()
-        })
+        crate::apply_journaled(state, "twin", ops, &mut TwinWriter).await
     }
 }
 
