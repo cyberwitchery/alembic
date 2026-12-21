@@ -232,7 +232,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "futures",
- "rand",
  "serde",
  "serde_json",
  "starlark",
