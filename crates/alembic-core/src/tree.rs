@@ -913,7 +913,16 @@ impl Tree {
     /// join `inventory`'s objects with its schema, or report what
     /// [`validate_inventory`](crate::validate_inventory) reports.
     pub fn join(inventory: &Inventory) -> Result<Self, ValidationReport> {
-        let joined = validation::join(inventory);
+        Self::join_with(inventory, &BTreeMap::new())
+    }
+
+    /// [`join`](Self::join), where a ref that writes a key of `aliases` names
+    /// the object the entry maps it to.
+    pub fn join_with(
+        inventory: &Inventory,
+        aliases: &BTreeMap<Uid, Uid>,
+    ) -> Result<Self, ValidationReport> {
+        let joined = validation::join(inventory, aliases);
         if joined.report.is_err() {
             return Err(joined.report);
         }
@@ -1133,6 +1142,140 @@ mod tests {
                 .map(ToString::to_string)
                 .collect::<Vec<_>>(),
             ["invalid uid expression in device.site: unknown field `extra`, expected one of `kind`, `type`, `stable`"]
+        );
+    }
+
+    #[test]
+    fn join_reads_a_ref_through_an_alias_of_its_target() {
+        const OLD: &str = "00000000-0000-0000-0000-0000000000aa";
+        let inventory = inventory(json!({ "site": OLD, "sites": [OLD, SITE] }));
+        let aliases = BTreeMap::from([(uid(OLD), uid(SITE))]);
+
+        let tree = Tree::join_with(&inventory, &aliases).unwrap();
+
+        let device = tree.get(uid(DEVICE)).unwrap();
+        assert_eq!(device.fields["site"], site_ref());
+        assert_eq!(
+            device.fields["sites"],
+            Value::List(vec![site_ref(), site_ref()])
+        );
+        assert_eq!(device.key().get("site"), Some(&site_ref()));
+        assert_eq!(device.to_object().fields.get("site"), Some(&json!(SITE)));
+        // without the alias the uid names nothing.
+        assert_eq!(
+            Tree::join(&inventory).unwrap_err().errors[0].to_string(),
+            format!("missing reference device.site -> {OLD}")
+        );
+    }
+
+    #[test]
+    fn an_alias_wins_over_the_object_whose_uid_it_is() {
+        const OTHER: &str = "00000000-0000-0000-0000-0000000000bb";
+        let mut inventory = inventory(json!({ "site": OTHER }));
+        inventory.objects.push(
+            serde_json::from_value(json!({
+                "uid": OTHER, "type": "site", "fields": { "slug": "muc1", "name": "MUC1" }
+            }))
+            .unwrap(),
+        );
+        let aliases = BTreeMap::from([(uid(OTHER), uid(SITE))]);
+
+        let tree = Tree::join_with(&inventory, &aliases).unwrap();
+
+        assert_eq!(tree.get(uid(DEVICE)).unwrap().fields["site"], site_ref());
+    }
+
+    #[test]
+    fn two_keys_that_differ_only_by_an_alias_are_one_key() {
+        const OLD: &str = "00000000-0000-0000-0000-0000000000aa";
+        const TWIN: &str = "00000000-0000-0000-0000-0000000000dd";
+        let mut inventory = inventory(json!({ "site": OLD }));
+        inventory.objects.push(
+            serde_json::from_value(json!({
+                "uid": TWIN, "type": "device", "fields": { "site": SITE, "name": "leaf01" }
+            }))
+            .unwrap(),
+        );
+        let aliases = BTreeMap::from([(uid(OLD), uid(SITE))]);
+
+        let report = Tree::join_with(&inventory, &aliases).unwrap_err();
+
+        assert_eq!(
+            report
+                .errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            [format!(
+                r#"duplicate key: device::{{"name":"leaf01","site":"{SITE}"}}"#
+            )]
+        );
+    }
+
+    #[test]
+    fn an_alias_of_an_alias_is_not_followed() {
+        const A: &str = "00000000-0000-0000-0000-0000000000aa";
+        const B: &str = "00000000-0000-0000-0000-0000000000bb";
+        let mut inventory = inventory(json!({ "site": A }));
+        inventory.objects.push(
+            serde_json::from_value(json!({
+                "uid": B, "type": "site", "fields": { "slug": "muc1", "name": "MUC1" }
+            }))
+            .unwrap(),
+        );
+        // whichever way the entries sort, `A` names the object whose uid is `B`.
+        for (first, second) in [(A, B), (B, A)] {
+            let mut inventory = inventory.clone();
+            inventory.objects[1]
+                .fields
+                .insert("site".into(), json!(first));
+            inventory.objects[2].uid = uid(second);
+            let aliases = BTreeMap::from([(uid(first), uid(second)), (uid(second), uid(SITE))]);
+
+            let tree = Tree::join_with(&inventory, &aliases).unwrap();
+
+            assert_eq!(
+                tree.get(uid(DEVICE)).unwrap().fields["site"],
+                Value::Ref(Ref::new("site", uid(second)))
+            );
+        }
+    }
+
+    #[test]
+    fn an_alias_of_no_object_names_nothing() {
+        const GONE: &str = "00000000-0000-0000-0000-0000000000cc";
+        let inventory = inventory(json!({}));
+        let aliases = BTreeMap::from([(uid(SITE), uid(GONE))]);
+
+        let report = Tree::join_with(&inventory, &aliases).unwrap_err();
+
+        assert_eq!(
+            report
+                .errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            [format!("missing reference device.site -> {SITE}")]
+        );
+    }
+
+    #[test]
+    fn an_alias_of_an_object_of_another_type_is_a_mismatch() {
+        const OLD: &str = "00000000-0000-0000-0000-0000000000aa";
+        let inventory = inventory(json!({ "site": OLD }));
+        let aliases = BTreeMap::from([(uid(OLD), uid(DEVICE))]);
+
+        let report = Tree::join_with(&inventory, &aliases).unwrap_err();
+
+        assert_eq!(
+            report
+                .errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            [format!(
+                "reference type mismatch device.site -> {DEVICE} (expected site, got device)"
+            )]
         );
     }
 

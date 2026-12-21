@@ -316,7 +316,10 @@ impl ValidationReport {
             objects.iter().map(|o| (o.uid, o.source.clone())).collect();
         let key_to_source: BTreeMap<String, Option<SourceLocation>> = objects
             .iter()
-            .filter_map(|o| Some((key_label(&inventory.schema, o)?, o.source.clone())))
+            .filter_map(|o| {
+                let label = key_label(&inventory.schema, o, &BTreeMap::new())?;
+                Some((label, o.source.clone()))
+            })
             .collect();
         let type_to_source: BTreeMap<String, Option<SourceLocation>> = objects
             .iter()
@@ -376,16 +379,30 @@ impl ValidationReport {
 }
 
 /// `type::key` for an object whose type is declared and whose key fields are
-/// all there: what a duplicate key is reported under.
-fn key_label(schema: &Schema, object: &Object) -> Option<String> {
+/// all there: what a duplicate key is reported under. a ref in the key names
+/// what `aliases` maps it to.
+fn key_label(schema: &Schema, object: &Object, aliases: &BTreeMap<Uid, Uid>) -> Option<String> {
     let type_schema = schema.types.get(object.type_name.as_str())?;
-    let key = Key::read(type_schema, &object.fields)?;
+    let Key(fields) = Key::read(type_schema, &object.fields)?;
+    let key: Key = fields
+        .into_iter()
+        .map(|(field, value)| {
+            let value = value.map_refs(&mut |reference: Ref| {
+                Read::Ref(Ref {
+                    id: aliases.get(&reference.id).copied().unwrap_or(reference.id),
+                    ..reference
+                })
+            });
+            (field, value)
+        })
+        .collect::<Fields>()
+        .into();
     Some(format!("{}::{key}", object.type_name))
 }
 
 /// validate uniqueness and reference integrity for the given inventory.
 pub fn validate_inventory(inventory: &Inventory) -> ValidationReport {
-    join(inventory).report
+    join(inventory, &BTreeMap::new()).report
 }
 
 /// what joining an inventory with its schema gives. the nodes are every object
@@ -396,12 +413,14 @@ pub(crate) struct Joined {
     pub(crate) report: ValidationReport,
 }
 
-/// check `inventory` and join each object with its type.
-pub(crate) fn join(inventory: &Inventory) -> Joined {
+/// check `inventory` and join each object with its type. a ref that writes a
+/// key of `aliases` names the object the entry maps it to.
+pub(crate) fn join(inventory: &Inventory, aliases: &BTreeMap<Uid, Uid>) -> Joined {
     let mut report = ValidationReport::default();
     let mut seen_uids = BTreeSet::new();
     let mut seen_keys = BTreeSet::new();
-    let mut uid_to_type = BTreeMap::new();
+    // what a ref names, by the uid it writes.
+    let mut named = BTreeMap::new();
 
     for object in &inventory.objects {
         if object.type_name.is_empty() {
@@ -412,12 +431,24 @@ pub(crate) fn join(inventory: &Inventory) -> Joined {
                 .errors
                 .push(ValidationError::DuplicateUid(object.uid));
         }
-        if let Some(key) = key_label(&inventory.schema, object) {
+        if let Some(key) = key_label(&inventory.schema, object, aliases) {
             if !seen_keys.insert(key.clone()) {
                 report.errors.push(ValidationError::DuplicateKey(key));
             }
         }
-        uid_to_type.insert(object.uid, object.type_name.clone());
+        named.insert(object.uid, Ref::new(object.type_name.as_str(), object.uid));
+    }
+    // every alias is read against the objects, so an alias of an alias is not
+    // followed.
+    let renamed: Vec<_> = aliases
+        .iter()
+        .map(|(alias, uid)| (*alias, named.get(uid).cloned()))
+        .collect();
+    for (alias, object) in renamed {
+        match object {
+            Some(object) => named.insert(alias, object),
+            None => named.remove(&alias),
+        };
     }
 
     validate_schema_ref_targets(&inventory.schema, &mut report);
@@ -441,13 +472,7 @@ pub(crate) fn join(inventory: &Inventory) -> Joined {
             continue;
         };
         let errors = report.errors.len();
-        let fields = read_object(
-            object,
-            type_schema,
-            &uid_to_type,
-            &pattern_cache,
-            &mut report,
-        );
+        let fields = read_object(object, type_schema, &named, &pattern_cache, &mut report);
         if report.errors.len() == errors {
             nodes.push(Node {
                 uid: object.uid,
@@ -910,7 +935,7 @@ fn validate_schema_types(schema: &Schema, objects: &[Object], report: &mut Valid
 fn read_object(
     object: &Object,
     type_schema: &crate::ir::TypeSchema,
-    uid_to_type: &BTreeMap<Uid, TypeName>,
+    named: &BTreeMap<Uid, Ref>,
     pattern_cache: &BTreeMap<String, Regex>,
     report: &mut ValidationReport,
 ) -> Fields {
@@ -938,7 +963,7 @@ fn read_object(
             field,
             field_schema,
             value,
-            uid_to_type,
+            named,
             pattern_cache,
             report,
         );
@@ -978,7 +1003,7 @@ fn read_field_value(
     field: &str,
     field_schema: &crate::ir::FieldSchema,
     value: &Value,
-    uid_to_type: &BTreeMap<Uid, TypeName>,
+    named: &BTreeMap<Uid, Ref>,
     pattern_cache: &BTreeMap<String, Regex>,
     report: &mut ValidationReport,
 ) -> Option<Read> {
@@ -1000,7 +1025,7 @@ fn read_field_value(
         field,
         &field_schema.r#type,
         value,
-        uid_to_type,
+        named,
         pattern_cache,
         report,
     );
@@ -1014,7 +1039,7 @@ fn read_typed_value(
     field: &str,
     field_type: &FieldType,
     value: &Value,
-    uid_to_type: &BTreeMap<Uid, TypeName>,
+    named: &BTreeMap<Uid, Ref>,
     pattern_cache: &BTreeMap<String, Regex>,
     report: &mut ValidationReport,
 ) -> Option<Read> {
@@ -1028,7 +1053,7 @@ fn read_typed_value(
     };
     match field_type {
         FieldType::Ref { target } => {
-            read_ref(type_name, field, target, value, uid_to_type, report).map(Read::Ref)
+            read_ref(type_name, field, target, value, named, report).map(Read::Ref)
         }
         FieldType::ListRef { target } => {
             let Some(entries) = value.as_array() else {
@@ -1036,7 +1061,7 @@ fn read_typed_value(
             };
             let refs: Vec<_> = entries
                 .iter()
-                .map(|entry| read_ref(type_name, field, target, entry, uid_to_type, report))
+                .map(|entry| read_ref(type_name, field, target, entry, named, report))
                 .collect();
             let refs: Option<Vec<_>> = refs.into_iter().map(|read| read.map(Read::Ref)).collect();
             refs.map(Read::List)
@@ -1054,7 +1079,7 @@ fn read_typed_value(
                         field,
                         &schema,
                         entry,
-                        uid_to_type,
+                        named,
                         pattern_cache,
                         report,
                     )
@@ -1076,7 +1101,7 @@ fn read_typed_value(
                         field,
                         &schema,
                         entry,
-                        uid_to_type,
+                        named,
                         pattern_cache,
                         report,
                     );
@@ -1132,7 +1157,7 @@ fn read_ref(
     field: &str,
     target: &str,
     value: &Value,
-    uid_to_type: &BTreeMap<Uid, TypeName>,
+    named: &BTreeMap<Uid, Ref>,
     report: &mut ValidationReport,
 ) -> Option<Ref> {
     let uid = match tree::read_uid(value) {
@@ -1155,26 +1180,23 @@ fn read_ref(
             return None;
         }
     };
-    let Some(actual) = uid_to_type.get(&uid) else {
+    let Some(object) = named.get(&uid) else {
         report.errors.push(ValidationError::MissingReference {
             field: format!("{type_name}.{field}"),
             target: uid,
         });
         return None;
     };
-    if actual.as_str() != target {
+    if object.target.as_str() != target {
         report.errors.push(ValidationError::ReferenceTypeMismatch {
             field: format!("{type_name}.{field}"),
-            target: uid,
+            target: object.id,
             expected: target.to_string(),
-            actual: actual.to_string(),
+            actual: object.target.to_string(),
         });
         return None;
     }
-    Some(Ref {
-        target: actual.clone(),
-        id: uid,
-    })
+    Some(object.clone())
 }
 
 fn validate_string_constraints(
@@ -2964,7 +2986,7 @@ mod tests {
 
     #[test]
     fn test_field_value_validation() {
-        let uid_to_type = BTreeMap::from([(uid(1), TypeName::new("target"))]);
+        let named = BTreeMap::from([(uid(1), Ref::new("target", uid(1)))]);
         let invalid = |expected: &str, actual: &str| ValidationError::InvalidValue {
             field: "test.field".to_string(),
             expected: expected.to_string(),
@@ -3021,7 +3043,7 @@ mod tests {
                 "field",
                 &typed_field(field_type.clone()),
                 &value,
-                &uid_to_type,
+                &named,
                 &BTreeMap::new(),
                 &mut report,
             );
@@ -3099,7 +3121,7 @@ mod tests {
 
     /// run `read_field_value` against a value and return the report.
     fn check(schema: &FieldSchema, value: &serde_json::Value) -> ValidationReport {
-        let uid_to_type: BTreeMap<Uid, TypeName> = BTreeMap::new();
+        let named: BTreeMap<Uid, Ref> = BTreeMap::new();
         let mut report = ValidationReport::default();
         let mut pattern_cache = BTreeMap::new();
         if let Some(pattern) = &schema.pattern {
@@ -3120,7 +3142,7 @@ mod tests {
             "field",
             schema,
             value,
-            &uid_to_type,
+            &named,
             &pattern_cache,
             &mut report,
         );

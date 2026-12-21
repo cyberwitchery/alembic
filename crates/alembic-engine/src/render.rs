@@ -147,6 +147,13 @@ fn render_value_inner(
                 return render_uid_mapping(&spec, ctx, context, optional);
             }
 
+            // a `v5` mapping is one value, a uid written as what it derives
+            // from, so its parts are not key components of their own.
+            let output = if map.contains_key("v5") {
+                TransformedOutput::Typed
+            } else {
+                output
+            };
             let mut rendered = JsonObject::new();
             for (key, value) in map {
                 let value = render_value(value, ctx, context, allow_missing, output)?;
@@ -669,9 +676,10 @@ fn coerce_to_string(value: &JsonValue, name: &str, rule: &str, context: &str) ->
 }
 
 /// a key or uid component must be scalar; null, arrays, and objects have no
-/// identity form (docs/map.md).
+/// identity form (docs/map.md). a `v5` mapping passes: the join reads it as the
+/// uid it names where a ref goes, and refuses it anywhere else.
 fn ensure_scalar(value: &JsonValue, rule: &str, context: &str) -> Result<()> {
-    if is_scalar(value) {
+    if is_scalar(value) || value.get("v5").is_some() {
         return Ok(());
     }
     Err(if value.is_null() {

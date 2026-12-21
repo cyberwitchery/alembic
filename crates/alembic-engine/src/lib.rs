@@ -114,6 +114,24 @@ pub fn join(inventory: &Inventory) -> Result<Tree> {
     }
 }
 
+/// `inventory` with every ref written as the uid `tree`, its join, read it as.
+/// every other value stays as it is written.
+pub(crate) fn with_refs_as_joined(mut inventory: Inventory, tree: &Tree) -> Inventory {
+    for object in &mut inventory.objects {
+        let Some(node) = tree.get(object.uid) else {
+            continue;
+        };
+        for (field, value) in &node.fields {
+            let mut holds_ref = false;
+            value.for_each_ref(&mut |_| holds_ref = true);
+            if holds_ref {
+                object.fields.insert(field.clone(), value.to_json());
+            }
+        }
+    }
+    inventory
+}
+
 /// observe backend state and produce a deterministic plan, plus the report of
 /// what bootstrapping wrote into identity memory. `adopt_by_key` gates
 /// brownfield adoption: off, only state-known objects match and everything

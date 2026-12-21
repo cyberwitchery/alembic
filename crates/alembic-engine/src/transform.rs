@@ -16,8 +16,10 @@
 
 use crate::predicate::{parse_predicates, Predicate, PredicateOp};
 use crate::render::{render_fields, render_template, RenderCtx, TransformRegistry, UidV5Spec};
+use crate::InputError;
 use alembic_core::{
-    uid_v5, FieldType, Inventory, JsonMap, Key, Object, Schema, TypeName, TypeSchema, Uid,
+    uid_v5, FieldType, Fields, Inventory, JsonMap, Key, Object, Ref, Schema, Tree, TypeName,
+    TypeSchema, Uid, Value,
 };
 use anyhow::{anyhow, Context, Result};
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
@@ -595,11 +597,7 @@ pub fn compile_map(input: &Inventory, spec: &MapSpec) -> Result<Inventory> {
     for object in &spec.objects {
         let type_name = TypeName::new(render_template(&object.type_name, &ctx, "type")?);
         let type_schema = run.type_schema(type_name.as_str());
-        let mut fields = object.fields.clone();
-        if let Some(type_schema) = type_schema {
-            resolve_spec_object_refs(type_schema, &mut fields, &ctx)?;
-        }
-        let fields = JsonMap::from(render_fields(&fields, key_names(type_schema), &ctx)?);
+        let fields = JsonMap::from(render_fields(&object.fields, key_names(type_schema), &ctx)?);
         let uid = resolve_emit_uid(
             &object.uid,
             &ctx,
@@ -644,27 +642,29 @@ pub fn compile_map(input: &Inventory, spec: &MapSpec) -> Result<Inventory> {
         out_schema.types.insert(type_name, type_schema.clone());
     }
 
-    rewrite_key_refs(&mut emitted, &out_schema, &mut remap)?;
-    let mut objects: Vec<Object> = emitted.into_iter().map(|e| e.object).collect();
-    rewrite_refs(&mut objects, &out_schema, &remap);
-
-    objects.sort_by_cached_key(|o| {
-        let type_schema = out_schema.types.get(o.type_name.as_str());
-        (
-            o.type_name.as_str().to_string(),
-            key_text(type_schema, &o.fields),
-        )
-    });
-
-    let inventory = Inventory {
+    derive_key_uids(&mut emitted, &out_schema, &mut remap)?;
+    let emitted = Inventory {
         schema: out_schema,
-        // carried verbatim: a spec that renames a scoped type fails the output
-        // validation below (scope must name declared types), loudly not silently.
+        // carried verbatim: a spec that renames a scoped type fails the join
+        // below (scope must name declared types), loudly not silently.
         scope: input.scope.clone(),
-        objects,
+        objects: emitted.into_iter().map(|e| e.object).collect(),
     };
-    crate::report_to_result(crate::validate(&inventory))?;
-    Ok(inventory)
+    // the join reads every ref through the remap, so each one names the object
+    // its target became.
+    let tree = match Tree::join_with(&emitted, &remap) {
+        Ok(tree) => tree,
+        Err(report) => {
+            crate::report_to_result(report)?;
+            return Err(InputError::Invalid("validation failed".to_string()).into());
+        }
+    };
+    let mut output = crate::with_refs_as_joined(emitted, &tree);
+    output.objects.sort_by_cached_key(|object| {
+        let key = tree.get(object.uid).map(|node| node.key().to_string());
+        (object.type_name.to_string(), key)
+    });
+    Ok(output)
 }
 
 /// compute named uids and run a rule's emits against `vars`, pushing the
@@ -874,173 +874,63 @@ fn resolve_uid_spec(spec: &EmitUid, ctx: &RenderCtx, context: &str) -> Result<Ui
     }
 }
 
-/// resolve `v5:` expressions in an `objects:` entry's ref-typed fields.
-fn resolve_spec_object_refs(
-    type_schema: &TypeSchema,
-    fields: &mut BTreeMap<String, JsonValue>,
-    ctx: &RenderCtx,
-) -> Result<()> {
-    // an entry has no source vars, so this is how two entries spell a shared uid.
-    // only ref-typed fields are read this way: a json field holding a `v5` key
-    // stays json.
-    for (field, value) in fields {
-        let Some(field_schema) = type_schema.fields.get(field) else {
-            // output validation reports undeclared fields.
-            continue;
-        };
-        resolve_spec_object_ref_value(
-            &field_schema.r#type,
-            value,
-            ctx,
-            &format!("fields.{field}"),
-        )?;
-    }
-    Ok(())
-}
-
-fn resolve_spec_object_ref_value(
-    field_type: &FieldType,
-    value: &mut JsonValue,
-    ctx: &RenderCtx,
-    context: &str,
-) -> Result<()> {
-    resolve_ref_exprs(field_type, value, context, &mut |value, context| {
-        let spec: EmitUid = serde_json::from_value(value.clone())
-            .with_context(|| format!("rule {}: invalid uid expression in {context}", ctx.rule))?;
-        resolve_uid_spec(&spec, ctx, context).map(Some)
-    })
-}
-
-/// replace each mapping a `field_type` value holds where a ref goes with the uid
-/// `mint` gives it, or leave it where `mint` gives none; literal uuid strings and
-/// every other position are left as they are. shared by map's `objects:` entries
-/// and the inventory loader.
-pub(crate) fn resolve_ref_exprs(
-    field_type: &FieldType,
-    value: &mut JsonValue,
-    context: &str,
-    mint: &mut dyn FnMut(&JsonValue, &str) -> Result<Option<Uid>>,
-) -> Result<()> {
-    match field_type {
-        FieldType::Ref { .. } => {
-            let JsonValue::Object(_) = value else {
-                // literal uuid strings keep their established path through
-                // validation.
-                return Ok(());
-            };
-            if let Some(uid) = mint(value, context)? {
-                *value = JsonValue::String(uid.to_string());
-            }
-        }
-        FieldType::ListRef { .. } => {
-            if let JsonValue::Array(items) = value {
-                for (index, item) in items.iter_mut().enumerate() {
-                    resolve_ref_exprs(
-                        &FieldType::Ref {
-                            target: String::new(),
-                        },
-                        item,
-                        &format!("{context}[{index}]"),
-                        mint,
-                    )?;
-                }
-            }
-        }
-        FieldType::List { item } => {
-            if let JsonValue::Array(items) = value {
-                for (index, entry) in items.iter_mut().enumerate() {
-                    resolve_ref_exprs(item, entry, &format!("{context}[{index}]"), mint)?;
-                }
-            }
-        }
-        FieldType::Map { value: inner } => {
-            if let JsonValue::Object(entries) = value {
-                for (key, entry) in entries {
-                    resolve_ref_exprs(inner, entry, &format!("{context}.{key}"), mint)?;
-                }
-            }
-        }
-        FieldType::String
-        | FieldType::Text
-        | FieldType::Int
-        | FieldType::Float
-        | FieldType::Bool
-        | FieldType::Uuid
-        | FieldType::Date
-        | FieldType::Datetime
-        | FieldType::Time
-        | FieldType::Json
-        | FieldType::IpAddress
-        | FieldType::Cidr
-        | FieldType::Prefix
-        | FieldType::Mac
-        | FieldType::Slug
-        | FieldType::Enum { .. } => {}
-    }
-    Ok(())
-}
-
-/// rewire ref-typed key fields through the remap and re-derive each key-derived
-/// uid from the rewritten key, so `uid == uid_v5(type, key)` holds on the
-/// output key. objects are processed in key-ref dependency order (kahn over key
-/// refs only), so a chain -- an interface keyed by a port keyed by a node --
-/// cascades regardless of rule order in the spec. each re-derivation adds a
-/// stale-uid -> new-uid entry to the remap, and the table is compacted to its
-/// fixpoint afterwards, so both other refs and other keys pointing at the object
-/// (by source uid or by its stale pass-1 uid) follow with a single lookup in
-/// `rewrite_refs`. a cycle among key-derived key refs has no converging uid
-/// assignment (core validation does not reject it, the planner merely tolerates
-/// ref cycles), so it is reported as an error naming the cycle.
-fn rewrite_key_refs(
+/// re-derive each key-derived uid from its key as the remap rewires it, so
+/// `uid == uid_v5(type, key)` holds on the output key. objects are processed in
+/// key-ref dependency order (kahn over key refs only), so a chain -- an
+/// interface keyed by a port keyed by a node -- cascades regardless of rule
+/// order in the spec. each re-derivation adds a stale-uid -> new-uid entry to
+/// the remap, and the table is compacted to its fixpoint afterwards, so a ref
+/// to the object (by source uid or by its stale pass-1 uid) follows with a
+/// single lookup when the join reads it. a cycle among key-derived key refs has
+/// no converging uid assignment (core validation does not reject it, the
+/// planner merely tolerates ref cycles), so it is reported as an error naming
+/// the cycle.
+fn derive_key_uids(
     emitted: &mut [Emitted],
     schema: &Schema,
     remap: &mut BTreeMap<Uid, Uid>,
 ) -> Result<()> {
-    // the ref-typed key fields per object, per the output schema. key fields
-    // are schema-validated scalar, so `ref` is the only ref-bearing key type
-    // (no list_ref, list, or map in a key).
-    let ref_fields: Vec<Vec<String>> = emitted
+    // each key as its type reads it, so a ref in one is known without asking
+    // the schema which key fields hold refs.
+    let keys: Vec<Option<Key>> = emitted
         .iter()
-        .map(|e| match schema.types.get(e.object.type_name.as_str()) {
-            Some(type_schema) => type_schema
-                .key_fields()
-                .filter(|(_, field_schema)| matches!(field_schema.r#type, FieldType::Ref { .. }))
-                .map(|(field, _)| field.to_string())
-                .collect(),
-            None => Vec::new(),
+        .map(|e| {
+            let type_schema = schema.types.get(e.object.type_name.as_str())?;
+            Key::read(type_schema, &e.object.fields)
         })
         .collect();
-    if ref_fields.iter().all(|fields| fields.is_empty()) {
+    let key_refs = |i: usize| {
+        keys[i]
+            .iter()
+            .flat_map(Key::iter)
+            .filter_map(|(_, value)| value.as_ref())
+            .map(|reference| reference.id)
+    };
+    if (0..emitted.len()).all(|i| key_refs(i).next().is_none()) {
         return Ok(());
     }
 
-    // pass-1 uid -> object index; the remap chases from any key ref value into
-    // this table while the target still carries its pass-1 uid.
+    // pass-1 uid -> object index; the remap chases from any key ref into this
+    // table while the target still carries its pass-1 uid.
     let by_uid: BTreeMap<Uid, usize> = emitted
         .iter()
         .enumerate()
         .map(|(idx, e)| (e.object.uid, idx))
         .collect();
 
-    // dependency edges over key refs only: i depends on j when a ref-typed key
-    // field of i points at j and j's uid can still change (key-derived and
-    // itself carrying key refs). an explicit uid never changes, so it breaks
-    // any chain running through it.
+    // dependency edges over key refs only: i depends on j when a key ref of i
+    // points at j and j's uid can still change (key-derived and itself
+    // carrying key refs). an explicit uid never changes, so it breaks any
+    // chain running through it.
     let mut deps: Vec<Vec<usize>> = vec![Vec::new(); emitted.len()];
     let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); emitted.len()];
     let mut pending: Vec<usize> = vec![0; emitted.len()];
-    for (i, e) in emitted.iter().enumerate() {
-        for field in &ref_fields[i] {
-            let Some(JsonValue::String(raw)) = e.object.fields.get(field) else {
+    for i in 0..emitted.len() {
+        for uid in key_refs(i) {
+            let Some(&j) = by_uid.get(&chase(remap, uid)) else {
                 continue;
             };
-            let Ok(value) = Uuid::parse_str(raw) else {
-                continue;
-            };
-            let Some(&j) = by_uid.get(&chase(remap, value)) else {
-                continue;
-            };
-            if emitted[j].uid_from_key && !ref_fields[j].is_empty() {
+            if emitted[j].uid_from_key && key_refs(j).next().is_some() {
                 deps[i].push(j);
                 dependents[j].push(i);
                 pending[i] += 1;
@@ -1054,34 +944,17 @@ fn rewrite_key_refs(
     while let Some(i) = queue.pop() {
         processed[i] = true;
         done += 1;
-        // rewire the key refs; every dependency is final, so the chase lands
-        // on the final uid.
-        for field in &ref_fields[i] {
-            let Some(value) = emitted[i].object.fields.get_mut(field) else {
-                continue;
-            };
-            let JsonValue::String(raw) = value else {
-                continue;
-            };
-            let Ok(old) = Uuid::parse_str(raw) else {
-                continue;
-            };
-            let new = chase(remap, old);
-            if new != old {
-                *value = JsonValue::String(new.to_string());
-            }
-        }
-        // a key-derived uid follows its rewritten key; the stale uid is left in
+        // a key-derived uid follows its key; every dependency is final, so the
+        // chase lands each key ref on the final uid. the stale uid is left in
         // the remap so anything pointing at it follows too. an explicit uid is
         // pinned by the rule and stays.
         if emitted[i].uid_from_key {
-            let old_uid = emitted[i].object.uid;
             let object = &emitted[i].object;
-            let new_uid = key_uid(
-                schema.types.get(object.type_name.as_str()),
-                object.type_name.as_str(),
-                &object.fields,
-            );
+            let key = keys[i]
+                .as_ref()
+                .map(|key| rewired(key, remap).to_string())
+                .unwrap_or_default();
+            let (old_uid, new_uid) = (object.uid, uid_v5(object.type_name.as_str(), &key));
             if new_uid != old_uid {
                 emitted[i].object.uid = new_uid;
                 remap.insert(old_uid, new_uid);
@@ -1099,14 +972,30 @@ fn rewrite_key_refs(
         return Err(key_ref_cycle_error(emitted, schema, &deps, &processed));
     }
 
-    // compact chains (source uid -> pass-1 uid -> final uid) so the rewrite in
-    // `rewrite_refs` stays a single lookup.
+    // compact chains (source uid -> pass-1 uid -> final uid) so reading a ref
+    // stays a single lookup.
     let compacted: Vec<(Uid, Uid)> = remap
         .iter()
         .map(|(&from, &to)| (from, chase(remap, to)))
         .collect();
     remap.extend(compacted);
     Ok(())
+}
+
+/// `key` with each ref naming what the remap makes of its target.
+fn rewired(key: &Key, remap: &BTreeMap<Uid, Uid>) -> Key {
+    key.iter()
+        .map(|(field, value)| {
+            let value = value.clone().map_refs(&mut |reference: Ref| {
+                Value::Ref(Ref {
+                    id: chase(remap, reference.id),
+                    ..reference
+                })
+            });
+            (field.clone(), value)
+        })
+        .collect::<Fields>()
+        .into()
 }
 
 /// name the key-ref cycle that stopped the kahn pass: walk unresolved
@@ -1167,75 +1056,6 @@ fn chase(remap: &BTreeMap<Uid, Uid>, uid: Uid) -> Uid {
     current
 }
 
-/// rewrite the references outside each object's key through the source->target
-/// uid remap, using the target schema to find which fields hold them.
-fn rewrite_refs(objects: &mut [Object], schema: &Schema, remap: &BTreeMap<Uid, Uid>) {
-    for obj in objects.iter_mut() {
-        let Some(type_schema) = schema.types.get(obj.type_name.as_str()) else {
-            continue;
-        };
-        for (field, field_schema) in &type_schema.fields {
-            if type_schema.is_key(field) {
-                continue;
-            }
-            if let Some(value) = obj.fields.get_mut(field) {
-                rewrite_refs_in_value(&field_schema.r#type, value, remap);
-            }
-        }
-    }
-}
-
-/// rewrite the ref uids a value carries, recursing through list and map
-/// containers so nested refs are remapped too.
-fn rewrite_refs_in_value(
-    field_type: &FieldType,
-    value: &mut JsonValue,
-    remap: &BTreeMap<Uid, Uid>,
-) {
-    match field_type {
-        FieldType::Ref { .. } => rewrite_ref_value(value, remap),
-        FieldType::ListRef { .. } => {
-            if let JsonValue::Array(items) = value {
-                for item in items {
-                    rewrite_ref_value(item, remap);
-                }
-            }
-        }
-        FieldType::List { item } => {
-            if let JsonValue::Array(items) = value {
-                for item_value in items {
-                    rewrite_refs_in_value(item, item_value, remap);
-                }
-            }
-        }
-        FieldType::Map { value: inner } => {
-            if let JsonValue::Object(map) = value {
-                for entry in map.values_mut() {
-                    rewrite_refs_in_value(inner, entry, remap);
-                }
-            }
-        }
-        // scalar leaves carry no refs to remap; enumerated explicitly so a new
-        // ref-bearing FieldType variant forces a compile error here.
-        FieldType::String
-        | FieldType::Text
-        | FieldType::Int
-        | FieldType::Float
-        | FieldType::Bool
-        | FieldType::Uuid
-        | FieldType::Date
-        | FieldType::Datetime
-        | FieldType::Time
-        | FieldType::Json
-        | FieldType::IpAddress
-        | FieldType::Cidr
-        | FieldType::Prefix
-        | FieldType::Mac
-        | FieldType::Slug
-        | FieldType::Enum { .. } => {}
-    }
-}
-
 /// push the types a field refers to, recursing through list and map item types.
 fn push_ref_targets(field_type: &FieldType, targets: &mut Vec<String>) {
     match field_type {
@@ -1260,18 +1080,6 @@ fn push_ref_targets(field_type: &FieldType, targets: &mut Vec<String>) {
         | FieldType::Mac
         | FieldType::Slug
         | FieldType::Enum { .. } => {}
-    }
-}
-
-fn rewrite_ref_value(value: &mut JsonValue, remap: &BTreeMap<Uid, Uid>) {
-    let JsonValue::String(raw) = value else {
-        return;
-    };
-    let Ok(old) = Uuid::parse_str(raw) else {
-        return;
-    };
-    if let Some(new) = remap.get(&old) {
-        *value = JsonValue::String(new.to_string());
     }
 }
 
@@ -2076,6 +1884,52 @@ rules:
         );
         assert_eq!(out.objects.len(), 1);
         assert_eq!(out.objects[0].uid, Uuid::from_u128(1));
+    }
+
+    #[test]
+    fn a_value_that_is_no_ref_leaves_the_map_as_it_was_rendered() {
+        let input: Inventory = serde_json::from_value(json!({
+            "schema": { "types": { "dcim.site": {
+                "key": ["slug"],
+                "fields": { "slug": { "type": "slug" }, "weight": { "type": "float" } }
+            } } },
+            "objects": [{
+                "uid": Uuid::from_u128(1).to_string(),
+                "type": "dcim.site",
+                "fields": { "slug": "fra1", "weight": 3 }
+            }]
+        }))
+        .unwrap();
+        let out = compile_map(
+            &input,
+            &spec(
+                r#"
+schema:
+  types:
+    loc.site:
+      key: [name]
+      fields:
+        name: { type: string }
+        label: { type: string }
+        weight: { type: float }
+rules:
+  - name: sites
+    match: "dcim.site[fields.weight=3]"
+    emit:
+      type: loc.site
+      fields:
+        name: "${fields.slug}"
+        label: "w-${fields.weight}"
+        weight: "${fields.weight}"
+"#,
+            ),
+        )
+        .unwrap();
+        // the target type reads the weight as 3.0; the file keeps the 3.
+        assert_eq!(
+            serde_json::to_string(&out.objects[0].fields).unwrap(),
+            r#"{"label":"w-3","name":"fra1","weight":3}"#
+        );
     }
 
     #[test]
@@ -3624,7 +3478,7 @@ objects:
         .unwrap_err();
         let message = format!("{err:#}");
         assert!(
-            message.contains("invalid uid expression in fields.manufacturer"),
+            message.contains("invalid uid expression in dcim.device_type.manufacturer"),
             "{message}"
         );
         assert!(message.contains("stabel"), "{message}");
