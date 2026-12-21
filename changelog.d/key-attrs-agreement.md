@@ -1,1 +1,0 @@
-- **breaking** validate: an object whose attrs repeat a key field with another value than the key holds is refused

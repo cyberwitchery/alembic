@@ -1,9 +1,22 @@
 //! the converted tree: an inventory's objects joined with its schema, so each
 //! value is held as its field's type reads it.
+//!
+//! a tree is generic over what a ref holds: a [`Uid`] in the tree the engine
+//! works on, a [`BackendId`] in what a read returns. serialized, every value
+//! says what it is, so a plan file or an adapter message is read without a
+//! schema.
 
-use crate::ir::{FieldSchema, Inventory, SourceLocation, TypeName, TypeSchema, Uid};
+use crate::ir::{
+    BackendId, FieldType, Inventory, JsonMap, Schema, SourceLocation, TypeName, TypeSchema, Uid,
+};
 use crate::validation::{self, ValidationReport};
+use serde::de::{self, MapAccess, Visitor};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 /// an integer a json number can hold: `i64::MIN..=u64::MAX`.
@@ -13,6 +26,29 @@ pub struct Int(i128);
 impl Int {
     pub fn get(self) -> i128 {
         self.0
+    }
+
+    /// the integer `number` holds; a float counts when it has no fraction.
+    pub fn from_number(number: &serde_json::Number) -> Option<Self> {
+        if let Some(value) = number.as_u64() {
+            return Some(Self::from(value));
+        }
+        if let Some(value) = number.as_i64() {
+            return Some(Self::from(value));
+        }
+        let float = number.as_f64()?;
+        let whole = float.is_finite() && float.fract() == 0.0;
+        // `u64::MAX as f64` rounds up to 2^64, the first value past the range.
+        let fits = float >= i64::MIN as f64 && float < u64::MAX as f64;
+        (whole && fits).then_some(Self(float as i128))
+    }
+
+    fn to_number(self) -> serde_json::Number {
+        match u64::try_from(self.0) {
+            Ok(value) => value.into(),
+            // the range starts at `i64::MIN`, so what is not a `u64` is an `i64`.
+            Err(_) => (self.0 as i64).into(),
+        }
     }
 }
 
@@ -28,16 +64,54 @@ impl From<u64> for Int {
     }
 }
 
-/// a reference to another object, by the type its field targets and the uid.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Ref {
+impl fmt::Display for Int {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// what a ref holds to name its target: a uid, or a backend's own id.
+pub trait RefId: Clone + PartialEq + fmt::Debug {
+    /// the id as a plain tree spells it.
+    fn to_json(&self) -> serde_json::Value;
+}
+
+impl RefId for Uid {
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::Value::String(self.to_string())
+    }
+}
+
+impl RefId for BackendId {
+    fn to_json(&self) -> serde_json::Value {
+        match self {
+            BackendId::Int(id) => serde_json::Value::Number((*id).into()),
+            BackendId::String(id) => serde_json::Value::String(id.clone()),
+        }
+    }
+}
+
+/// a reference to another object: the type its field targets, and the id.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ref<I = Uid> {
+    #[serde(rename = "type")]
     pub target: TypeName,
-    pub uid: Uid,
+    pub id: I,
+}
+
+impl<I> Ref<I> {
+    pub fn new(target: impl Into<String>, id: I) -> Self {
+        Self {
+            target: TypeName::new(target),
+            id,
+        }
+    }
 }
 
 /// a field value as its type reads it.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Value {
+pub enum Value<I = Uid> {
     /// the null a `nullable` field holds.
     Null,
     Bool(bool),
@@ -46,34 +120,382 @@ pub enum Value {
     /// a value of any type checked as text: `string`, `text`, `enum`, `slug`,
     /// `uuid`, the network types and the rfc 3339 ones.
     Str(String),
-    /// a `json` field's value, as written.
+    /// a `json` field's value, as written. a read also holds here what a
+    /// backend returned that its field's type cannot read.
     Json(serde_json::Value),
     /// a `list`, or a `list_ref` as a list of refs.
-    List(Vec<Value>),
-    Map(BTreeMap<String, Value>),
-    Ref(Ref),
+    List(Vec<Value<I>>),
+    Map(BTreeMap<String, Value<I>>),
+    Ref(Ref<I>),
 }
 
-/// a schema type as objects are joined against it: one field map, and the
-/// names of the fields that form the key.
-#[derive(Debug, Clone, PartialEq)]
+/// a json number is never nan, so equality is total.
+impl<I: Eq> Eq for Value<I> {}
+
+impl<I: Hash> Hash for Value<I> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Value::Null => {}
+            Value::Bool(value) => value.hash(state),
+            Value::Int(value) => value.hash(state),
+            // `0.0 == -0.0`, so both hash as one.
+            Value::Float(value) => (value + 0.0).to_bits().hash(state),
+            Value::Str(value) => value.hash(state),
+            Value::Json(value) => value.hash(state),
+            Value::List(items) => items.hash(state),
+            Value::Map(entries) => entries.hash(state),
+            Value::Ref(reference) => reference.hash(state),
+        }
+    }
+}
+
+impl<I> Value<I> {
+    pub fn str(value: impl Into<String>) -> Self {
+        Value::Str(value.into())
+    }
+
+    pub fn int(value: i64) -> Self {
+        Value::Int(Int::from(value))
+    }
+
+    pub fn is_null(&self) -> bool {
+        matches!(self, Value::Null)
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Value::Str(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    pub fn as_int(&self) -> Option<i128> {
+        match self {
+            Value::Int(value) => Some(value.get()),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Value::Float(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    pub fn as_list(&self) -> Option<&[Value<I>]> {
+        match self {
+            Value::List(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    pub fn as_map(&self) -> Option<&BTreeMap<String, Value<I>>> {
+        match self {
+            Value::Map(entries) => Some(entries),
+            _ => None,
+        }
+    }
+
+    pub fn as_ref(&self) -> Option<&Ref<I>> {
+        match self {
+            Value::Ref(reference) => Some(reference),
+            _ => None,
+        }
+    }
+
+    /// visit every ref the value holds, through lists and maps.
+    pub fn for_each_ref<'a>(&'a self, visit: &mut impl FnMut(&'a Ref<I>)) {
+        match self {
+            Value::Ref(reference) => visit(reference),
+            Value::List(items) => items.iter().for_each(|item| item.for_each_ref(visit)),
+            Value::Map(entries) => entries.values().for_each(|item| item.for_each_ref(visit)),
+            Value::Null
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Str(_)
+            | Value::Json(_) => {}
+        }
+    }
+
+    /// the same value with every ref replaced by what `map` returns for it.
+    pub fn try_map_refs<J, E>(
+        self,
+        map: &mut impl FnMut(Ref<I>) -> Result<Value<J>, E>,
+    ) -> Result<Value<J>, E> {
+        Ok(match self {
+            Value::Ref(reference) => map(reference)?,
+            Value::List(items) => Value::List(
+                items
+                    .into_iter()
+                    .map(|item| item.try_map_refs(map))
+                    .collect::<Result<_, _>>()?,
+            ),
+            Value::Map(entries) => Value::Map(
+                entries
+                    .into_iter()
+                    .map(|(name, item)| Ok((name, item.try_map_refs(map)?)))
+                    .collect::<Result<_, _>>()?,
+            ),
+            Value::Null => Value::Null,
+            Value::Bool(value) => Value::Bool(value),
+            Value::Int(value) => Value::Int(value),
+            Value::Float(value) => Value::Float(value),
+            Value::Str(value) => Value::Str(value),
+            Value::Json(value) => Value::Json(value),
+        })
+    }
+
+    /// [`Value::try_map_refs`] for a `map` that cannot fail.
+    pub fn map_refs<J>(self, map: &mut impl FnMut(Ref<I>) -> Value<J>) -> Value<J> {
+        let mapped: Result<_, std::convert::Infallible> =
+            self.try_map_refs(&mut |reference| Ok(map(reference)));
+        match mapped {
+            Ok(value) => value,
+            Err(never) => match never {},
+        }
+    }
+}
+
+impl<I: RefId> Value<I> {
+    /// the value as a plain tree spells it: what an inventory file holds, and
+    /// what a backend is sent. a ref is its bare id.
+    pub fn to_json(&self) -> serde_json::Value {
+        match self {
+            Value::Null => serde_json::Value::Null,
+            Value::Bool(value) => serde_json::Value::Bool(*value),
+            Value::Int(value) => serde_json::Value::Number(value.to_number()),
+            Value::Float(value) => serde_json::Number::from_f64(*value)
+                .map_or(serde_json::Value::Null, serde_json::Value::Number),
+            Value::Str(value) => serde_json::Value::String(value.clone()),
+            Value::Json(value) => value.clone(),
+            Value::List(items) => {
+                serde_json::Value::Array(items.iter().map(Value::to_json).collect())
+            }
+            Value::Map(entries) => serde_json::Value::Object(
+                entries
+                    .iter()
+                    .map(|(name, item)| (name.clone(), item.to_json()))
+                    .collect(),
+            ),
+            Value::Ref(reference) => reference.id.to_json(),
+        }
+    }
+}
+
+/// a value prints as its plain form, as json.
+impl<I: RefId> fmt::Display for Value<I> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.to_json())
+    }
+}
+
+impl<I: Serialize> Serialize for Value<I> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.is_null() {
+            return serializer.serialize_unit();
+        }
+        let mut map = serializer.serialize_map(Some(1))?;
+        match self {
+            Value::Null => {}
+            Value::Bool(value) => map.serialize_entry("bool", value)?,
+            Value::Int(value) => map.serialize_entry("int", &value.to_number())?,
+            Value::Float(value) => map.serialize_entry("float", value)?,
+            Value::Str(value) => map.serialize_entry("str", value)?,
+            Value::Json(value) => map.serialize_entry("json", value)?,
+            Value::List(items) => map.serialize_entry("list", items)?,
+            Value::Map(entries) => map.serialize_entry("map", entries)?,
+            Value::Ref(reference) => map.serialize_entry("ref", reference)?,
+        }
+        map.end()
+    }
+}
+
+const VALUE_TAGS: [&str; 8] = ["bool", "int", "float", "str", "json", "list", "map", "ref"];
+
+impl<'de, I: Deserialize<'de>> Deserialize<'de> for Value<I> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ValueVisitor<I>(PhantomData<I>);
+
+        impl<'de, I: Deserialize<'de>> Visitor<'de> for ValueVisitor<I> {
+            type Value = Value<I>;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("null, or a map of one value tag to its value")
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(Value::Null)
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(Value::Null)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let Some(tag) = map.next_key::<String>()? else {
+                    return Err(de::Error::custom("a value needs its tag"));
+                };
+                let value =
+                    match tag.as_str() {
+                        "bool" => Value::Bool(map.next_value()?),
+                        "int" => {
+                            let number: serde_json::Number = map.next_value()?;
+                            Value::Int(Int::from_number(&number).ok_or_else(|| {
+                                de::Error::custom(format!("{number} is not an integer"))
+                            })?)
+                        }
+                        // read through a number, which a buffered document still holds
+                        // whole when serde_json keeps arbitrary precision.
+                        "float" => {
+                            let number: serde_json::Number = map.next_value()?;
+                            Value::Float(number.as_f64().ok_or_else(|| {
+                                de::Error::custom(format!("{number} is not a float"))
+                            })?)
+                        }
+                        "str" => Value::Str(map.next_value()?),
+                        "json" => Value::Json(map.next_value()?),
+                        "list" => Value::List(map.next_value()?),
+                        "map" => Value::Map(map.next_value()?),
+                        "ref" => Value::Ref(map.next_value()?),
+                        other => return Err(de::Error::unknown_field(other, &VALUE_TAGS)),
+                    };
+                if let Some(extra) = map.next_key::<String>()? {
+                    return Err(de::Error::custom(format!(
+                        "a value holds one tag, found `{tag}` and `{extra}`"
+                    )));
+                }
+                Ok(value)
+            }
+        }
+
+        deserializer.deserialize_any(ValueVisitor(PhantomData))
+    }
+}
+
+/// an object's fields by name, key fields included.
+pub type Fields<I = Uid> = BTreeMap<String, Value<I>>;
+
+/// the fields as a plain tree spells them.
+pub fn fields_to_json<I: RefId>(fields: &Fields<I>) -> JsonMap {
+    JsonMap(
+        fields
+            .iter()
+            .map(|(name, value)| (name.clone(), value.to_json()))
+            .collect(),
+    )
+}
+
+/// what a node knows of its type: the name, and which fields form the key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Type {
     pub name: TypeName,
-    /// key field names, sorted.
+    /// key field names, in schema order.
     pub key: Vec<String>,
-    /// every declared field, key fields included.
-    pub fields: BTreeMap<String, FieldSchema>,
 }
 
 impl Type {
-    pub(crate) fn new(name: &str, schema: &TypeSchema) -> Self {
-        let mut fields = schema.fields.clone();
-        fields.extend(schema.key.clone());
+    pub fn new(name: impl Into<String>, key: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self {
             name: TypeName::new(name),
-            key: schema.key.keys().cloned().collect(),
-            fields,
+            key: key.into_iter().map(Into::into).collect(),
         }
+    }
+
+    /// the type `schema` declares under `name`.
+    pub fn of(name: &str, schema: &TypeSchema) -> Arc<Self> {
+        Arc::new(Self {
+            name: TypeName::new(name),
+            key: schema.key.clone(),
+        })
+    }
+
+    /// the key `fields` hold for this type.
+    pub fn key_of(&self, fields: &Fields) -> Key {
+        Key(self
+            .key
+            .iter()
+            .filter_map(|name| Some((name.clone(), fields.get(name)?.clone())))
+            .collect())
+    }
+}
+
+/// every type `schema` declares, by name.
+pub fn types(schema: &Schema) -> BTreeMap<String, Arc<Type>> {
+    schema
+        .types
+        .iter()
+        .map(|(name, type_schema)| (name.clone(), Type::of(name, type_schema)))
+        .collect()
+}
+
+/// the key fields of one object with their values: what identifies it among
+/// the objects of its type.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Key(pub Fields);
+
+impl Key {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn get(&self, field: &str) -> Option<&Value> {
+        self.0.get(field)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &Value)> {
+        self.0.iter()
+    }
+}
+
+impl From<Fields> for Key {
+    fn from(fields: Fields) -> Self {
+        Self(fields)
+    }
+}
+
+impl Key {
+    /// the key of an authored object of `type_schema`, or `None` while a key
+    /// field is missing or undeclared. each key field is read as its type
+    /// reads it, so `3` and `3.0` in a float key are one key.
+    pub fn read(type_schema: &TypeSchema, fields: &JsonMap) -> Option<Self> {
+        let key: Option<Fields> = type_schema
+            .key
+            .iter()
+            .map(|name| {
+                let raw = fields.get(name)?;
+                let field = type_schema.fields.get(name)?;
+                Some((name.clone(), read_value(&field.r#type, raw, &uid_from_json)))
+            })
+            .collect();
+        key.filter(|key| !key.is_empty()).map(Key)
+    }
+}
+
+/// the uid an authored ref holds.
+pub fn uid_from_json(raw: &serde_json::Value) -> Option<Uid> {
+    raw.as_str().and_then(|text| Uid::parse_str(text).ok())
+}
+
+/// a key prints as the plain json map of its fields, sorted by name. a uid
+/// derived from a key is derived from this.
+impl fmt::Display for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}",
+            serde_json::Value::Object(fields_to_json(&self.0).0.into_iter().collect())
+        )
     }
 }
 
@@ -83,23 +505,347 @@ pub struct Node {
     pub uid: Uid,
     pub ty: Arc<Type>,
     /// every field the object holds, key fields included.
-    pub fields: BTreeMap<String, Value>,
+    pub fields: Fields,
+    /// where the object was written, when it came from a file.
     pub source: Option<SourceLocation>,
 }
 
 impl Node {
-    /// the key fields and their values, in key order.
-    pub fn key(&self) -> impl Iterator<Item = (&str, &Value)> {
+    pub fn new(uid: Uid, ty: Arc<Type>, fields: Fields) -> Self {
+        Self {
+            uid,
+            ty,
+            fields,
+            source: None,
+        }
+    }
+
+    pub fn type_name(&self) -> &TypeName {
+        &self.ty.name
+    }
+
+    /// the key fields with their values.
+    pub fn key(&self) -> Key {
+        self.ty.key_of(&self.fields)
+    }
+
+    /// whether `field` is one of the key fields.
+    pub fn is_key(&self, field: &str) -> bool {
+        self.ty.key.iter().any(|name| name == field)
+    }
+
+    /// every uid the node's fields reference.
+    pub fn refs(&self) -> impl Iterator<Item = &Ref> {
+        let mut refs = Vec::new();
+        for value in self.fields.values() {
+            value.for_each_ref(&mut |reference| refs.push(reference));
+        }
+        refs.into_iter()
+    }
+
+    /// the object as an inventory file holds it.
+    pub fn to_object(&self) -> crate::ir::Object {
+        crate::ir::Object {
+            uid: self.uid,
+            type_name: self.ty.name.clone(),
+            fields: fields_to_json(&self.fields),
+            source: self.source.clone(),
+        }
+    }
+}
+
+/// where a node was written is not part of what it is.
+impl PartialEq for Node {
+    fn eq(&self, other: &Self) -> bool {
+        self.uid == other.uid && self.ty == other.ty && self.fields == other.fields
+    }
+}
+
+impl Eq for Node {}
+
+impl Hash for Node {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.uid.hash(state);
+        self.ty.hash(state);
+        self.fields.hash(state);
+    }
+}
+
+/// a node as it is written out: its type by name, beside the names of its key
+/// fields.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NodeRepr<F> {
+    uid: Uid,
+    #[serde(rename = "type")]
+    type_name: TypeName,
+    key: Vec<String>,
+    fields: F,
+}
+
+impl Serialize for Node {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        NodeRepr {
+            uid: self.uid,
+            type_name: self.ty.name.clone(),
+            key: self.ty.key.clone(),
+            fields: &self.fields,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Node {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let repr = NodeRepr::<Fields>::deserialize(deserializer)?;
+        Ok(Node {
+            uid: repr.uid,
+            ty: Arc::new(Type {
+                name: repr.type_name,
+                key: repr.key,
+            }),
+            fields: repr.fields,
+            source: None,
+        })
+    }
+}
+
+/// an object a backend holds, as a read returns it: its refs name backend ids,
+/// and it has no uid until the engine gives it one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Observed {
+    pub ty: Arc<Type>,
+    /// the backend's own id for the object, when it has one.
+    pub backend_id: Option<BackendId>,
+    pub fields: Fields<BackendId>,
+}
+
+impl Observed {
+    /// read what a backend returned for one object of `ty`, field by field as
+    /// `schema` types them. a field `schema` does not declare is kept as json.
+    pub fn read(
+        ty: &Arc<Type>,
+        schema: &TypeSchema,
+        backend_id: Option<BackendId>,
+        raw: &JsonMap,
+    ) -> Self {
+        Self::read_with(ty, schema, backend_id, raw, &|target, raw| {
+            backend_id_from_json(raw).map(|id| Ref::new(target, id))
+        })
+    }
+
+    /// [`Observed::read`] for a backend whose refs say more than an id:
+    /// `read_ref` gets the target the schema declares and the raw ref, and
+    /// answers with the ref it is.
+    pub fn read_with(
+        ty: &Arc<Type>,
+        schema: &TypeSchema,
+        backend_id: Option<BackendId>,
+        raw: &JsonMap,
+        read_ref: &impl Fn(&str, &serde_json::Value) -> Option<Ref<BackendId>>,
+    ) -> Self {
+        let fields = raw
+            .iter()
+            .map(|(name, value)| {
+                let read = match schema.fields.get(name) {
+                    Some(field) => read_value_with(&field.r#type, value, read_ref),
+                    None => read_value_with(&FieldType::Json, value, read_ref),
+                };
+                (name.clone(), read)
+            })
+            .collect();
+        Self {
+            ty: Arc::clone(ty),
+            backend_id,
+            fields,
+        }
+    }
+
+    /// the key fields with their values, refs still naming backend ids.
+    pub fn key(&self) -> Fields<BackendId> {
         self.ty
             .key
             .iter()
-            .filter_map(|field| Some((field.as_str(), self.fields.get(field)?)))
+            .filter_map(|name| Some((name.clone(), self.fields.get(name)?.clone())))
+            .collect()
+    }
+
+    pub fn type_name(&self) -> &TypeName {
+        &self.ty.name
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ObservedRepr<F> {
+    #[serde(rename = "type")]
+    type_name: TypeName,
+    /// left out by a reader that was handed the schema: whoever reads the
+    /// result back keys the object from it.
+    #[serde(default)]
+    key: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backend_id: Option<BackendId>,
+    fields: F,
+}
+
+impl Serialize for Observed {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ObservedRepr {
+            type_name: self.ty.name.clone(),
+            key: self.ty.key.clone(),
+            backend_id: self.backend_id.clone(),
+            fields: &self.fields,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Observed {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let repr = ObservedRepr::<Fields<BackendId>>::deserialize(deserializer)?;
+        Ok(Observed {
+            ty: Arc::new(Type {
+                name: repr.type_name,
+                key: repr.key,
+            }),
+            backend_id: repr.backend_id,
+            fields: repr.fields,
+        })
+    }
+}
+
+/// read one value a backend returned as `field_type` types it; a ref is the
+/// backend id of its target, bare or as the `id` of a nested object.
+pub fn observed_value(field_type: &FieldType, raw: &serde_json::Value) -> Value<BackendId> {
+    read_value(field_type, raw, &backend_id_from_json)
+}
+
+/// read `raw` as `field_type` types it, refusing nothing: a number written as
+/// text reads as the number, and what the type cannot read at all is kept as
+/// json, where it equals no typed value. `read_ref` reads the id out of one
+/// ref.
+pub fn read_value<I>(
+    field_type: &FieldType,
+    raw: &serde_json::Value,
+    read_ref: &impl Fn(&serde_json::Value) -> Option<I>,
+) -> Value<I> {
+    read_value_with(field_type, raw, &|target, raw| {
+        read_ref(raw).map(|id| Ref::new(target, id))
+    })
+}
+
+/// [`read_value`], with `read_ref` answering the whole ref from the target the
+/// type declares and the raw value.
+pub fn read_value_with<I>(
+    field_type: &FieldType,
+    raw: &serde_json::Value,
+    read_ref: &impl Fn(&str, &serde_json::Value) -> Option<Ref<I>>,
+) -> Value<I> {
+    use serde_json::Value as Raw;
+    if raw.is_null() {
+        return Value::Null;
+    }
+    let reference = |target: &str, raw: &Raw| read_ref(target, raw).map(Value::Ref);
+    let read = match field_type {
+        FieldType::Ref { target } => reference(target, raw),
+        FieldType::ListRef { target } => raw.as_array().and_then(|items| {
+            items
+                .iter()
+                .map(|item| reference(target, item))
+                .collect::<Option<Vec<_>>>()
+                .map(Value::List)
+        }),
+        FieldType::List { item } => raw.as_array().map(|items| {
+            Value::List(
+                items
+                    .iter()
+                    .map(|entry| read_value_with(item, entry, read_ref))
+                    .collect(),
+            )
+        }),
+        FieldType::Map { value } => raw.as_object().map(|entries| {
+            Value::Map(
+                entries
+                    .iter()
+                    .map(|(name, entry)| (name.clone(), read_value_with(value, entry, read_ref)))
+                    .collect(),
+            )
+        }),
+        FieldType::Int => match raw {
+            Raw::Number(number) => Int::from_number(number).map(Value::Int),
+            Raw::String(text) => text.trim().parse::<i128>().ok().and_then(|value| {
+                (i128::from(i64::MIN)..=i128::from(u64::MAX))
+                    .contains(&value)
+                    .then_some(Value::Int(Int(value)))
+            }),
+            _ => None,
+        },
+        FieldType::Float => match raw {
+            Raw::Number(number) => number.as_f64().map(Value::Float),
+            Raw::String(text) => text
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|value| value.is_finite())
+                .map(Value::Float),
+            _ => None,
+        },
+        FieldType::Bool => raw.as_bool().map(Value::Bool),
+        FieldType::Json => None,
+        FieldType::String
+        | FieldType::Text
+        | FieldType::Uuid
+        | FieldType::Date
+        | FieldType::Datetime
+        | FieldType::Time
+        | FieldType::IpAddress
+        | FieldType::Cidr
+        | FieldType::Prefix
+        | FieldType::Mac
+        | FieldType::Slug
+        | FieldType::Enum { .. } => raw.as_str().map(Value::str),
+    };
+    read.unwrap_or_else(|| Value::Json(raw.clone()))
+}
+
+/// the backend id a raw ref value names: a number, a string, or the `id` of a
+/// nested object.
+pub fn backend_id_from_json(raw: &serde_json::Value) -> Option<BackendId> {
+    match raw {
+        serde_json::Value::Number(number) => number.as_u64().map(BackendId::Int),
+        serde_json::Value::String(text) => Some(BackendId::String(text.clone())),
+        serde_json::Value::Object(map) => map.get("id").and_then(backend_id_from_json),
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Array(_) => None,
+    }
+}
+
+/// what an inventory asserts completeness over, per type: each named key field
+/// with the values it may hold, read as the field's type reads them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Scope(pub BTreeMap<String, BTreeMap<String, Vec<Value>>>);
+
+impl Scope {
+    /// whether an object of `type_name` holding `fields` falls inside the
+    /// scope. a type without an entry asserts nothing, an empty entry covers
+    /// the whole type, and an absent key field fails the match.
+    pub fn contains(&self, type_name: &str, fields: &Fields) -> bool {
+        let Some(entry) = self.0.get(type_name) else {
+            return false;
+        };
+        entry.iter().all(|(field, allowed)| {
+            fields
+                .get(field)
+                .is_some_and(|value| allowed.contains(value))
+        })
     }
 }
 
 /// an inventory that passed validation, joined with its schema.
 #[derive(Debug, Clone, Default)]
 pub struct Tree {
+    schema: Schema,
+    scope: Option<Scope>,
     types: BTreeMap<String, Arc<Type>>,
     nodes: Vec<Node>,
     by_uid: BTreeMap<Uid, usize>,
@@ -109,30 +855,46 @@ impl Tree {
     /// join `inventory`'s objects with its schema, or report what
     /// [`validate_inventory`](crate::validate_inventory) reports.
     pub fn join(inventory: &Inventory) -> Result<Self, ValidationReport> {
-        let (types, nodes, report) = validation::join(inventory);
-        if report.is_err() {
-            return Err(report);
+        let joined = validation::join(inventory);
+        if joined.report.is_err() {
+            return Err(joined.report);
         }
+        Ok(Self::from_parts(
+            inventory.schema.clone(),
+            joined.scope,
+            joined.nodes,
+        ))
+    }
+
+    /// a tree of nodes that were joined before, such as a plan's.
+    pub fn from_parts(schema: Schema, scope: Option<Scope>, nodes: Vec<Node>) -> Self {
         let by_uid = nodes
             .iter()
             .enumerate()
             .map(|(index, node)| (node.uid, index))
             .collect();
-        Ok(Self {
-            types,
+        Self {
+            types: types(&schema),
+            schema,
+            scope,
             nodes,
             by_uid,
-        })
+        }
+    }
+
+    /// the schema the objects were joined with.
+    pub fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    /// what the inventory asserts completeness over, if it says.
+    pub fn scope(&self) -> Option<&Scope> {
+        self.scope.as_ref()
     }
 
     /// the declared type named `name`.
     pub fn ty(&self, name: &str) -> Option<&Arc<Type>> {
         self.types.get(name)
-    }
-
-    /// every declared type, by name.
-    pub fn types(&self) -> impl Iterator<Item = &Arc<Type>> {
-        self.types.values()
     }
 
     /// the objects, in inventory order.
@@ -149,8 +911,9 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::validation::{validate_inventory, ValidationError};
+    use crate::validation::validate_inventory;
     use serde_json::json;
+    use std::collections::hash_map::DefaultHasher;
 
     const SITE: &str = "00000000-0000-0000-0000-000000000001";
     const DEVICE: &str = "00000000-0000-0000-0000-000000000002";
@@ -159,47 +922,83 @@ mod tests {
         Uid::parse_str(raw).unwrap()
     }
 
-    fn inventory(device_attrs: serde_json::Value) -> Inventory {
-        serde_json::from_value(json!({
-            "schema": { "types": {
-                "site": {
-                    "key": { "slug": { "type": "slug" } },
-                    "fields": { "slug": { "type": "slug" }, "name": { "type": "string" } }
-                },
-                "device": {
-                    "key": { "site": { "type": "ref", "target": "site" }, "name": { "type": "slug" } },
-                    "fields": {
-                        "mtu": { "type": "int" },
-                        "weight": { "type": "float" },
-                        "up": { "type": "bool" },
-                        "status": { "type": "enum", "values": ["active", "planned"] },
-                        "note": { "type": "text", "nullable": true },
-                        "tags": { "type": "list", "item": { "type": "string" } },
-                        "labels": { "type": "map", "value": { "type": "int" } },
-                        "sites": { "type": "list_ref", "target": "site" },
-                        "extra": { "type": "json" }
-                    }
+    fn schema() -> serde_json::Value {
+        json!({ "types": {
+            "site": {
+                "key": ["slug"],
+                "fields": { "slug": { "type": "slug" }, "name": { "type": "string" } }
+            },
+            "device": {
+                "key": ["site", "name"],
+                "fields": {
+                    "site": { "type": "ref", "target": "site" },
+                    "name": { "type": "slug" },
+                    "mtu": { "type": "int" },
+                    "weight": { "type": "float" },
+                    "up": { "type": "bool" },
+                    "status": { "type": "enum", "values": ["active", "planned"] },
+                    "note": { "type": "text", "nullable": true },
+                    "tags": { "type": "list", "item": { "type": "string" } },
+                    "labels": { "type": "map", "value": { "type": "int" } },
+                    "sites": { "type": "list_ref", "target": "site" },
+                    "extra": { "type": "json" }
                 }
-            } },
+            }
+        } })
+    }
+
+    /// a site and a device on it; `device` is merged over the device's key.
+    fn inventory(device: serde_json::Value) -> Inventory {
+        let mut fields = json!({ "site": SITE, "name": "leaf01" });
+        for (name, value) in device.as_object().unwrap() {
+            fields[name] = value.clone();
+        }
+        serde_json::from_value(json!({
+            "schema": schema(),
             "objects": [
-                { "uid": SITE, "type": "site",
-                  "key": { "slug": "fra1" }, "attrs": { "slug": "fra1", "name": "FRA1" } },
-                { "uid": DEVICE, "type": "device",
-                  "key": { "site": SITE, "name": "leaf01" }, "attrs": device_attrs }
+                { "uid": SITE, "type": "site", "fields": { "slug": "fra1", "name": "FRA1" } },
+                { "uid": DEVICE, "type": "device", "fields": fields }
             ]
         }))
         .unwrap()
     }
 
-    fn str(raw: &str) -> Value {
-        Value::Str(raw.to_string())
+    fn device_schema() -> TypeSchema {
+        serde_json::from_value(schema()["types"]["device"].clone()).unwrap()
     }
 
     fn site_ref() -> Value {
-        Value::Ref(Ref {
-            target: TypeName::new("site"),
-            uid: uid(SITE),
-        })
+        Value::Ref(Ref::new("site", uid(SITE)))
+    }
+
+    fn backend_ref(id: impl Into<BackendId>) -> Value<BackendId> {
+        Value::Ref(Ref::new("site", id.into()))
+    }
+
+    /// one of each kind of value, with `reference` bare, in a list and in a map.
+    fn every_value<I: Clone>(reference: Ref<I>) -> Vec<Value<I>> {
+        vec![
+            Value::Null,
+            Value::Bool(true),
+            Value::int(-3),
+            Value::Int(Int::from(u64::MAX)),
+            Value::Float(1.5),
+            Value::Float(2.0),
+            Value::str("eth0"),
+            Value::Json(json!({ "any": [1, "two", null] })),
+            Value::List(vec![Value::str("a"), Value::Ref(reference.clone())]),
+            Value::Map(BTreeMap::from([
+                ("rack".to_string(), Value::int(12)),
+                ("at".to_string(), Value::Ref(reference.clone())),
+            ])),
+            Value::Ref(reference),
+        ]
+    }
+
+    fn hash_of(value: &Value) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish()
     }
 
     #[test]
@@ -218,22 +1017,22 @@ mod tests {
         .unwrap();
 
         let device = tree.get(uid(DEVICE)).unwrap();
-        assert_eq!(device.ty.name.as_str(), "device");
+        assert_eq!(device.type_name().as_str(), "device");
         let expected = BTreeMap::from([
             ("site".to_string(), site_ref()),
-            ("name".to_string(), str("leaf01")),
-            ("mtu".to_string(), Value::Int(Int::from(1500_i64))),
+            ("name".to_string(), Value::str("leaf01")),
+            ("mtu".to_string(), Value::int(1500)),
             ("weight".to_string(), Value::Float(2.0)),
             ("up".to_string(), Value::Bool(true)),
-            ("status".to_string(), str("active")),
+            ("status".to_string(), Value::str("active")),
             ("note".to_string(), Value::Null),
-            ("tags".to_string(), Value::List(vec![str("a"), str("b")])),
+            (
+                "tags".to_string(),
+                Value::List(vec![Value::str("a"), Value::str("b")]),
+            ),
             (
                 "labels".to_string(),
-                Value::Map(BTreeMap::from([(
-                    "rack".to_string(),
-                    Value::Int(Int::from(12_i64)),
-                )])),
+                Value::Map(BTreeMap::from([("rack".to_string(), Value::int(12))])),
             ),
             ("sites".to_string(), Value::List(vec![site_ref()])),
             (
@@ -256,45 +1055,6 @@ mod tests {
         assert_eq!(Int::from(u64::MAX).get(), i128::from(u64::MAX));
     }
 
-    // a key field lives in the one field map, whether attrs repeats it or not.
-    #[test]
-    fn join_holds_a_key_field_once() {
-        let tree = Tree::join(&inventory(json!({}))).unwrap();
-
-        let site = tree.get(uid(SITE)).unwrap();
-        assert_eq!(site.ty.key, ["slug"]);
-        assert_eq!(
-            site.fields,
-            BTreeMap::from([
-                ("slug".to_string(), str("fra1")),
-                ("name".to_string(), str("FRA1")),
-            ])
-        );
-
-        let device = tree.get(uid(DEVICE)).unwrap();
-        let key: Vec<_> = device.key().collect();
-        assert_eq!(key, [("name", &str("leaf01")), ("site", &site_ref())]);
-        assert!(device.ty.fields.contains_key("site"));
-    }
-
-    #[test]
-    fn join_refuses_an_attrs_copy_that_differs_from_the_key() {
-        let mut inventory = inventory(json!({}));
-        inventory.objects[0]
-            .attrs
-            .insert("slug".to_string(), json!("muc1"));
-
-        let report = Tree::join(&inventory).unwrap_err();
-        assert_eq!(
-            report.errors,
-            [ValidationError::InvalidValue {
-                field: "site.slug".to_string(),
-                expected: "the key's \"fra1\"".to_string(),
-                actual: "\"muc1\"".to_string(),
-            }]
-        );
-    }
-
     #[test]
     fn join_fails_with_the_report_validation_gives() {
         let inventory = inventory(json!({ "mtu": "1500", "sites": [DEVICE], "bogus": 1 }));
@@ -308,13 +1068,697 @@ mod tests {
     fn a_ref_names_a_node_of_its_target_type() {
         let tree = Tree::join(&inventory(json!({}))).unwrap();
         let device = tree.get(uid(DEVICE)).unwrap();
-        let Some(Value::Ref(site)) = device.fields.get("site") else {
-            panic!("site is not a ref");
-        };
-        let target = tree.get(site.uid).unwrap();
+        let site = device.fields["site"].as_ref().unwrap();
+        let target = tree.get(site.id).unwrap();
         assert_eq!(target.ty.name, site.target);
-        assert!(Arc::ptr_eq(&target.ty, tree.ty("site").unwrap()));
+        assert_eq!(&target.ty, tree.ty("site").unwrap());
         assert_eq!(tree.nodes().len(), 2);
-        assert_eq!(tree.types().count(), 2);
+        assert_eq!(tree.schema().types.len(), 2);
+    }
+
+    #[test]
+    fn a_node_names_its_key_fields_among_its_fields() {
+        let tree = Tree::join(&inventory(json!({ "mtu": 1500 }))).unwrap();
+        let device = tree.get(uid(DEVICE)).unwrap();
+        assert_eq!(device.ty.key, ["site", "name"]);
+        assert!(device.is_key("site") && !device.is_key("mtu"));
+        assert_eq!(
+            device.key(),
+            Key(BTreeMap::from([
+                ("site".to_string(), site_ref()),
+                ("name".to_string(), Value::str("leaf01")),
+            ]))
+        );
+    }
+
+    #[test]
+    fn a_key_prints_as_sorted_plain_json() {
+        let tree = Tree::join(&inventory(json!({}))).unwrap();
+        let key = tree.get(uid(DEVICE)).unwrap().key();
+        assert_eq!(
+            key.to_string(),
+            format!(r#"{{"name":"leaf01","site":"{SITE}"}}"#)
+        );
+    }
+
+    // a lossy float would collapse `u64::MAX` and `u64::MAX - 1` onto one key,
+    // and so onto one derived uid.
+    #[test]
+    fn a_key_prints_a_large_int_exactly() {
+        for (id, expected) in [
+            (u64::MAX, r#"{"id":18446744073709551615}"#),
+            (u64::MAX - 1, r#"{"id":18446744073709551614}"#),
+        ] {
+            let key = Key(BTreeMap::from([(
+                "id".to_string(),
+                Value::Int(Int::from(id)),
+            )]));
+            assert_eq!(key.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn key_of_leaves_out_a_key_field_the_object_lacks() {
+        let ty = Type::new("device", ["site", "name"]);
+        let fields = BTreeMap::from([
+            ("name".to_string(), Value::str("leaf01")),
+            ("mtu".to_string(), Value::int(1500)),
+        ]);
+        let key = ty.key_of(&fields);
+        assert_eq!(key.to_string(), r#"{"name":"leaf01"}"#);
+        assert!(key.get("site").is_none() && !key.is_empty());
+    }
+
+    #[test]
+    fn a_node_lists_every_ref_it_holds() {
+        let tree = Tree::join(&inventory(json!({ "sites": [SITE, SITE] }))).unwrap();
+        let device = tree.get(uid(DEVICE)).unwrap();
+        let refs: Vec<_> = device.refs().collect();
+        assert_eq!(refs, vec![&Ref::new("site", uid(SITE)); 3]);
+        assert_eq!(tree.get(uid(SITE)).unwrap().refs().count(), 0);
+    }
+
+    #[test]
+    fn a_node_writes_back_as_the_object_it_was_joined_from() {
+        let inventory = inventory(json!({
+            "mtu": 1500,
+            "weight": 2.5,
+            "note": null,
+            "tags": ["a"],
+            "labels": { "rack": 12 },
+            "sites": [SITE],
+            "extra": { "any": [1, "two"] }
+        }));
+        let tree = Tree::join(&inventory).unwrap();
+        let objects: Vec<_> = tree.nodes().iter().map(Node::to_object).collect();
+        assert_eq!(objects, inventory.objects);
+    }
+
+    #[test]
+    fn from_parts_indexes_nodes_joined_before() {
+        let joined = Tree::join(&inventory(json!({}))).unwrap();
+        let tree = Tree::from_parts(joined.schema().clone(), None, joined.nodes().to_vec());
+        assert_eq!(tree.get(uid(DEVICE)), joined.get(uid(DEVICE)));
+        assert_eq!(tree.ty("device").unwrap().key, ["site", "name"]);
+        assert!(tree.scope().is_none() && tree.ty("rack").is_none());
+    }
+
+    #[test]
+    fn types_names_each_declared_type_and_its_key() {
+        let schema: Schema = serde_json::from_value(schema()).unwrap();
+        let types = types(&schema);
+        assert_eq!(*types["site"], Type::new("site", ["slug"]));
+        assert_eq!(*types["device"], Type::new("device", ["site", "name"]));
+    }
+
+    #[test]
+    fn every_value_round_trips_tagged() {
+        for value in every_value(Ref::new("site", uid(SITE))) {
+            let wire = serde_json::to_string(&value).unwrap();
+            let back: Value = serde_json::from_str(&wire).unwrap();
+            assert_eq!(back, value, "{wire}");
+            let through: Value =
+                serde_json::from_value(serde_json::to_value(&value).unwrap()).unwrap();
+            assert_eq!(through, value, "{wire}");
+        }
+    }
+
+    #[test]
+    fn a_value_is_written_under_the_tag_of_its_kind() {
+        let wire: Vec<_> = every_value(Ref::new("site", uid(SITE)))
+            .iter()
+            .map(|value| serde_json::to_value(value).unwrap())
+            .collect();
+        assert_eq!(
+            serde_json::Value::Array(wire),
+            json!([
+                null,
+                { "bool": true },
+                { "int": -3 },
+                { "int": u64::MAX },
+                { "float": 1.5 },
+                { "float": 2.0 },
+                { "str": "eth0" },
+                { "json": { "any": [1, "two", null] } },
+                { "list": [{ "str": "a" }, { "ref": { "type": "site", "id": SITE } }] },
+                { "map": {
+                    "at": { "ref": { "type": "site", "id": SITE } },
+                    "rack": { "int": 12 }
+                } },
+                { "ref": { "type": "site", "id": SITE } }
+            ])
+        );
+    }
+
+    #[test]
+    fn a_float_keeps_its_kind_when_it_holds_a_whole_number() {
+        let wire = serde_json::to_string(&Value::<Uid>::Float(2.0)).unwrap();
+        assert_eq!(wire, r#"{"float":2.0}"#);
+        assert_eq!(
+            serde_json::from_str::<Value>(r#"{"float":2}"#).unwrap(),
+            Value::Float(2.0)
+        );
+        assert_ne!(Value::<Uid>::Float(2.0), Value::int(2));
+    }
+
+    #[test]
+    fn a_value_with_two_tags_is_refused() {
+        let err = serde_json::from_str::<Value>(r#"{"str":"a","int":1}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("a value holds one tag, found `str` and `int`"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_value_with_an_unknown_tag_is_refused() {
+        let err = serde_json::from_str::<Value>(r#"{"uid":"x"}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown field `uid`"), "{err}");
+        assert!(err.contains("`ref`"), "{err}");
+    }
+
+    #[test]
+    fn a_value_without_a_tag_is_refused() {
+        for bare in [r#""eth0""#, "true", "{}", "[]"] {
+            assert!(serde_json::from_str::<Value>(bare).is_err(), "{bare}");
+        }
+    }
+
+    #[test]
+    fn an_int_tag_refuses_a_fraction() {
+        let err = serde_json::from_str::<Value>(r#"{"int":1.5}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("1.5 is not an integer"), "{err}");
+    }
+
+    #[test]
+    fn a_ref_refuses_a_field_it_does_not_have() {
+        let wire = json!({ "ref": { "type": "site", "id": SITE, "uid": SITE } });
+        let err = serde_json::from_value::<Value>(wire)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown field `uid`"), "{err}");
+    }
+
+    #[test]
+    fn a_node_round_trips_with_its_type_and_key_names() {
+        let tree = Tree::join(&inventory(json!({ "mtu": 1500, "sites": [SITE] }))).unwrap();
+        let mut device = tree.get(uid(DEVICE)).unwrap().clone();
+        device.source = Some(SourceLocation::file_line("inventory.yaml", 7));
+
+        let wire = serde_json::to_value(&device).unwrap();
+        assert_eq!(
+            wire,
+            json!({
+                "uid": DEVICE,
+                "type": "device",
+                "key": ["site", "name"],
+                "fields": {
+                    "site": { "ref": { "type": "site", "id": SITE } },
+                    "name": { "str": "leaf01" },
+                    "mtu": { "int": 1500 },
+                    "sites": { "list": [{ "ref": { "type": "site", "id": SITE } }] }
+                }
+            })
+        );
+        let back: Node = serde_json::from_value(wire).unwrap();
+        assert_eq!(back, device);
+        assert!(back.source.is_none());
+    }
+
+    #[test]
+    fn where_a_node_was_written_is_not_part_of_what_it_is() {
+        let tree = Tree::join(&inventory(json!({}))).unwrap();
+        let site = tree.get(uid(SITE)).unwrap();
+        let mut moved = site.clone();
+        moved.source = Some(SourceLocation::file("other.yaml"));
+        assert_eq!(&moved, site);
+        let mut renamed = site.clone();
+        renamed
+            .fields
+            .insert("name".to_string(), Value::str("FRA2"));
+        assert_ne!(&renamed, site);
+    }
+
+    #[test]
+    fn an_observed_object_round_trips_with_backend_id_refs() {
+        let observed = Observed {
+            ty: Type::of("device", &device_schema()),
+            backend_id: Some(BackendId::Int(42)),
+            fields: BTreeMap::from([
+                ("site".to_string(), backend_ref(7)),
+                (
+                    "sites".to_string(),
+                    Value::List(vec![backend_ref("site:fra1".to_string())]),
+                ),
+                ("name".to_string(), Value::str("leaf01")),
+            ]),
+        };
+        let wire = serde_json::to_value(&observed).unwrap();
+        assert_eq!(
+            wire,
+            json!({
+                "type": "device",
+                "key": ["site", "name"],
+                "backend_id": 42,
+                "fields": {
+                    "site": { "ref": { "type": "site", "id": 7 } },
+                    "sites": { "list": [{ "ref": { "type": "site", "id": "site:fra1" } }] },
+                    "name": { "str": "leaf01" }
+                }
+            })
+        );
+        let back: Observed = serde_json::from_value(wire).unwrap();
+        assert_eq!(back, observed);
+        assert_eq!(back.type_name().as_str(), "device");
+    }
+
+    #[test]
+    fn an_observed_object_without_a_backend_id_writes_none() {
+        let observed = Observed {
+            ty: Type::of("device", &device_schema()),
+            backend_id: None,
+            fields: BTreeMap::new(),
+        };
+        let wire = serde_json::to_value(&observed).unwrap();
+        assert!(wire.get("backend_id").is_none(), "{wire}");
+        assert_eq!(serde_json::from_value::<Observed>(wire).unwrap(), observed);
+    }
+
+    #[test]
+    fn to_json_writes_the_plain_tree() {
+        let plain: Vec<_> = every_value(Ref::new("site", uid(SITE)))
+            .iter()
+            .map(Value::to_json)
+            .collect();
+        assert_eq!(
+            serde_json::Value::Array(plain),
+            json!([
+                null,
+                true,
+                -3,
+                u64::MAX,
+                1.5,
+                2.0,
+                "eth0",
+                { "any": [1, "two", null] },
+                ["a", SITE],
+                { "at": SITE, "rack": 12 },
+                SITE
+            ])
+        );
+    }
+
+    #[test]
+    fn to_json_writes_a_backend_id_ref_as_the_bare_id() {
+        assert_eq!(backend_ref(7).to_json(), json!(7));
+        assert_eq!(
+            backend_ref("site:fra1".to_string()).to_json(),
+            json!("site:fra1")
+        );
+    }
+
+    #[test]
+    fn a_value_prints_as_its_plain_json() {
+        assert_eq!(Value::<Uid>::str("eth0").to_string(), r#""eth0""#);
+        assert_eq!(Value::<Uid>::int(1500).to_string(), "1500");
+        assert_eq!(site_ref().to_string(), format!(r#""{SITE}""#));
+        assert_eq!(
+            Value::<Uid>::List(vec![Value::str("a")]).to_string(),
+            r#"["a"]"#
+        );
+    }
+
+    #[test]
+    fn fields_to_json_writes_each_field_plain() {
+        let fields = BTreeMap::from([
+            ("site".to_string(), site_ref()),
+            ("mtu".to_string(), Value::int(1500)),
+        ]);
+        assert_eq!(
+            serde_json::to_value(fields_to_json(&fields)).unwrap(),
+            json!({ "site": SITE, "mtu": 1500 })
+        );
+    }
+
+    /// refs to backend ids 7 and 8, bare, in a list and in a map.
+    fn nested_backend_refs() -> Value<BackendId> {
+        Value::Map(BTreeMap::from([
+            (
+                "peers".to_string(),
+                Value::List(vec![backend_ref(7), Value::str("kept")]),
+            ),
+            ("home".to_string(), backend_ref(8)),
+        ]))
+    }
+
+    #[test]
+    fn map_refs_swaps_every_ref_and_keeps_the_rest() {
+        let lifted: Value =
+            nested_backend_refs().map_refs(&mut |reference: Ref<BackendId>| match reference.id {
+                BackendId::Int(7) => site_ref(),
+                other => Value::Json(json!({ "backend_id": other })),
+            });
+        assert_eq!(
+            lifted,
+            Value::Map(BTreeMap::from([
+                (
+                    "peers".to_string(),
+                    Value::List(vec![site_ref(), Value::str("kept")]),
+                ),
+                ("home".to_string(), Value::Json(json!({ "backend_id": 8 }))),
+            ]))
+        );
+    }
+
+    #[test]
+    fn try_map_refs_fails_with_the_first_ref_its_map_refuses() {
+        let lifted: Result<Value, BackendId> = nested_backend_refs().try_map_refs(
+            &mut |reference: Ref<BackendId>| match reference.id {
+                BackendId::Int(7) => Ok(site_ref()),
+                other => Err(other),
+            },
+        );
+        assert_eq!(lifted, Err(BackendId::Int(8)));
+    }
+
+    #[test]
+    fn for_each_ref_visits_refs_under_lists_and_maps() {
+        let value = Value::List(vec![
+            backend_ref(1),
+            Value::Map(BTreeMap::from([("at".to_string(), backend_ref(2))])),
+            Value::Json(json!({ "id": 3 })),
+        ]);
+        let mut ids = Vec::new();
+        value.for_each_ref(&mut |reference| ids.push(reference.id.clone()));
+        assert_eq!(ids, [BackendId::Int(1), BackendId::Int(2)]);
+    }
+
+    #[test]
+    fn observed_value_reads_a_number_however_the_backend_spells_it() {
+        // (type, what the backend returned, what it reads as)
+        let cases = [
+            (FieldType::Int, json!(3), Value::int(3)),
+            (FieldType::Int, json!(3.0), Value::int(3)),
+            (FieldType::Int, json!("3"), Value::int(3)),
+            (FieldType::Int, json!(" -7 "), Value::int(-7)),
+            (
+                FieldType::Int,
+                json!(u64::MAX),
+                Value::Int(Int::from(u64::MAX)),
+            ),
+            (FieldType::Float, json!(2), Value::Float(2.0)),
+            (FieldType::Float, json!("1.5"), Value::Float(1.5)),
+            (FieldType::Bool, json!(false), Value::Bool(false)),
+            (FieldType::Slug, json!("fra1"), Value::str("fra1")),
+            (FieldType::Json, json!("fra1"), Value::Json(json!("fra1"))),
+            (FieldType::String, json!(null), Value::Null),
+            (FieldType::Json, json!(null), Value::Null),
+        ];
+        for (field_type, raw, expected) in cases {
+            assert_eq!(
+                observed_value(&field_type, &raw),
+                expected,
+                "{field_type:?}: {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn observed_value_keeps_what_its_type_cannot_read_as_json() {
+        let cases = [
+            (FieldType::Int, json!("abc")),
+            (FieldType::Int, json!(1.5)),
+            (FieldType::Int, json!("18446744073709551616")),
+            (FieldType::Int, json!(true)),
+            (FieldType::Float, json!("nan")),
+            (FieldType::Bool, json!("true")),
+            (FieldType::String, json!(5)),
+            (
+                FieldType::List {
+                    item: Box::new(FieldType::Int),
+                },
+                json!("1,2"),
+            ),
+            (
+                FieldType::Map {
+                    value: Box::new(FieldType::Int),
+                },
+                json!([1]),
+            ),
+            (
+                FieldType::Ref {
+                    target: "site".to_string(),
+                },
+                json!(-1),
+            ),
+            (
+                FieldType::ListRef {
+                    target: "site".to_string(),
+                },
+                json!([7, true]),
+            ),
+        ];
+        for (field_type, raw) in cases {
+            assert_eq!(
+                observed_value(&field_type, &raw),
+                Value::Json(raw.clone()),
+                "{field_type:?}: {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn observed_value_keeps_an_unreadable_element_beside_its_neighbours() {
+        let list = FieldType::List {
+            item: Box::new(FieldType::Int),
+        };
+        assert_eq!(
+            observed_value(&list, &json!([1, "2", "x"])),
+            Value::List(vec![Value::int(1), Value::int(2), Value::Json(json!("x"))])
+        );
+    }
+
+    #[test]
+    fn observed_value_reads_a_ref_as_the_backend_id_of_its_target() {
+        let site = FieldType::Ref {
+            target: "site".to_string(),
+        };
+        assert_eq!(observed_value(&site, &json!(7)), backend_ref(7));
+        assert_eq!(
+            observed_value(&site, &json!("site:fra1")),
+            backend_ref("site:fra1".to_string())
+        );
+        assert_eq!(
+            observed_value(
+                &site,
+                &json!({ "id": 7, "url": "/sites/7/", "slug": "fra1" })
+            ),
+            backend_ref(7)
+        );
+        let sites = FieldType::ListRef {
+            target: "site".to_string(),
+        };
+        assert_eq!(
+            observed_value(&sites, &json!([7, { "id": 8 }])),
+            Value::List(vec![backend_ref(7), backend_ref(8)])
+        );
+    }
+
+    #[test]
+    fn read_value_reads_refs_as_its_reader_does() {
+        let site = FieldType::Ref {
+            target: "site".to_string(),
+        };
+        let as_uid =
+            |raw: &serde_json::Value| raw.as_str().and_then(|raw| Uid::parse_str(raw).ok());
+        assert_eq!(read_value(&site, &json!(SITE), &as_uid), site_ref());
+        assert_eq!(
+            read_value(&site, &json!("fra1"), &as_uid),
+            Value::Json(json!("fra1"))
+        );
+    }
+
+    /// what a backend returned for a device, `serial` being a field the schema
+    /// does not declare.
+    fn observed_device() -> Observed {
+        let schema = device_schema();
+        let raw: JsonMap = serde_json::from_value(json!({
+            "site": { "id": 7 },
+            "name": "leaf01",
+            "mtu": "1500",
+            "note": null,
+            "serial": "abc123"
+        }))
+        .unwrap();
+        Observed::read(
+            &Type::of("device", &schema),
+            &schema,
+            Some(BackendId::Int(42)),
+            &raw,
+        )
+    }
+
+    #[test]
+    fn observed_read_types_each_declared_field_it_was_handed() {
+        let observed = observed_device();
+        assert_eq!(*observed.ty, Type::new("device", ["site", "name"]));
+        assert_eq!(observed.backend_id, Some(BackendId::Int(42)));
+        assert_eq!(observed.fields["site"], backend_ref(7));
+        assert_eq!(observed.fields["mtu"], Value::int(1500));
+        assert_eq!(observed.fields["note"], Value::Null);
+        assert!(!observed.fields.contains_key("weight"));
+    }
+
+    #[test]
+    fn observed_read_keeps_an_undeclared_field_as_json() {
+        let observed = observed_device();
+        assert_eq!(observed.fields["serial"], Value::Json(json!("abc123")));
+        assert_eq!(observed.fields.len(), 5);
+    }
+
+    #[test]
+    fn an_observed_key_holds_its_refs_as_backend_ids() {
+        assert_eq!(
+            observed_device().key(),
+            BTreeMap::from([
+                ("site".to_string(), backend_ref(7)),
+                ("name".to_string(), Value::str("leaf01")),
+            ])
+        );
+    }
+
+    #[test]
+    fn backend_id_from_json_reads_a_number_a_string_or_a_nested_id() {
+        assert_eq!(backend_id_from_json(&json!(7)), Some(BackendId::Int(7)));
+        assert_eq!(
+            backend_id_from_json(&json!("abc")),
+            Some(BackendId::String("abc".to_string()))
+        );
+        assert_eq!(
+            backend_id_from_json(&json!({ "id": { "id": 7 } })),
+            Some(BackendId::Int(7))
+        );
+        for raw in [json!(null), json!(true), json!([7]), json!(1.5), json!({})] {
+            assert_eq!(backend_id_from_json(&raw), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn int_from_number_takes_whole_numbers_in_range() {
+        let number = |raw: serde_json::Value| raw.as_number().cloned().unwrap();
+        assert_eq!(
+            Int::from_number(&number(json!(3.0))),
+            Some(Int::from(3_i64))
+        );
+        assert_eq!(
+            Int::from_number(&number(json!(i64::MIN))),
+            Some(Int::from(i64::MIN))
+        );
+        assert_eq!(Int::from_number(&number(json!(1.5))), None);
+        // 2^64 is one past `u64::MAX`.
+        assert_eq!(
+            Int::from_number(&number(json!(18446744073709551616.0))),
+            None
+        );
+        assert_eq!(Int::from_number(&number(json!(-1e30))), None);
+    }
+
+    /// a rack keyed on an int `unit`, in an inventory declaring `scope`.
+    fn scoped(scope: serde_json::Value) -> Tree {
+        let inventory: Inventory = serde_json::from_value(json!({
+            "schema": { "types": {
+                "rack": { "key": ["unit"], "fields": { "unit": { "type": "int" } } },
+                "site": { "key": ["slug"], "fields": { "slug": { "type": "slug" } } }
+            } },
+            "scope": scope,
+            "objects": []
+        }))
+        .unwrap();
+        Tree::join(&inventory).unwrap()
+    }
+
+    fn unit(value: i64) -> Fields {
+        BTreeMap::from([("unit".to_string(), Value::int(value))])
+    }
+
+    #[test]
+    fn a_scope_value_is_read_as_its_key_field_types_it() {
+        let tree = scoped(json!({ "rack": { "unit": 3 } }));
+        let scope = tree.scope().unwrap();
+        assert!(scope.contains("rack", &unit(3)));
+        assert!(!scope.contains("rack", &unit(4)));
+    }
+
+    #[test]
+    fn a_scope_of_many_values_holds_each() {
+        let tree = scoped(json!({ "rack": { "unit": [3, 4] } }));
+        let scope = tree.scope().unwrap();
+        assert!(scope.contains("rack", &unit(3)) && scope.contains("rack", &unit(4)));
+        assert!(!scope.contains("rack", &unit(5)));
+    }
+
+    #[test]
+    fn an_empty_scope_entry_covers_its_whole_type() {
+        let tree = scoped(json!({ "rack": {} }));
+        let scope = tree.scope().unwrap();
+        assert!(scope.contains("rack", &unit(3)));
+        assert!(scope.contains("rack", &BTreeMap::new()));
+    }
+
+    #[test]
+    fn a_type_the_scope_does_not_name_is_outside_it() {
+        let tree = scoped(json!({ "rack": {} }));
+        assert!(!tree.scope().unwrap().contains("site", &BTreeMap::new()));
+    }
+
+    #[test]
+    fn an_object_without_the_scoped_key_field_is_outside_the_scope() {
+        let tree = scoped(json!({ "rack": { "unit": 3 } }));
+        assert!(!tree.scope().unwrap().contains("rack", &BTreeMap::new()));
+    }
+
+    #[test]
+    fn a_tree_without_a_scope_has_none() {
+        assert!(Tree::join(&inventory(json!({}))).unwrap().scope().is_none());
+    }
+
+    #[test]
+    fn a_ref_scope_value_reads_as_a_ref_to_the_key_fields_target() {
+        let inventory: Inventory = serde_json::from_value(json!({
+            "schema": schema(),
+            "scope": { "device": { "site": SITE } },
+            "objects": []
+        }))
+        .unwrap();
+        let tree = Tree::join(&inventory).unwrap();
+        let on_site = BTreeMap::from([("site".to_string(), site_ref())]);
+        let elsewhere = BTreeMap::from([(
+            "site".to_string(),
+            Value::Ref(Ref::new("site", uid(DEVICE))),
+        )]);
+        let scope = tree.scope().unwrap();
+        assert!(scope.contains("device", &on_site));
+        assert!(!scope.contains("device", &elsewhere));
+    }
+
+    #[test]
+    fn zero_and_negative_zero_are_one_value_and_hash_alike() {
+        let (zero, negative) = (Value::Float(0.0), Value::Float(-0.0));
+        assert_eq!(zero, negative);
+        assert_eq!(hash_of(&zero), hash_of(&negative));
+        assert_ne!(hash_of(&zero), hash_of(&Value::Float(1.0)));
+    }
+
+    #[test]
+    fn values_of_different_kinds_hash_apart() {
+        assert_ne!(hash_of(&Value::str("1")), hash_of(&Value::int(1)));
+        assert_ne!(hash_of(&Value::int(1)), hash_of(&Value::Float(1.0)));
+        assert_eq!(hash_of(&site_ref()), hash_of(&site_ref()));
     }
 }

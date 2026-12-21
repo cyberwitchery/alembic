@@ -1,13 +1,12 @@
 //! data model types for alembic.
 
-use crate::ir::ParsedSchemaExpansionError::{DuplicatedField, FieldNotFound};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::{Deref, DerefMut};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use uuid::Uuid;
 
 /// source location for tracking where an object was defined.
@@ -114,82 +113,32 @@ impl From<JsonMap> for BTreeMap<String, Value> {
     }
 }
 
-/// structured key for object identity.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, Eq, Hash)]
-#[serde(transparent)]
-pub struct Key(pub BTreeMap<String, Value>);
-
-impl Key {
-    pub fn into_inner(self) -> BTreeMap<String, Value> {
-        self.0
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
+/// a backend's own identifier for an object: an integer or a string.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum BackendId {
+    Int(u64),
+    String(String),
 }
 
-impl Deref for Key {
-    type Target = BTreeMap<String, Value>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl DerefMut for Key {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
-
-impl From<BTreeMap<String, Value>> for Key {
-    fn from(map: BTreeMap<String, Value>) -> Self {
-        Self(map)
-    }
-}
-
-impl From<Key> for BTreeMap<String, Value> {
-    fn from(map: Key) -> Self {
-        map.0
-    }
-}
-
-pub fn key_string(key: &Key) -> String {
-    let new_key: Key = Key(key
-        .0
-        .iter()
-        .map(|(k, v)| (k.clone(), canonicalize_number(v.clone())))
-        .collect());
-    serde_json::to_string(&new_key).unwrap_or_default()
-}
-
-/// prefer integer representation if lossless
-fn canonicalize_number(v: Value) -> Value {
-    match v {
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Value::Number(i.into())
-            } else if let Some(u) = n.as_u64() {
-                Value::Number(u.into())
-            } else if let Some(f) = n.as_f64() {
-                let i = f.round() as i64;
-                if f64::abs(i as f64 - f) < 1e-5 {
-                    Value::Number(i.into())
-                } else {
-                    Value::Number(n)
-                }
-            } else {
-                Value::Number(n)
-            }
+impl fmt::Display for BackendId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BackendId::Int(id) => write!(f, "{}", id),
+            BackendId::String(id) => write!(f, "{}", id),
         }
-        Value::Object(map) => Value::Object(
-            map.into_iter()
-                .map(|(k, v)| (k, canonicalize_number(v)))
-                .collect(),
-        ),
-        Value::Array(arr) => Value::Array(arr.into_iter().map(canonicalize_number).collect()),
-        other => other,
+    }
+}
+
+impl From<u64> for BackendId {
+    fn from(id: u64) -> Self {
+        BackendId::Int(id)
+    }
+}
+
+impl From<String> for BackendId {
+    fn from(id: String) -> Self {
+        BackendId::String(id)
     }
 }
 
@@ -588,13 +537,65 @@ impl<'de> Deserialize<'de> for FieldSchema {
     }
 }
 
-/// schema metadata for a type (key shorthands expanded to full dictionary keys).
+/// schema metadata for a type: its fields, and the names of those that form
+/// the key.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TypeSchema {
-    pub key: BTreeMap<String, FieldSchema>,
+    #[serde(deserialize_with = "key_field_names")]
+    pub key: Vec<String>,
     #[serde(default)]
     pub fields: BTreeMap<String, FieldSchema>,
+}
+
+impl TypeSchema {
+    /// whether `field` is one of the key fields.
+    pub fn is_key(&self, field: &str) -> bool {
+        self.key.iter().any(|name| name == field)
+    }
+
+    /// the key fields with their schemas, in key order. a name `fields` does
+    /// not declare is left out, which validation reports.
+    pub fn key_fields(&self) -> impl Iterator<Item = (&str, &FieldSchema)> {
+        self.key
+            .iter()
+            .filter_map(|name| Some((name.as_str(), self.fields.get(name)?)))
+    }
+}
+
+/// read a type's key: a list of field names. a map gets its own message, since
+/// it reads as declaring the key fields in place.
+fn key_field_names<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct KeyVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for KeyVisitor {
+        type Value = Vec<String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a list of field names")
+        }
+
+        fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            Deserialize::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))
+        }
+
+        fn visit_map<A>(self, _map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            Err(serde::de::Error::custom(
+                "a key is a list of field names; declare each key field under `fields`",
+            ))
+        }
+    }
+
+    deserializer.deserialize_any(KeyVisitor)
 }
 
 /// collection of schema definitions.
@@ -605,151 +606,8 @@ pub struct Schema {
     pub types: BTreeMap<String, TypeSchema>,
 }
 
-/// how schemas are parsed (allows for key shorthand syntax, which is expanded immediately so that
-/// the rest of the codebase can expect full type dictionaries as keys).
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ParsedSchema {
-    #[serde(default)]
-    pub types: BTreeMap<String, ParsedTypeSchema>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ParsedSchemaExpansionError {
-    FieldNotFound {
-        field_name: String,
-        type_name: String,
-        file_path: PathBuf,
-    },
-    DuplicatedField {
-        field_name: String,
-        file_path: PathBuf,
-    },
-}
-
-impl fmt::Display for ParsedSchemaExpansionError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            FieldNotFound {
-                field_name,
-                type_name,
-                file_path,
-            } => f.write_str(&format!(
-                "field `{}` not found for type {} in `{}`",
-                field_name,
-                type_name,
-                file_path.display()
-            )),
-            DuplicatedField {
-                field_name,
-                file_path,
-            } => f.write_str(&format!(
-                "duplicated field `{}` in `{}`",
-                field_name,
-                file_path.display()
-            )),
-        }
-    }
-}
-
-impl std::error::Error for ParsedSchemaExpansionError {}
-
-impl ParsedSchema {
-    /// substitute schema shorthand keys for their dictionary-based version from the fields of the type definition.
-    pub fn expanded(self, file_path: &Path) -> Result<Schema, ParsedSchemaExpansionError> {
-        let mut schema = Schema::default();
-        for (type_name, parsed_type_schema) in &self.types {
-            let key = match &parsed_type_schema.key {
-                TypeSchemaKey::Map(map) => map.clone(),
-                TypeSchemaKey::List(shorthand_keys) => {
-                    let mut expanded = BTreeMap::new();
-                    for k in shorthand_keys.iter() {
-                        if shorthand_keys.iter().filter(|sk| *sk == k).count() > 1 {
-                            return Err(DuplicatedField {
-                                field_name: k.clone(),
-                                file_path: file_path.to_path_buf(),
-                            });
-                        }
-                        if let Some(found_schema) = parsed_type_schema.fields.get(k) {
-                            expanded.insert(k.clone(), found_schema.clone());
-                        } else {
-                            return Err(FieldNotFound {
-                                field_name: k.clone(),
-                                type_name: type_name.clone(),
-                                file_path: file_path.to_path_buf(),
-                            });
-                        }
-                    }
-                    expanded
-                }
-            };
-            let expanded_type_schema = TypeSchema {
-                key,
-                fields: parsed_type_schema.fields.clone(),
-            };
-            schema.types.insert(type_name.clone(), expanded_type_schema);
-        }
-        Ok(schema)
-    }
-}
-
-/// how schema metadata for a type is parsed (allows for key shorthand)
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ParsedTypeSchema {
-    pub key: TypeSchemaKey,
-    #[serde(default)]
-    pub fields: BTreeMap<String, FieldSchema>,
-}
-
-/// keys can be described either as:
-/// - a dictionary, explicitly restating the type of each field
-/// - a list of field names, their types are copied from the fields in a later step
-///
-/// the choice is made based on the data type (map or list) in the json/yaml schema
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(untagged)]
-pub enum TypeSchemaKey {
-    Map(BTreeMap<String, FieldSchema>),
-    List(Vec<String>),
-}
-
-impl<'de> Deserialize<'de> for TypeSchemaKey {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct KeyVisitor;
-
-        impl<'de> serde::de::Visitor<'de> for KeyVisitor {
-            type Value = TypeSchemaKey;
-
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("a map of field schemas, or a list of field names")
-            }
-
-            fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
-            where
-                A: serde::de::SeqAccess<'de>,
-            {
-                Deserialize::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))
-                    .map(TypeSchemaKey::List)
-            }
-
-            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
-            where
-                A: serde::de::MapAccess<'de>,
-            {
-                Deserialize::deserialize(serde::de::value::MapAccessDeserializer::new(map))
-                    .map(TypeSchemaKey::Map)
-            }
-        }
-
-        deserializer.deserialize_any(KeyVisitor)
-    }
-}
-
-/// object envelope for the ir.
+/// an object as an inventory file holds it: its fields as written, read by no
+/// type yet.
 #[derive(Debug, Clone, Serialize, Deserialize, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Object {
@@ -758,11 +616,9 @@ pub struct Object {
     /// canonical type for the object.
     #[serde(rename = "type", alias = "kind")]
     pub type_name: TypeName,
-    /// structured key used for matching when state is missing.
-    pub key: Key,
-    /// attributes payload for this object.
-    #[serde(default, rename = "attrs")]
-    pub attrs: JsonMap,
+    /// every field the object holds, key fields included.
+    #[serde(default)]
+    pub fields: JsonMap,
     /// source location where this object was defined (not serialized).
     #[serde(skip)]
     pub source: Option<SourceLocation>,
@@ -771,10 +627,7 @@ pub struct Object {
 impl PartialEq for Object {
     fn eq(&self, other: &Self) -> bool {
         // source location is intentionally excluded from equality
-        self.uid == other.uid
-            && self.type_name == other.type_name
-            && self.key == other.key
-            && self.attrs == other.attrs
+        self.uid == other.uid && self.type_name == other.type_name && self.fields == other.fields
     }
 }
 
@@ -782,22 +635,19 @@ impl Hash for Object {
     fn hash<H: Hasher>(&self, hasher: &mut H) {
         self.uid.hash(hasher);
         self.type_name.hash(hasher);
-        self.key.hash(hasher);
-        self.attrs.hash(hasher);
+        self.fields.hash(hasher);
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ObjectError {
     MissingType,
-    MissingKey,
 }
 
 impl fmt::Display for ObjectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ObjectError::MissingType => f.write_str("object type must be set"),
-            ObjectError::MissingKey => f.write_str("object key must be set"),
         }
     }
 }
@@ -806,23 +656,14 @@ impl std::error::Error for ObjectError {}
 
 impl Object {
     /// create an object with a type name.
-    pub fn new(
-        uid: Uid,
-        type_name: TypeName,
-        key: Key,
-        attrs: JsonMap,
-    ) -> Result<Self, ObjectError> {
+    pub fn new(uid: Uid, type_name: TypeName, fields: JsonMap) -> Result<Self, ObjectError> {
         if type_name.is_empty() {
             return Err(ObjectError::MissingType);
-        }
-        if key.is_empty() {
-            return Err(ObjectError::MissingKey);
         }
         Ok(Self {
             uid,
             type_name,
-            key,
-            attrs,
+            fields,
             source: None,
         })
     }
@@ -861,11 +702,11 @@ pub enum ScopeValues {
 }
 
 impl ScopeValues {
-    /// whether `value` is one of the allowed values.
-    pub fn admits(&self, value: &Value) -> bool {
+    /// the allowed values, one or many.
+    pub fn values(&self) -> &[Value] {
         match self {
-            Self::One(allowed) => allowed == value,
-            Self::Many(allowed) => allowed.contains(value),
+            Self::One(value) => std::slice::from_ref(value),
+            Self::Many(values) => values,
         }
     }
 }
@@ -874,18 +715,6 @@ impl Scope {
     /// the entry asserting completeness over `type_name`, if any.
     pub fn entry(&self, type_name: &str) -> Option<&ScopeEntry> {
         self.0.get(type_name)
-    }
-
-    /// whether an observed object of `type_name` with `key` falls inside the
-    /// scope. a type without an entry carries no completeness assertion; an
-    /// absent key field fails the match rather than passing it.
-    pub fn contains(&self, type_name: &str, key: &Key) -> bool {
-        let Some(entry) = self.0.get(type_name) else {
-            return false;
-        };
-        entry
-            .iter()
-            .all(|(field, values)| key.get(field).is_some_and(|value| values.admits(value)))
     }
 }
 
@@ -921,23 +750,19 @@ mod tests {
             matches!(values, ScopeValues::Many(v) if v.len() == 2),
             "{values:?}"
         );
-        for slug in ["fra1", "fra2"] {
-            let key = Key::from(std::collections::BTreeMap::from([(
-                "slug".to_string(),
-                serde_json::json!(slug),
-            )]));
-            assert!(scope.contains("dcim.site", &key), "{slug} not admitted");
-        }
+        assert_eq!(
+            values.values(),
+            [serde_json::json!("fra1"), serde_json::json!("fra2")]
+        );
     }
 
     #[test]
     fn a_scalar_scope_value_still_deserializes_as_one() {
         let scope: Scope =
             serde_json::from_value(serde_json::json!({ "dcim.site": { "slug": "fra1" } })).unwrap();
-        assert!(matches!(
-            &scope.entry("dcim.site").unwrap()["slug"],
-            ScopeValues::One(v) if v == "fra1"
-        ));
+        let values = &scope.entry("dcim.site").unwrap()["slug"];
+        assert!(matches!(values, ScopeValues::One(v) if v == "fra1"));
+        assert_eq!(values.values(), [serde_json::json!("fra1")]);
     }
 
     #[test]
@@ -945,7 +770,7 @@ mod tests {
         let err = serde_json::from_value::<Object>(serde_json::json!({
             "uid": Uuid::from_u128(1).to_string(),
             "type": "dcim.site",
-            "key": { "slug": "fra1" },
+            "fields": { "slug": "fra1" },
             "attributes": { "name": "FRA1" },
         }))
         .unwrap_err()
@@ -954,11 +779,42 @@ mod tests {
     }
 
     #[test]
+    fn object_rejects_a_key_or_attrs_map() {
+        // the key is fields, so an object holds one map and no other.
+        for stray in ["key", "attrs"] {
+            let err = serde_json::from_value::<Object>(serde_json::json!({
+                "uid": Uuid::from_u128(1).to_string(),
+                "type": "dcim.site",
+                "fields": { "name": "FRA1" },
+                stray: { "slug": "fra1" },
+            }))
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains(&format!("unknown field `{stray}`")),
+                "{stray}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn object_roundtrips_with_its_fields() {
+        let json = serde_json::json!({
+            "uid": Uuid::from_u128(1).to_string(),
+            "type": "dcim.site",
+            "fields": { "slug": "fra1", "name": "FRA1" },
+        });
+        let object: Object = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(object.fields.get_str("slug"), Some("fra1"));
+        assert_eq!(serde_json::to_value(&object).unwrap(), json);
+    }
+
+    #[test]
     fn object_keeps_the_kind_alias_and_rejects_the_skipped_source_field() {
         let object: Object = serde_json::from_value(serde_json::json!({
             "uid": Uuid::from_u128(1).to_string(),
             "kind": "dcim.site",
-            "key": { "slug": "fra1" },
+            "fields": { "slug": "fra1" },
         }))
         .unwrap();
         assert_eq!(object.type_name.as_str(), "dcim.site");
@@ -968,7 +824,7 @@ mod tests {
         let err = serde_json::from_value::<Object>(serde_json::json!({
             "uid": Uuid::from_u128(1).to_string(),
             "type": "dcim.site",
-            "key": { "slug": "fra1" },
+            "fields": { "slug": "fra1" },
             "source": "inv.yaml:1",
         }))
         .unwrap_err()
@@ -980,7 +836,7 @@ mod tests {
     fn type_schema_rejects_an_unknown_key() {
         // a typo'd `fields` must be reported against the schema, not the object
         let err = serde_json::from_value::<TypeSchema>(serde_json::json!({
-            "key": { "slug": { "type": "string" } },
+            "key": ["slug"],
             "fieldz": { "name": { "type": "string" } },
         }))
         .unwrap_err()
@@ -1275,25 +1131,18 @@ mod tests {
     }
 
     #[test]
-    fn object_new_rejects_a_missing_type_or_key() {
-        let slug_key = || {
-            let mut k = BTreeMap::new();
-            k.insert("slug".to_string(), serde_json::json!("x"));
-            Key::from(k)
-        };
-        let cases = [
-            ("dcim.site", Key::default(), ObjectError::MissingKey),
-            ("", slug_key(), ObjectError::MissingType),
-            ("   ", slug_key(), ObjectError::MissingType),
-        ];
-        for (type_name, key, expected) in cases {
+    fn object_new_rejects_a_missing_type() {
+        for type_name in ["", "   "] {
             let result = Object::new(
                 Uuid::from_u128(1),
                 TypeName::new(type_name),
-                key,
                 JsonMap::default(),
             );
-            assert_eq!(result.unwrap_err(), expected, "type {type_name:?}");
+            assert_eq!(
+                result.unwrap_err(),
+                ObjectError::MissingType,
+                "type {type_name:?}"
+            );
         }
     }
 
@@ -1303,47 +1152,28 @@ mod tests {
             ObjectError::MissingType.to_string(),
             "object type must be set"
         );
-        assert_eq!(
-            ObjectError::MissingKey.to_string(),
-            "object key must be set"
-        );
+    }
+
+    fn site(slug: &str) -> Object {
+        let fields = BTreeMap::from([("slug".to_string(), serde_json::json!(slug))]);
+        Object::new(
+            Uuid::from_u128(1),
+            TypeName::new("dcim.site"),
+            JsonMap::from(fields),
+        )
+        .unwrap()
     }
 
     #[test]
     fn object_equality_ignores_source() {
-        let mut k = BTreeMap::new();
-        k.insert("slug".to_string(), serde_json::json!("x"));
-        let a = Object::new(
-            Uuid::from_u128(1),
-            TypeName::new("dcim.site"),
-            Key::from(k.clone()),
-            JsonMap::default(),
-        )
-        .unwrap()
-        .with_source(SourceLocation::file("a.yaml"));
-        let b = Object::new(
-            Uuid::from_u128(1),
-            TypeName::new("dcim.site"),
-            Key::from(k),
-            JsonMap::default(),
-        )
-        .unwrap()
-        .with_source(SourceLocation::file("b.yaml"));
+        let a = site("x").with_source(SourceLocation::file("a.yaml"));
+        let b = site("x").with_source(SourceLocation::file("b.yaml"));
         assert_eq!(a, b);
     }
 
     #[test]
     fn object_source_not_serialized() {
-        let mut k = BTreeMap::new();
-        k.insert("slug".to_string(), serde_json::json!("x"));
-        let obj = Object::new(
-            Uuid::from_u128(1),
-            TypeName::new("dcim.site"),
-            Key::from(k),
-            JsonMap::default(),
-        )
-        .unwrap()
-        .with_source(SourceLocation::file_line("test.yaml", 10));
+        let obj = site("x").with_source(SourceLocation::file_line("test.yaml", 10));
         let value = serde_json::to_value(&obj).unwrap();
         assert!(value.get("source").is_none());
     }
@@ -1426,8 +1256,8 @@ mod tests {
             "schema": {
                 "types": {
                     "dcim.site": {
-                        "key": { "slug": { "type": "string" } },
-                        "fields": { "name": { "type": "string" } }
+                        "key": ["slug"],
+                        "fields": { "slug": { "type": "string" }, "name": { "type": "string" } }
                     }
                 }
             },
@@ -1435,8 +1265,7 @@ mod tests {
                 {
                     "uid": "00000000-0000-0000-0000-000000000001",
                     "type": "dcim.site",
-                    "key": { "slug": "fra1" },
-                    "attrs": { "name": "FRA1" }
+                    "fields": { "slug": "fra1", "name": "FRA1" }
                 }
             ]
         });
@@ -1450,113 +1279,76 @@ mod tests {
     }
 
     #[test]
-    fn key_string_canonical_form() {
-        let mut k = BTreeMap::new();
-        k.insert("a".to_string(), serde_json::json!(1.0000001)); // becomes int
-        k.insert("b".to_string(), serde_json::json!(2.001)); // kept as float
-        k.insert(
-            "c".to_string(),
-            serde_json::json!({"d".to_string(): 2.99999999999}), // becomes int
-        );
-        let key = Key::from(k);
-        let s = key_string(&key);
-        assert_eq!(s, "{\"a\":1,\"b\":2.001,\"c\":{\"d\":3}}");
-    }
-
-    #[test]
-    fn key_string_preserves_large_u64() {
-        // a u64 above i64::MAX must stay an exact integer; a lossy f64 would
-        // corrupt the uid derived from the key, and u64::MAX and u64::MAX - 1
-        // round to the same f64, collapsing two distinct keys onto one uid.
-        for (id, expected) in [
-            (u64::MAX, "{\"id\":18446744073709551615}"),
-            (u64::MAX - 1, "{\"id\":18446744073709551614}"),
-        ] {
-            let mut k = BTreeMap::new();
-            k.insert("id".to_string(), serde_json::json!(id));
-            assert_eq!(key_string(&Key::from(k)), expected);
-        }
-    }
-
-    #[test]
-    fn shorthand_key_expands_to_type_dictionary_key() {
-        let schema_json = serde_json::json!({
+    fn a_key_is_a_list_of_field_names() {
+        let schema: Schema = serde_json::from_value(serde_json::json!({
             "types": {
                 "dcim.site": {
-                    "key": ["name", "version"],
+                    "key": ["version", "name"],
                     "fields": { "name": {"type": "string"}, "unrelated": {"type": "bool"}, "version": {"type": "int"} },
                 }
             }
-        });
-        let parsed_schema: ParsedSchema = serde_json::from_value(schema_json).unwrap();
-        let schema = ParsedSchema::expanded(parsed_schema, &PathBuf::new()).unwrap();
-        assert_eq!(schema.types.len(), 1);
+        }))
+        .unwrap();
+        let site = &schema.types["dcim.site"];
+        assert_eq!(site.key, ["version", "name"]);
+        assert!(site.is_key("name") && !site.is_key("unrelated"));
+        let key_fields: Vec<_> = site
+            .key_fields()
+            .map(|(name, field)| (name, field.r#type.clone()))
+            .collect();
         assert_eq!(
-            schema.types["dcim.site"].key,
-            serde_json::from_value(
-                serde_json::json!({ "name": { "type": "string" }, "version": { "type": "int" } })
-            )
-            .unwrap()
+            key_fields,
+            [("version", FieldType::Int), ("name", FieldType::String)]
+        );
+        assert_eq!(
+            serde_json::to_value(site).unwrap()["key"],
+            serde_json::json!(["version", "name"])
         );
     }
 
     #[test]
-    fn shorthand_key_not_found() {
-        let schema_json = serde_json::json!({
-            "types": {
-                "dcim.site": {
-                    "key": ["name"],
-                    "fields": {},
-                }
-            }
-        });
-        let parsed_schema: ParsedSchema = serde_json::from_value(schema_json).unwrap();
-        let err = ParsedSchema::expanded(parsed_schema, &PathBuf::new());
-
-        assert!(err.is_err());
-        assert!(err
-            .unwrap_err()
-            .to_string()
-            .contains("field `name` not found"));
+    fn key_fields_leaves_out_a_name_no_field_declares() {
+        let site: TypeSchema = serde_json::from_value(serde_json::json!({
+            "key": ["slug", "name"],
+            "fields": { "name": {"type": "string"} },
+        }))
+        .unwrap();
+        let names: Vec<_> = site.key_fields().map(|(name, _)| name).collect();
+        assert_eq!(names, ["name"]);
     }
 
     #[test]
-    fn duplicated_shorthand_key() {
-        let schema_json = serde_json::json!({
+    fn a_key_written_as_a_map_is_refused_naming_fields() {
+        let err = serde_json::from_value::<Schema>(serde_json::json!({
             "types": {
                 "dcim.site": {
-                    "key": ["name", "name"],
-                    "fields": { "name": {"type": "string"}, "unrelated": {"type": "bool"}, "version": {"type": "int"} },
+                    "key": {"name": {"type": "string"}},
+                    "fields": { "name": {"type": "string"} },
                 }
             }
-        });
-        let parsed_schema: ParsedSchema = serde_json::from_value(schema_json).unwrap();
-        let err = ParsedSchema::expanded(parsed_schema, &PathBuf::new());
-
-        assert!(err.is_err());
-        assert!(err
-            .unwrap_err()
-            .to_string()
-            .contains("duplicated field `name`"));
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("a key is a list of field names; declare each key field under `fields`"),
+            "{err}"
+        );
     }
 
-    // make sure that typos in the "old" explicit keys give good errors
     #[test]
-    fn regular_key_typo() {
-        let schema_json = serde_json::json!({
-            "types": {
-                "dcim.site": {
-                    "key": {"name": {"requirred": false, "type": "string"}},
-                    "fields": { "name": {"required": false, "type": "string"}, "unrelated": {"type": "bool"}, "version": {"type": "int"} },
-                }
-            }
-        });
-        let parsed_schema_err = serde_json::from_value::<ParsedSchema>(schema_json).unwrap_err();
-
-        let err_str = parsed_schema_err.to_string();
-        assert!(err_str.contains("unknown field `requirred`"));
-        assert!(err_str.contains(
-            "expected one of `type`, `required`, `nullable`, `format`, `pattern`, `description`"
-        ));
+    fn backend_id_reads_a_number_or_a_string() {
+        let ids: Vec<BackendId> =
+            serde_json::from_value(serde_json::json!([7, "host:leaf01"])).unwrap();
+        assert_eq!(
+            ids,
+            [
+                BackendId::Int(7),
+                BackendId::String("host:leaf01".to_string())
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(&ids).unwrap(),
+            serde_json::json!([7, "host:leaf01"])
+        );
     }
 }
