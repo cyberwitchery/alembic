@@ -195,6 +195,7 @@
         "key": [
           "slug"
         ],
+        "required": [],
         "fields": {
           "name": {
             "str": "Manufacturer 0"
@@ -215,6 +216,7 @@
         "key": [
           "slug"
         ],
+        "required": [],
         "fields": {
           "name": {
             "str": "Manufacturer 1"
@@ -235,6 +237,7 @@
         "key": [
           "slug"
         ],
+        "required": [],
         "fields": {
           "manufacturer": {
             "ref": {
@@ -261,6 +264,7 @@
         "key": [
           "slug"
         ],
+        "required": [],
         "fields": {
           "manufacturer": {
             "ref": {
@@ -287,6 +291,7 @@
         "key": [
           "slug"
         ],
+        "required": [],
         "fields": {
           "manufacturer": {
             "ref": {
@@ -313,6 +318,7 @@
         "key": [
           "slug"
         ],
+        "required": [],
         "fields": {
           "name": {
             "str": "Role 0"
@@ -333,6 +339,7 @@
         "key": [
           "slug"
         ],
+        "required": [],
         "fields": {
           "name": {
             "str": "Role 1"
@@ -353,6 +360,7 @@
         "key": [
           "slug"
         ],
+        "required": [],
         "fields": {
           "name": {
             "str": "Role 2"
@@ -373,6 +381,7 @@
         "key": [
           "slug"
         ],
+        "required": [],
         "fields": {
           "name": {
             "str": "Site 0"
@@ -396,6 +405,7 @@
         "key": [
           "slug"
         ],
+        "required": [],
         "fields": {
           "name": {
             "str": "Site 1"
@@ -419,6 +429,7 @@
         "key": [
           "slug"
         ],
+        "required": [],
         "fields": {
           "name": {
             "str": "Site 2"
@@ -442,6 +453,7 @@
         "key": [
           "name"
         ],
+        "required": [],
         "fields": {
           "device_type": {
             "ref": {
@@ -480,6 +492,7 @@
         "key": [
           "name"
         ],
+        "required": [],
         "fields": {
           "device_type": {
             "ref": {
@@ -518,6 +531,7 @@
         "key": [
           "name"
         ],
+        "required": [],
         "fields": {
           "device_type": {
             "ref": {
@@ -557,6 +571,7 @@
           "device",
           "name"
         ],
+        "required": [],
         "fields": {
           "device": {
             "ref": {
@@ -587,6 +602,7 @@
           "device",
           "name"
         ],
+        "required": [],
         "fields": {
           "device": {
             "ref": {
@@ -617,6 +633,7 @@
           "device",
           "name"
         ],
+        "required": [],
         "fields": {
           "device": {
             "ref": {
@@ -647,6 +664,7 @@
           "device",
           "name"
         ],
+        "required": [],
         "fields": {
           "device": {
             "ref": {
@@ -677,6 +695,7 @@
           "device",
           "name"
         ],
+        "required": [],
         "fields": {
           "device": {
             "ref": {
@@ -707,6 +726,7 @@
           "device",
           "name"
         ],
+        "required": [],
         "fields": {
           "device": {
             "ref": {
@@ -736,6 +756,7 @@
         "key": [
           "label"
         ],
+        "required": [],
         "fields": {
           "a_terminations": {
             "list": [
@@ -773,6 +794,7 @@
         "key": [
           "label"
         ],
+        "required": [],
         "fields": {
           "a_terminations": {
             "list": [
@@ -810,6 +832,7 @@
         "key": [
           "label"
         ],
+        "required": [],
         "fields": {
           "a_terminations": {
             "list": [

@@ -71,7 +71,8 @@ impl TryFrom<PlanFile> for Plan {
 
 impl Plan {
     /// what of the nodes this plan writes is not what its schema types: each
-    /// is keyed as its type is, and is what the join reads its plain form as.
+    /// is keyed as its type is and requires what it does, and is what the join
+    /// reads its plain form as.
     fn unfit(&self) -> Vec<String> {
         let declared = alembic_core::tree::types(&self.schema);
         let desired: Vec<(usize, &Node)> = self
@@ -85,21 +86,34 @@ impl Plan {
                 Op::Delete { .. } => None,
             })
             .collect();
-        let mut unfit: Vec<(usize, String)> = desired
-            .iter()
-            .filter_map(|(position, node)| {
-                let ty = declared.get(node.type_name().as_str())?;
-                (node.ty.key != ty.key).then(|| {
-                    let said = format!(
-                        "{} is keyed on {}, which the plan's schema keys on {}",
-                        ty.name,
-                        node.ty.key.join(", "),
-                        ty.key.join(", ")
-                    );
-                    (*position, said)
-                })
-            })
-            .collect();
+        let names = |fields: &[String]| match fields {
+            [] => "no field".to_string(),
+            fields => fields.join(", "),
+        };
+        let mut unfit: Vec<(usize, String)> = Vec::new();
+        for (position, node) in &desired {
+            let Some(ty) = declared.get(node.type_name().as_str()) else {
+                continue;
+            };
+            if node.ty.key != ty.key {
+                let said = format!(
+                    "{} is keyed on {}, which the plan's schema keys on {}",
+                    ty.name,
+                    node.ty.key.join(", "),
+                    ty.key.join(", ")
+                );
+                unfit.push((*position, said));
+            }
+            if node.ty.required != ty.required {
+                let said = format!(
+                    "{} requires {}, where the plan's schema requires {}",
+                    ty.name,
+                    names(&node.ty.required),
+                    names(&ty.required)
+                );
+                unfit.push((*position, said));
+            }
+        }
         let nodes = desired.iter().map(|(_, node)| *node);
         for (index, error) in alembic_core::validation::check_nodes(&self.schema, nodes) {
             unfit.push((desired[index].0, error.to_string()));
@@ -822,6 +836,7 @@ mod tests {
                     "uid": "00000000-0000-0000-0000-000000000002",
                     "type": type_name,
                     "key": key,
+                    "required": [],
                     "fields": fields,
                 },
             }],
@@ -869,6 +884,29 @@ mod tests {
             let err = serde_json::from_value::<Plan>(raw.clone()).unwrap_err();
             assert_eq!(err.to_string(), said, "{raw}");
         }
+    }
+
+    #[test]
+    fn a_plan_whose_node_requires_other_fields_than_its_schema_is_refused() {
+        let fields = json!({ "name": { "str": "leaf01" }, "units": { "int": 2 } });
+        let plan = |schema_requires: bool, node_requires: &[&str]| {
+            let mut raw = plan_creating("dcim.device", &["name"], fields.clone());
+            raw["schema"]["types"]["dcim.device"]["fields"]["units"]["required"] =
+                json!(schema_requires);
+            raw["ops"][0]["desired"]["required"] = json!(node_requires);
+            serde_json::from_value::<Plan>(raw).map_err(|err| err.to_string())
+        };
+
+        assert!(plan(true, &["units"]).is_ok());
+        assert!(plan(false, &[]).is_ok());
+        assert_eq!(
+            plan(true, &[]).unwrap_err(),
+            "ops[0]: dcim.device requires no field, where the plan's schema requires units"
+        );
+        assert_eq!(
+            plan(false, &["units"]).unwrap_err(),
+            "ops[0]: dcim.device requires units, where the plan's schema requires no field"
+        );
     }
 
     /// a plan's ops hold the tree as it is: each value says what it is.

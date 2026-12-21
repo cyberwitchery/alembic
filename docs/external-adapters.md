@@ -426,6 +426,7 @@ request:
         "uid": "33333333-3333-3333-3333-333333333333",
         "type": "dcim.device",
         "key": ["name"],
+        "required": [],
         "fields": {
           "name": { "str": "fra1-leaf2" },
           "site": {
@@ -464,8 +465,9 @@ response:
 
 each op is a plan op, in the shapes `docs/plan.md` gives for create, update and
 delete; `fixtures/external_protocol/` has a write of each. `desired` is the whole
-object: its `uid`, its `type`, the names of its key fields under `key`, and
-every field under `fields` as a [tagged value](#values). an update carries the
+object: its `uid`, its `type`, the names of its key fields under `key` and of
+the fields its type marks required under `required`, and every field under
+`fields` as a [tagged value](#values). an update carries the
 whole `desired` object beside its `changes`, each a field with the values it
 goes `from` and `to`, and a delete its `key`, the key fields with their values,
 and the `refs` that must outlive it.

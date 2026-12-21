@@ -195,7 +195,7 @@ fn build(
     }
 
     if defer_cycle_refs {
-        break_create_cycles(&mut ops, schema);
+        break_create_cycles(&mut ops);
     }
     ops.sort_by_cached_key(op_order_key);
 
@@ -263,7 +263,7 @@ struct CreateDep {
 /// goes out without it, and an update for the same uid, with no backend id since
 /// the object does not exist yet, sets it once the targets exist. a cycle held
 /// together by key or required refs alone is left as it is.
-fn break_create_cycles(ops: &mut Vec<Op>, schema: &Schema) {
+fn break_create_cycles(ops: &mut Vec<Op>) {
     let creates: Vec<usize> = ops
         .iter()
         .enumerate()
@@ -277,7 +277,7 @@ fn break_create_cycles(ops: &mut Vec<Op>, schema: &Schema) {
         .collect();
     let mut deps: Vec<BTreeMap<usize, CreateDep>> = creates
         .iter()
-        .map(|&i| create_deps(&ops[i], schema, &node_of))
+        .map(|&i| create_deps(&ops[i], &node_of))
         .collect();
 
     let deferred = deferred_fields(&mut deps, &creates, ops);
@@ -307,21 +307,13 @@ fn break_create_cycles(ops: &mut Vec<Op>, schema: &Schema) {
 }
 
 /// the creates `op` references, by node, with the fields that carry each ref.
-fn create_deps(
-    op: &Op,
-    schema: &Schema,
-    node_of: &BTreeMap<Uid, usize>,
-) -> BTreeMap<usize, CreateDep> {
+fn create_deps(op: &Op, node_of: &BTreeMap<Uid, usize>) -> BTreeMap<usize, CreateDep> {
     let mut deps: BTreeMap<usize, CreateDep> = BTreeMap::new();
     let Op::Create { desired, .. } = op else {
         return deps;
     };
-    let type_schema = schema.types.get(desired.type_name().as_str());
     for (field, value) in &desired.fields {
-        let required = type_schema
-            .and_then(|type_schema| type_schema.fields.get(field))
-            .is_some_and(|field_schema| field_schema.required);
-        let deferrable = !desired.is_key(field) && !required;
+        let deferrable = !desired.ty.is_key(field) && !desired.ty.requires(field);
         value.for_each_ref(&mut |reference| {
             if let Some(&node) = node_of.get(&reference.id) {
                 let dep = deps.entry(node).or_insert(CreateDep {
@@ -1852,6 +1844,19 @@ mod tests {
         .unwrap()
     }
 
+    /// `nodes` under the types `schema` declares for them, as the join hands
+    /// them over.
+    fn typed(schema: &Schema, nodes: Vec<Node>) -> Vec<Node> {
+        let types = alembic_core::tree::types(schema);
+        nodes
+            .into_iter()
+            .map(|mut node| {
+                node.ty = Arc::clone(&types[node.type_name().as_str()]);
+                node
+            })
+            .collect()
+    }
+
     fn create_attrs(plan: &Plan, uid: u128) -> &Fields {
         plan.ops
             .iter()
@@ -1948,7 +1953,7 @@ mod tests {
             make_object(1, "node", "a", make_attrs(&[("next", uref(2))])),
             make_object(2, "node", "b", make_attrs(&[("back", uref(1))])),
         ];
-        let plan = plan_new(&desired, &schema);
+        let plan = plan_new(&typed(&schema, desired), &schema);
 
         assert!(create_attrs(&plan, 1).contains_key("next"));
         assert!(!create_attrs(&plan, 2).contains_key("back"));
@@ -1975,7 +1980,7 @@ mod tests {
             make_object(1, "node", "a", make_attrs(&[("next", uref(2))])),
             make_object(2, "node", "b", make_attrs(&[("next", uref(1))])),
         ];
-        let plan = plan_new(&desired, &schema);
+        let plan = plan_new(&typed(&schema, desired), &schema);
 
         assert_eq!(plan.ops.len(), 2);
         assert!(plan.ops.iter().all(|op| matches!(op, Op::Create { .. })));

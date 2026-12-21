@@ -788,10 +788,10 @@ mod tests {
         // to disk and compared on resume, so they must not depend on the rust or
         // dependency versions. if this test breaks, cross-version resume broke.
         let ops = test_ops();
-        assert_eq!(ops[0].hashed(), 14541257797035054731);
+        assert_eq!(ops[0].hashed(), 18148548786773253298);
         assert_eq!(
             Journal::stable_file_name(Path::new("/tmp"), "test", &ops),
-            PathBuf::from("/tmp/test_journal_8658612431378404129.yaml")
+            PathBuf::from("/tmp/test_journal_16283322189711563818.yaml")
         );
     }
 

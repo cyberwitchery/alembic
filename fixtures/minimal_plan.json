@@ -144,6 +144,7 @@
           "device",
           "site"
         ],
+        "required": [],
         "fields": {
           "device": {
             "str": "leaf01"
@@ -177,6 +178,7 @@
           "device",
           "interface"
         ],
+        "required": [],
         "fields": {
           "device": {
             "ref": {
@@ -203,6 +205,7 @@
         "key": [
           "site"
         ],
+        "required": [],
         "fields": {
           "name": {
             "str": "FRA1"
@@ -226,6 +229,7 @@
         "key": [
           "ip"
         ],
+        "required": [],
         "fields": {
           "address": {
             "str": "10.0.0.10/24"
@@ -252,6 +256,7 @@
         "key": [
           "prefix"
         ],
+        "required": [],
         "fields": {
           "prefix": {
             "str": "10.0.0.0/24"

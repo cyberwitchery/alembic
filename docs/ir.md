@@ -129,7 +129,7 @@ objects:
 
 ## the tree
 
-loading joins every object with its type: each value is read once, by the type its field declares, into a tree of typed values. a `ref` field holds a reference, not a string that happens to be a uuid, an `int` field holds an integer whether the file wrote `1` or the backend answered `1.0`, and a field the schema does not declare is an error. everything after the load (planning, the plan file, what an adapter is handed) works on that tree and never looks a type up again.
+loading joins every object with its type: each value is read once, by the type its field declares, into a tree of typed values. a `ref` field holds a reference, not a string that happens to be a uuid, an `int` field holds an integer whether the file wrote `1` or the backend answered `1.0`, and a field the schema does not declare is an error. each node also carries what the later stages need of its type: its name, the names of its key fields and the names of its required fields. everything after the load (planning, the plan file, what an adapter is handed) works on that tree and never looks a type up again.
 
 a backend read is joined the same way, with one difference: its references hold backend ids. the engine turns them into uids through the state store before anything is compared (see `docs/identity.md`).
 

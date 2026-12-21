@@ -396,28 +396,45 @@ pub fn fields_to_json<I: RefId>(fields: &Fields<I>) -> JsonMap {
     )
 }
 
-/// what a node knows of its type: the name, and which fields form the key.
+/// what a node knows of its type: the name, which fields form the key, and
+/// which fields an object of it cannot be created without.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Type {
     pub name: TypeName,
     /// key field names, in schema order.
     pub key: Vec<String>,
+    /// the names of the fields the schema marks required, sorted.
+    pub required: Vec<String>,
 }
 
 impl Type {
+    /// a type that requires no field.
     pub fn new(name: impl Into<String>, key: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self {
             name: TypeName::new(name),
             key: key.into_iter().map(Into::into).collect(),
+            required: Vec::new(),
         }
     }
 
     /// the type `schema` declares under `name`.
     pub fn of(name: &str, schema: &TypeSchema) -> Arc<Self> {
+        let required = schema.fields.iter().filter(|(_, field)| field.required);
         Arc::new(Self {
             name: TypeName::new(name),
             key: schema.key.clone(),
+            required: required.map(|(name, _)| name.clone()).collect(),
         })
+    }
+
+    /// whether `field` is one of the key fields.
+    pub fn is_key(&self, field: &str) -> bool {
+        self.key.iter().any(|name| name == field)
+    }
+
+    /// whether the schema marks `field` required.
+    pub fn requires(&self, field: &str) -> bool {
+        self.required.iter().any(|name| name == field)
     }
 
     /// the key `fields` hold for this type.
@@ -593,7 +610,7 @@ impl Node {
 
     /// whether `field` is one of the key fields.
     pub fn is_key(&self, field: &str) -> bool {
-        self.ty.key.iter().any(|name| name == field)
+        self.ty.is_key(field)
     }
 
     /// every uid the node's fields reference.
@@ -634,7 +651,7 @@ impl Hash for Node {
 }
 
 /// a node as it is written out: its type by name, beside the names of its key
-/// fields.
+/// fields and of the fields it requires.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NodeRepr<F> {
@@ -642,6 +659,7 @@ struct NodeRepr<F> {
     #[serde(rename = "type")]
     type_name: TypeName,
     key: Vec<String>,
+    required: Vec<String>,
     fields: F,
 }
 
@@ -651,6 +669,7 @@ impl Serialize for Node {
             uid: self.uid,
             type_name: self.ty.name.clone(),
             key: self.ty.key.clone(),
+            required: self.ty.required.clone(),
             fields: &self.fields,
         }
         .serialize(serializer)
@@ -665,6 +684,7 @@ impl<'de> Deserialize<'de> for Node {
             ty: Arc::new(Type {
                 name: repr.type_name,
                 key: repr.key,
+                required: repr.required,
             }),
             fields: repr.fields,
             source: None,
@@ -763,9 +783,11 @@ impl<'de> Deserialize<'de> for Observed {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let repr = ObservedRepr::<Fields<BackendId>>::deserialize(deserializer)?;
         Ok(Observed {
+            // a read says how an object is keyed, not what creating one takes.
             ty: Arc::new(Type {
                 name: repr.type_name,
                 key: repr.key,
+                required: Vec::new(),
             }),
             backend_id: repr.backend_id,
             fields: repr.fields,
@@ -1671,8 +1693,13 @@ mod tests {
     }
 
     #[test]
-    fn a_node_round_trips_with_its_type_and_key_names() {
-        let tree = Tree::join(&inventory(json!({ "mtu": 1500, "sites": [SITE] }))).unwrap();
+    fn a_node_round_trips_with_its_type_its_key_and_what_it_requires() {
+        let mut inventory = inventory(json!({ "mtu": 1500, "sites": [SITE] }));
+        let device = inventory.schema.types.get_mut("device").unwrap();
+        for required in ["sites", "mtu"] {
+            device.fields.get_mut(required).unwrap().required = true;
+        }
+        let tree = Tree::join(&inventory).unwrap();
         let mut device = tree.get(uid(DEVICE)).unwrap().clone();
         device.source = Some(SourceLocation::file_line("inventory.yaml", 7));
 
@@ -1683,6 +1710,7 @@ mod tests {
                 "uid": DEVICE,
                 "type": "device",
                 "key": ["site", "name"],
+                "required": ["mtu", "sites"],
                 "fields": {
                     "site": { "ref": { "type": "site", "id": SITE } },
                     "name": { "str": "leaf01" },

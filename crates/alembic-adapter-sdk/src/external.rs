@@ -517,7 +517,7 @@ mod tests {
         // a create carries no backend id; one spelled onto it was dropped, and the
         // plan the operator read named a backend object the run never looked at.
         rejects::<Op>(
-            r#"{"op":"create","uid":"11111111-1111-1111-1111-111111111111","type_name":"device","desired":{"uid":"11111111-1111-1111-1111-111111111111","type":"device","key":["name"],"fields":{}},"backend_id":"7"}"#,
+            r#"{"op":"create","uid":"11111111-1111-1111-1111-111111111111","type_name":"device","desired":{"uid":"11111111-1111-1111-1111-111111111111","type":"device","key":["name"],"required":[],"fields":{}},"backend_id":"7"}"#,
             "backend_id",
         );
         rejects::<FieldChange>(

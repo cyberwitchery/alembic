@@ -159,6 +159,7 @@
           "device",
           "site"
         ],
+        "required": [],
         "fields": {
           "device": {
             "str": "spine01"
@@ -192,6 +193,7 @@
           "device",
           "interface"
         ],
+        "required": [],
         "fields": {
           "device": {
             "ref": {
@@ -221,6 +223,7 @@
         "key": [
           "site"
         ],
+        "required": [],
         "fields": {
           "name": {
             "str": "AMS1"
@@ -244,6 +247,7 @@
         "key": [
           "ip"
         ],
+        "required": [],
         "fields": {
           "address": {
             "str": "192.0.2.10/24"
@@ -273,6 +277,7 @@
         "key": [
           "prefix"
         ],
+        "required": [],
         "fields": {
           "description": {
             "str": "ams1 spine subnet"

@@ -360,6 +360,7 @@ mod tests {
             "uid": "22222222-2222-2222-2222-222222222222",
             "type": "dcim.device",
             "key": ["name"],
+            "required": [],
             "fields": {
                 "name": {"str": "leaf1"},
                 "site": {"ref": {
@@ -520,6 +521,7 @@ mod tests {
                 "uid": "22222222-2222-2222-2222-222222222222",
                 "type": "dcim.device",
                 "key": ["name"],
+                "required": [],
                 "fields": {"name": "leaf1"}
             }
         }))

@@ -24,6 +24,7 @@
           "uid": "11111111-1111-1111-1111-111111111111",
           "type": "dcim.site",
           "key": ["slug"],
+          "required": [],
           "fields": { "name": { "str": "Frankfurt 1" }, "slug": { "str": "fra1" } }
         },
         "changes": [
