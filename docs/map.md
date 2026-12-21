@@ -8,7 +8,7 @@ model, then `apply` to infrahub.
 
 a rule selects whole ir objects out of a flat list by their type (with optional
 field predicates) and re-emits them, using `${...}` templates with transforms to
-reshape keys and attrs.
+reshape their fields.
 
 ## running
 
@@ -30,30 +30,31 @@ migration using these steps.
 schema:
   types:
     location.site:
-      key:
-        slug: { type: slug }
+      key: [slug]
       fields:
+        slug: { type: slug }
         label: { type: string }
 rules:
   - name: sites
     match: "dcim.site"
     emit:
       type: location.site
-      key:
-        slug: "${key.slug}"
-      attrs:
-        label: "${attrs.name|upper}"
+      fields:
+        slug: "${fields.slug}"
+        label: "${fields.name|upper}"
 ```
 
 - `schema` is the target schema. the output inventory is validated against it,
   including reference integrity, before it is written.
 - each rule has a `match` selector and either one or more `emit` blocks or
   `emit: passthrough` (see below).
+- an emit writes one `fields:` map. which of those fields form the key is the
+  target schema's to say: the `key` of the emit's type names them.
 - a key a block does not define is a parse error, not a silent no-op, at every
   level of the spec: the top level takes `schema`, `rules`, `objects` and
   `transforms`; a
   rule takes `name`, `match`, `group_by`, `lookups`, `uids` and `emit`; an emit
-  takes `type` (or `kind`), `key`, `uid` and `attrs`; `schema` is the inventory
+  takes `type` (or `kind`), `uid` and `fields`; `schema` is the inventory
   schema, down to the keys a field declaration takes (`docs/ir.md`).
 
 ## match
@@ -63,12 +64,12 @@ rules:
 - an exact type name matches that type (`dcim.site`).
 - a trailing `*` is a prefix glob (`dcim.*` matches every `dcim.` type); a bare
   `*` matches every type.
-- predicates filter the matched objects, e.g. `dcim.device[attrs.role=leaf]`.
+- predicates filter the matched objects, e.g. `dcim.device[fields.role=leaf]`.
   quote the selector in yaml when it contains brackets.
 
 predicates address the same dotted namespace as templates (see vars below), so
-`[attrs.role=leaf]` tests the object's `role` attr and `[key.slug=fra1]` tests
-its key. the operators are `=`, `!=`, existence `[field]`, and absence
+`[fields.role=leaf]` tests the object's `role` field, a key field like any
+other. the operators are `=`, `!=`, existence `[field]`, and absence
 `[!field]`; chained predicates are ANDed.
 
 `=`/`!=` compare a field's scalar rendering, so an absent, null or non-scalar
@@ -87,10 +88,9 @@ rules:
     match: ipam.ipaddress
     emit:
       type: ipam.ipaddress
-      key: { address: "${key.address}" }
-      attrs:
-        address: "${attrs.address}"
-        assigned_object: "${attrs.assigned_interface}"
+      fields:
+        address: "${fields.address}"
+        assigned_object: "${fields.assigned_interface}"
   - name: rest
     match: "*"
     emit: passthrough
@@ -100,7 +100,7 @@ passthrough only emits objects no other rule emitted, so a `match: "*"` catch-al
 never collides with a specific rule, whatever the rule order. the passed-through
 type's schema is taken from the input, so the target `schema` need only declare
 the types you actually reshape; a type it declares keeps that declaration. a
-passed-through object is genuinely unchanged: key, attrs, and uid. `passthrough`
+passed-through object is genuinely unchanged: fields and uid. `passthrough`
 cannot be combined with `group_by`.
 
 a type that a passed-through type refers to through a `ref` or `list_ref`
@@ -123,8 +123,7 @@ location type they share. the spec's `objects:` list declares them once each:
 ```yaml
 objects:
   - type: dcim.locationtype
-    key: { name: Site }
-    attrs: { name: Site }
+    fields: { name: Site }
     uid: { v5: { type: dcim.locationtype, stable: site } }
 rules:
   - name: sites
@@ -133,8 +132,8 @@ rules:
       location_type: { v5: { type: dcim.locationtype, stable: site } }
     emit:
       type: dcim.location
-      key: { name: "${attrs.name}" }
-      attrs:
+      fields:
+        name: "${fields.name}"
         location_type: "${uids.location_type}"
 ```
 
@@ -144,21 +143,20 @@ they can spell: a `v5:` pair both sides derive the same way, as above, or a
 literal uuid. its type must be in the target `schema`, like any emit's.
 
 two `objects:` entries can reference each other without hand-deriving that uuid:
-on a schema-declared ref key or attr (including `list_ref` and refs nested in
-`list`/`map` attrs), the same `{ v5: { type, stable } }` expression is resolved
+on a schema-declared ref field (including `list_ref` and refs nested in
+`list`/`map` fields), the same `{ v5: { type, stable } }` expression is resolved
 to the uid string before the output inventory is validated. a literal uuid
-works too. the interpretation is ref-typed only, so a `json` attr whose value
+works too. the interpretation is ref-typed only, so a `json` field whose value
 happens to contain a `v5` key stays ordinary json:
 
 ```yaml
 objects:
   - type: dcim.manufacturer
-    key: { slug: nokia }
-    attrs: { name: Nokia }
+    fields: { slug: nokia, name: Nokia }
     uid: { v5: { type: dcim.manufacturer, stable: nokia } }
   - type: dcim.devicetype
-    key: { slug: srlinux }
-    attrs:
+    fields:
+      slug: srlinux
       model: SR Linux
       manufacturer: { v5: { type: dcim.manufacturer, stable: nokia } }
     uid: { v5: { type: dcim.devicetype, stable: srlinux } }
@@ -170,9 +168,9 @@ an emit's templates draw on a fixed set of vars derived from the matched source
 object, with no `from` extraction step:
 
 - `${uid}` and `${type}`: the source object's uid and type.
-- `${key.<field>}`: a key field, e.g. `${key.slug}`.
-- `${attrs.<field>}`: an attr field. nested attrs are addressable by path, so a
-  source attr `model: { fabric: ... }` is reachable as `${attrs.model.fabric}`.
+- `${fields.<field>}`: a field, key fields included, e.g. `${fields.slug}`.
+  nested values are addressable by path, so a source field
+  `model: { fabric: ... }` is reachable as `${fields.model.fabric}`.
 
 ## templates
 
@@ -181,9 +179,9 @@ strings support `${var}` substitution and `${var|transform|...}` pipelines
 preserves the value's type; embedded or transformed vars are coerced to text
 (numbers and bools to their natural form), while nulls, arrays, and objects in a
 template are an error. `slug` lowercases and collapses non-`[a-z0-9]` runs to a
-single `-`. the one exception to the coercion rule: in `attrs:` templates, a
-transformed lone placeholder keeps the transform's typed result (see transforms
-below).
+single `-`. the one exception to the coercion rule: in a field outside the key,
+a transformed lone placeholder keeps the transform's typed result (see
+transforms below).
 
 ## transforms
 
@@ -214,7 +212,7 @@ def ansible_os(platform):
 ```
 
 every top-level `def` becomes a transform, used through the same pipeline
-syntax: `${attrs.primary_ip|cidr_host}`. semantics:
+syntax: `${fields.primary_ip|cidr_host}`. semantics:
 
 - `${var|name}` resolves `name` against user transforms first, then the built-in
   four, so a user transform may shadow a built-in.
@@ -222,11 +220,12 @@ syntax: `${attrs.primary_ip|cidr_host}`. semantics:
   chaining is unchanged, so `${x|f|g(2)}` is `g(f(x), 2)`. literals are quoted
   strings (single or double, with `\\`, `\'`, `\"`, `\n`, `\t` escapes),
   integers, floats, and `true`/`false`, with no variable references.
-- typed returns: in `attrs:` templates a transformed value keeps its starlark
-  type (str/int/bool/list/dict mapped to json), so a transform returning a dict
-  lands in a `json`-typed attr as structured data. `key:` templates feed uid
-  derivation and stay strings: scalar returns are coerced, lists and dicts are
-  an error. embedded templates (`"a ${x|f} b"`) coerce to text as always.
+- typed returns: in a field outside the key a transformed value keeps its
+  starlark type (str/int/bool/list/dict mapped to json), so a transform
+  returning a dict lands in a `json`-typed field as structured data. a key
+  field feeds uid derivation and stays a string: scalar returns are coerced,
+  lists and dicts are an error. embedded templates (`"a ${x|f} b"`) coerce to
+  text as always.
 - `fail("message")` rejects a value; the error surfaces in the usual
   `rule <name>: ... in <context>` shape with a starlark traceback.
 - transforms are hermetic: no i/o, no `while`, no recursion, so they terminate
@@ -287,13 +286,13 @@ rewrites the references that point at it.
 
 for a 1:1 rule (one emit per matched source), this is automatic: map records
 the source-to-target uid for every re-identified object and rewrites `ref` /
-`list_ref` attrs through that map in a second pass. under the inherit default
-nothing moves and the pass is a no-op; it earns its keep when an emit declares
-a different identity (`uid: target`, a v5 expression).
+`list_ref` fields outside the key through that map in a second pass. under the
+inherit default nothing moves and the pass is a no-op; it earns its keep when
+an emit declares a different identity (`uid: target`, a v5 expression).
 
 ## lookups
 
-a `ref`/`list_ref` attr holds the uid of another object. a lookup follows that
+a `ref`/`list_ref` field holds the uid of another object. a lookup follows that
 ref and reads a field off the referenced object, so an emit can pull in a value
 from a related object rather than just the matched one.
 
@@ -303,18 +302,17 @@ rules:
     match: "dcim.device"
     lookups:
       status_label:
-        ref: "${attrs.status}"   # a uid, here the device's status ref
-        get: "attrs.label"       # field path on the referenced object
+        ref: "${fields.status}"  # a uid, here the device's status ref
+        get: "fields.label"      # field path on the referenced object
     emit:
       type: dcim.device
-      key:
-        name: "${key.name}"
-      attrs:
+      fields:
+        name: "${fields.name}"
         status: "${lookup.status_label}"
 ```
 
 each lookup binds `${lookup.<name>}` (mirroring `${uids.<name>}`), usable in
-`uids`, keys, and attrs.
+`uids` and `fields`.
 lookups are strict: a `ref` that is not a uuid, a uid not present in the input, or
 a missing `get` field is an error. lookups resolve against the input inventory, so
 the referenced object does not need to be emitted by any rule. this is how a
@@ -330,19 +328,18 @@ once per group (N to 1) instead of once per object. emits then draw on:
 - `${group.count}`: the number of members.
 - `${group.items.<path>}`: each member's value at `<path>`, collected into a list
   in member order (present, non-missing values only). paths use the per-object
-  namespace, so `${group.items.key.vid}` and `${group.items.attrs.name}` work.
+  namespace, so `${group.items.fields.vid}` and `${group.items.fields.name}` work.
 
 ```yaml
 rules:
   - name: vrfs
     match: "ipam.vlan"
-    group_by: "${attrs.vrf}"
+    group_by: "${fields.vrf}"
     emit:
       type: ipam.vrf
-      key:
+      fields:
         name: "${group.key}"
-      attrs:
-        vlans: "${group.items.key.vid}"
+        vlans: "${group.items.fields.vid}"
 ```
 
 grouping `ipam.vlan` objects with `vrf: blue` / `vrf: red` yields one `ipam.vrf`
@@ -365,16 +362,16 @@ rules:
       site:
         v5:
           type: "location.site"
-          stable: "slug=${attrs.site}"
+          stable: "slug=${fields.site}"
     emit:
       - type: location.site
-        key:
-          slug: "${attrs.site}"
+        fields:
+          slug: "${fields.site}"
         uid: "${uids.site}"
       - type: net.vrf
-        key:
-          name: "${attrs.vrf}"
-        attrs:
+        uid: "${uid}"
+        fields:
+          name: "${fields.vrf}"
           site: "${uids.site}"
 ```
 

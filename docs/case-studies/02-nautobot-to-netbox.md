@@ -35,36 +35,35 @@ shown as yaml for readability
 schema:
   types:
     extras.status:
-      key:
+      key: [name]
+      fields:
         name: { type: string }
     dcim.location:
-      key:
-        name: { type: string }
+      key: [name]
       fields:
+        name: { type: string }
         status: { type: ref, target: extras.status }
     dcim.device:
-      key:
-        name: { type: slug }
+      key: [name]
       fields:
+        name: { type: slug }
         status: { type: ref, target: extras.status }
         role: { type: string }
         location: { type: ref, target: dcim.location }
 objects:
   - uid: 99999999-9999-9999-9999-999999999999
     type: extras.status
-    key:
+    fields:
       name: Active
   - uid: aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa
     type: dcim.location
-    key:
+    fields:
       name: "Frankfurt DC1"
-    attrs:
       status: 99999999-9999-9999-9999-999999999999
   - uid: bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb
     type: dcim.device
-    key:
+    fields:
       name: leaf01
-    attrs:
       status: 99999999-9999-9999-9999-999999999999
       role: leaf
       location: aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa
@@ -84,16 +83,15 @@ nautobot objects into it
 schema:
   types:
     dcim.site:
-      key:
-        slug: { type: slug }
+      key: [slug]
       fields:
         name: { type: string }
         slug: { type: slug }
         status: { type: string }
     dcim.device:
-      key:
-        name: { type: slug }
+      key: [name]
       fields:
+        name: { type: slug }
         status: { type: string }
         role: { type: string }
         site: { type: ref, target: dcim.site }
@@ -103,14 +101,12 @@ rules:
   - name: locations-to-sites
     match: "dcim.location"
     lookups:
-      status_name: { ref: "${attrs.status}", get: "key.name" }
+      status_name: { ref: "${fields.status}", get: "fields.name" }
     emit:
       type: dcim.site
-      key:
-        slug: "${key.name|slug}"
-      attrs:
-        name: "${key.name}"
-        slug: "${key.name|slug}"
+      fields:
+        name: "${fields.name}"
+        slug: "${fields.name|slug}"
         status: "${lookup.status_name|lower}"
 
   # devices keep their type but the `location` relation becomes `site`. because
@@ -119,15 +115,14 @@ rules:
   - name: devices
     match: "dcim.device"
     lookups:
-      status_name: { ref: "${attrs.status}", get: "key.name" }
+      status_name: { ref: "${fields.status}", get: "fields.name" }
     emit:
       type: dcim.device
-      key:
-        name: "${key.name}"
-      attrs:
+      fields:
+        name: "${fields.name}"
         status: "${lookup.status_name|lower}"
-        role: "${attrs.role}"
-        site: "${attrs.location}"
+        role: "${fields.role}"
+        site: "${fields.location}"
 ```
 
 run it:
@@ -139,20 +134,32 @@ alembic map -f nautobot-ir.json \
 ```
 
 the result is in netbox's vocabulary. the location's name `Frankfurt DC1` becomes
-a site with slug `frankfurt-dc1`, and the device's `site` ref points at that new
-site:
+a site with slug `frankfurt-dc1`, and the device's `site` ref points at that
+site, which answers to the uid the location had. the `objects` of the committed
+copy, mapped:
 
 ```json
-{
-  "type": "dcim.site",
-  "key": { "slug": "frankfurt-dc1" },
-  "attrs": { "name": "Frankfurt DC1", "slug": "frankfurt-dc1", "status": "active" }
-}
-{
-  "type": "dcim.device",
-  "key": { "name": "leaf01" },
-  "attrs": { "role": "leaf", "site": "<new dcim.site uid>", "status": "active" }
-}
+[
+  {
+    "uid": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+    "type": "dcim.device",
+    "fields": {
+      "name": "leaf01",
+      "role": "leaf",
+      "site": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+      "status": "active"
+    }
+  },
+  {
+    "uid": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+    "type": "dcim.site",
+    "fields": {
+      "name": "Frankfurt DC1",
+      "slug": "frankfurt-dc1",
+      "status": "active"
+    }
+  }
+]
 ```
 
 ## 3) apply to netbox
@@ -174,7 +181,7 @@ alembic apply -p /tmp/plan.json \
   translation: the netbox site *is* the nautobot location under one uid, and a
   later rename in either vocabulary stays an update. netbox assigns its own
   backend ids on apply, remembered in netbox's own state file.
-- the slug derivation changes the key alone; identity does not move, so the
+- the slug derivation changes the key field alone; identity does not move, so the
   device ref is already correct without any rewiring.
 - nautobot models `status` as a reference to a status object, while netbox wants
   a status string. the `lookups` block follows that reference, reads the status

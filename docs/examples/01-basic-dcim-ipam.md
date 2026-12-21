@@ -23,9 +23,7 @@ interface assignment:
 
 ```yaml
     ipam.ipaddress:
-      key:
-        address:
-          type: ip_address
+      key: [address]
       fields:
         address:
           type: ip_address
@@ -39,9 +37,7 @@ objects:
   # ...
   - uid: "c4a0c0f0-ef8a-4c7f-9b0a-2ff3a4d14fd1"
     type: ipam.ipaddress
-    key:
-      address: "10.0.0.10/24"
-    attrs:
+    fields:
       address: "10.0.0.10/24"
       assigned_interface: "5a1c43a4-4f52-4d07-8a2f-88ad1fbdf8c0"  # the eth0 interface
       description: "leaf01 eth0"
@@ -62,7 +58,7 @@ points at its interface under the uids you authored. the spec is
 schema:
   types:
     ipam.ipaddress:
-      key: {address: {type: ip_address}}
+      key: [address]
       fields:
         address: {type: ip_address}
         assigned_object: {type: ref, target: dcim.interface}
@@ -72,11 +68,10 @@ rules:
     match: ipam.ipaddress
     emit:
       type: ipam.ipaddress
-      key: {address: "${key.address}"}
-      attrs:
-        address: "${attrs.address}"
-        assigned_object: "${attrs.assigned_interface}"
-        description: "${attrs.description}"
+      fields:
+        address: "${fields.address}"
+        assigned_object: "${fields.assigned_interface}"
+        description: "${fields.description}"
   - name: rest
     match: "*"
     emit: passthrough

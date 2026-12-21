@@ -21,12 +21,10 @@ it names the ip's interface assignment `assigned_interface`:
 
 ```yaml
   - type: dcim.site
-    key: {slug: "fra1"}
-    attrs: {name: "Frankfurt DC1", slug: "fra1"}
+    fields: {name: "Frankfurt DC1", slug: "fra1"}
   # ...
   - type: ipam.ipaddress
-    key: {address: "10.0.0.10/24"}
-    attrs:
+    fields:
       address: "10.0.0.10/24"
       assigned_interface: "5a1c43a4-..."  # the eth0 interface
 ```
@@ -58,10 +56,9 @@ rules:
     match: ipam.ipaddress
     emit:
       type: ipam.ipaddress
-      key: {address: "${key.address}"}
-      attrs:
-        address: "${attrs.address}"
-        assigned_object: "${attrs.assigned_interface}"
+      fields:
+        address: "${fields.address}"
+        assigned_object: "${fields.assigned_interface}"
   - name: rest
     match: "*"
     emit: passthrough
@@ -89,15 +86,13 @@ adds the status, location type and prefix nautobot requires
 ```yaml
 objects:
   - type: extras.status
-    key: {name: Active}
+    fields: {name: Active}
     uid: {v5: {type: extras.status, stable: Active}}
   - type: dcim.locationtype
-    key: {name: Site}
-    attrs: {name: Site, content_types: ["dcim.device"]}
+    fields: {name: Site, content_types: ["dcim.device"]}
     uid: {v5: {type: dcim.locationtype, stable: site}}
   - type: ipam.prefix
-    key: {prefix: "10.0.0.0/24"}
-    attrs: {prefix: "10.0.0.0/24", status: {uid: {type: extras.status, stable: Active}}}
+    fields: {prefix: "10.0.0.0/24", status: {v5: {type: extras.status, stable: Active}}}
     uid: {v5: {type: ipam.prefix, stable: "10.0.0.0/24"}}
 rules:
   - name: sites-to-locations
@@ -107,9 +102,8 @@ rules:
       active: {v5: {type: extras.status, stable: Active}}
     emit:
       type: dcim.location
-      key: {name: "${attrs.name}"}
-      attrs:
-        name: "${attrs.name}"
+      fields:
+        name: "${fields.name}"
         location_type: "${uids.location_type}"
         status: "${uids.active}"
   - name: devices
@@ -118,12 +112,11 @@ rules:
       active: {v5: {type: extras.status, stable: Active}}
     emit:
       type: dcim.device
-      key: {name: "${key.name}"}
-      attrs:
-        name: "${attrs.name}"
-        location: "${attrs.site}"
-        role: "${attrs.role}"
-        device_type: "${attrs.device_type}"
+      fields:
+        name: "${fields.name}"
+        location: "${fields.site}"
+        role: "${fields.role}"
+        device_type: "${fields.device_type}"
         status: "${uids.active}"
   # ... 1:1 rules for the role, manufacturer, device type and interface
   - name: ip-addresses
@@ -134,22 +127,20 @@ rules:
     emit:
       - type: ipam.ipaddress
         uid: "${uid}"
-        key: {address: "${key.address}"}
-        attrs:
-          address: "${attrs.address}"
+        fields:
+          address: "${fields.address}"
           status: "${uids.active}"
           parent: "${uids.parent}"
       - type: ipam.ipaddresstointerface
         uid: {v5: {type: ipam.ipaddresstointerface, stable: "${uid}#interface"}}
-        key: {ip_address: "${uid}", interface: "${attrs.assigned_interface}"}
-        attrs: {ip_address: "${uid}", interface: "${attrs.assigned_interface}"}
+        fields: {ip_address: "${uid}", interface: "${fields.assigned_interface}"}
 ```
 
 `dcim.site` becomes `dcim.location` keyed by the human name and typed
 by the one `Site` location type the spec's `objects:` declares, which
 allows devices. no source object models that type, so the location
 reaches it by deriving the same `v5` uid. the `Active` status is
-nautobot's own: declared by key alone, plan adopts it rather than
+nautobot's own: declared by its key field alone, plan adopts it rather than
 creating one. the rules and the prefix reach it through its `v5` uid.
 the device's `site` relation becomes `location`. the site, role and type
 rules are 1:1 and keep their source uids, so the device's refs stay

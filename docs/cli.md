@@ -33,7 +33,7 @@ file is written, so it means the whole command succeeded. the json shape:
   "errors": [
     {
       "error": {
-        "kind": "extra_attr_field",
+        "kind": "extra_field",
         "detail": { "type_name": "dcim.site", "field": "bogus" }
       },
       "source": { "file": "/srv/intent/inventory.yaml", "line": 13, "column": null }
@@ -46,9 +46,9 @@ every error carries its variant as `kind` and that variant's named fields as
 `detail`, so a consumer switches on the kind instead of matching the rendered
 message, and `source` carries the `file`/`line`/`column` the printed report
 resolves. `source` is `null` when the error cannot be resolved to an object,
-which happens two ways: `missing_type` and `missing_key` carry no type, key or
-field to resolve through, so they are `null` in every run (an object whose
-`type:` or `key:` is left empty produces one), and a schema-level error
+which happens two ways: `missing_type` carries no type or field to resolve
+through, so it is `null` in every run (an object whose `type:` is left empty
+produces one), and a schema-level error
 resolves through an object of the type it is about, so it is `null` when the
 inventory declares no objects for that type. a consumer treats `source` as
 nullable for every kind rather than for a known set. the loader canonicalizes,
@@ -158,7 +158,7 @@ NETBOX_URL=https://netbox.example.com NETBOX_TOKEN=$NETBOX_TOKEN \
 - `--report` prints a read-only drift report and exits without writing a plan file or saving state; `-o`/`--output` writes that report as json, or yaml for a `.yaml`/`.yml` path (optional: without it the report is the printed summary only). it exits `2` when the report finds drift and `0` when it finds none; an error exits with one of the other [exit codes](#exit-codes)
 - saving nothing, `--report` and `--dry-run` take the state lock shared (see [state](state.md)), so two of them can run at once in the same directory
 - `--report` and `--dry-run` are mutually exclusive (both exit without applying); passing both is rejected at parse time
-- accepts any type string and arbitrary attrs (schema validation is required)
+- accepts any type string and arbitrary fields (schema validation is required)
 
 ### drift report
 
@@ -216,15 +216,36 @@ being truncated. the json shape:
   "changed": [
     {
       "type_name": "dcim.site",
-      "key": { "slug": "fra1" },
-      "changes": [{ "field": "status", "from": "planned", "to": "active" }]
+      "key": { "slug": { "str": "fra1" } },
+      "changes": [
+        {
+          "field": "description",
+          "from": { "str": "primary site" },
+          "to": { "str": "frankfurt, hall 2" }
+        }
+      ]
     }
   ],
-  "missing": [{ "type_name": "dcim.device", "key": { "name": "leaf02" } }],
-  "extra": [{ "type_name": "dcim.device", "key": { "name": "leaf01" } }],
-  "schema_preview": { "created_fields": ["dcim.device.asset_tag"] }
+  "missing": [
+    { "type_name": "dcim.device", "key": { "name": { "str": "leaf02" } } }
+  ],
+  "extra": [
+    { "type_name": "dcim.device", "key": { "name": { "str": "leaf01" } } }
+  ],
+  "schema_preview": {},
+  "state": {
+    "storage": "local",
+    "location": "./.alembic/state/external-2d20aa1d.json",
+    "present": true,
+    "backend": { "adapter": "external", "instance": "agent-fixtures" },
+    "bindings_loaded": 2
+  },
+  "matching": { "by_state": 1, "by_key": 0, "adopted": 0, "to_create": 1 }
 }
 ```
+
+a `key` and a change's `from` and `to` are written with their type, as a plan
+writes them (`docs/plan.md`).
 
 the report also carries `adopted` and `superseded` when the run bound identity
 (see plan above), omitted when empty; they describe identity memory, not
@@ -522,7 +543,7 @@ of parsing the version string:
     "django",
     "external"
   ],
-  "external_protocol": 1,
+  "external_protocol": 2,
   "state_backends": [
     "file",
     "postgres"

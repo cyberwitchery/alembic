@@ -74,7 +74,8 @@ at the chokepoint, with one test that a command reaches it.
 the built-in adapters follow the same value-space contract external adapters are
 held to (`docs/external-adapters.md`): backend constraints an adapter provisions
 are at most as strict as core validation, values a read answers land back in
-alembic's value space, and refs are in uid space. `format_regex` in core is the
+alembic's value space, and a ref a read answers names the id the backend holds
+for its target, which the engine turns into a uid. `format_regex` in core is the
 written-down half of the first clause; a new adapter follows all three.
 
 ## e2e

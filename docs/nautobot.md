@@ -34,14 +34,18 @@ url: https://nautobot.example.com
 token: nautobot_xxx_replace_me
 ```
 
-## attrs mapping
+## field mapping
 
 - field routing is schema-driven: native fields are sent directly, and known custom fields are
   bundled under `custom_fields`.
-- `tags` in `attrs` should be a list of strings; the adapter sends each as a tag input naming it,
+- `tags` in `fields` should be a list of strings; the adapter sends each as a tag input naming it,
   and reads an object's tags back by name.
 - nested references should be provided as alembic uids (string UUIDs). the adapter resolves those
   to nautobot UUIDs before sending requests, including refs nested in list and map fields.
+- on observe, a ref-typed field holds the nautobot UUID it was returned with, and the engine
+  turns it into the uid of that object (`docs/engine.md`). a nested object names its type by
+  its `url`, ahead of the target the schema declares.
+- create and update bodies carry the key fields along with the rest.
 
 ## generic foreign keys
 
@@ -49,12 +53,12 @@ nautobot writes a generic foreign key as two fields, a content type and an id
 (`termination_a_type` + `termination_a_id` on a cable, `assigned_object_type` +
 `assigned_object_id`), and reads them back the same way. declare both halves:
 the type as a `string` holding the content type, the id as a `ref` to the type
-it points at. the id half resolves like any ref, a uid on write and back to the
-uid on read:
+it points at. the id half resolves like any ref: a uid on write, and on read
+the nautobot UUID the engine turns back into that uid:
 
 ```yaml
 dcim.cable:
-  key: {label: {type: string}}
+  key: [label]
   fields:
     label: {type: string}
     status: {type: ref, target: extras.status}
@@ -70,7 +74,7 @@ no nautobot field and are refused at plan; reshape them in a map.
 
 ## custom fields and tags
 
-- observe flattens `custom_fields` and `tags` into `attrs` for diffing and import. nautobot
+- observe flattens `custom_fields` and `tags` into `fields` for diffing and import. nautobot
   returns an object's tags as briefs carrying only an id, so a read that meets one lists the
   tags once to name them.
 - on apply, custom fields and tags are only sent when the object type advertises support

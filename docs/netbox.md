@@ -23,28 +23,35 @@ which is the version it is validated against. use that pin when reporting a comp
 - if a type has no REST endpoint in netbox, apply/observe will fail unless the
   netbox custom objects plugin is installed (see below).
 
-## attrs mapping
+## field mapping
 
 - field routing is schema-driven: native fields are sent directly, and known custom fields are
   bundled under `custom_fields`.
-- `tags` in `attrs` should be a list of strings; the adapter expands them to netbox tag inputs.
+- `tags` in `fields` should be a list of strings; the adapter expands them to netbox tag inputs.
 - nested references should be provided as alembic uids (string UUIDs). the adapter resolves those
   to backend integer ids before sending requests, including refs nested in list and map fields.
 - if a referenced uid cannot be resolved (not in state or created earlier in the same apply),
   apply fails with a missing reference error.
+- on observe, a ref-typed field holds the backend id netbox returned, and the engine turns
+  it into the uid of that object (`docs/engine.md`). a nested object names its type by its
+  `url`, ahead of the target the schema declares.
+- a generic foreign key (an ip's `assigned_object`, a cable's terminations) is observed as
+  a ref to the type its content type names, and is left out when the schema does not
+  declare that type.
+- create and update bodies carry the key fields along with the rest.
 - apply sends creates, updates and deletes of one type in bulk requests of up to 100 objects,
   which netbox writes all or nothing. a batch netbox refuses is sent again one object at a time.
 
 ## keys and matching
 
 - keys are used to bootstrap state when no mapping exists.
-- keys are structured maps; the adapter uses the schema key fields when observing objects.
+- a key is the object's key fields, as netbox returned them when observing.
 - key fields are used as query filters when resolving backend ids for updates/deletes.
 - key matching uses the canonical JSON form of the key map.
 
 ## custom fields and tags
 
-- observe flattens `custom_fields` and `tags` into `attrs` for diffing and import.
+- observe flattens `custom_fields` and `tags` into `fields` for diffing and import.
 - on apply, custom fields and tags are only sent when the object type advertises support
   via the `features` set.
 - provisioning creates missing custom fields on apply and converges existing ones;
@@ -113,7 +120,7 @@ for example, a site field declared as an enum:
 
 ```yaml
 dcim.site:
-  key: {slug: {type: slug}}
+  key: [slug]
   fields:
     name: {type: string}
     slug: {type: slug}
@@ -150,7 +157,7 @@ will provision them as custom objects on `apply` using the netbox custom objects
 - creates custom object types for missing schema types
 - refuses, at plan as at apply, a custom object field name netbox would reject: only
   letters, digits and `_` are allowed
-- creates custom object type fields for schema keys + fields, carrying the same
+- creates custom object type fields for the schema's fields, carrying the same
   `description`, `required` and `validation_regex` a native custom field carries
 - converges a field the type already has onto those three, additively as above: the
   field's type is left alone, and a property the schema does not declare keeps

@@ -53,7 +53,7 @@ schema:
 - `repository_root` (required) - `schema_path` must be inside it.
 - `repository_id` or `repository_name` (one required) - a name is resolved to an id.
 
-## attrs mapping
+## field mapping
 
 - attribute routing is schema-driven:
   - string-like types (`string`, `text`, `uuid`, `date`, `datetime`, `time`, `ip_address`, `cidr`,
@@ -64,10 +64,14 @@ schema:
   - `list` maps to `ListAttribute` inputs.
 - refs should be alembic uids (string UUIDs). the adapter resolves them to infrahub ids
   via state and sends `RelatedNodeInput { id }`.
+- on observe, a relationship holds the infrahub id of its peer, and the engine turns it
+  into the uid of that object (`docs/engine.md`).
 
 ## keys and matching
 
-- key fields are used to derive the object key when observing.
+- an observed object's key is its key fields, as infrahub returned them.
+- provisioning writes a kind's human-friendly id from its key: the key attributes in the
+  order `key` lists them, then the key relationships.
 - to make a new field the key of a kind that already has nodes, declare it
   under `fields` with a value on every object and apply that with `--provision`,
   then name it in `key`. every node of the kind needs a value first, including

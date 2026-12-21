@@ -23,7 +23,7 @@ publishes without making either host layout canonical.
 - relationships hold alembic uids, never backend ids
 - a uid is assigned once: an edit or a rename carries it, and recomputing it
   creates a different object
-- removing an attr stops managing it; setting it to `null` clears it
+- removing a field stops managing it; setting it to `null` clears it
 - an update writes the full declared projection, not only the plan's `changes`
 - `plan` never writes schema; `apply` does only under `--provision`
 - planning can persist identity adoption unless `--report` or `--dry-run`
@@ -82,7 +82,7 @@ adapter's method log:
 it needs `python3` and a built cli; set `ALEMBIC` to run something other than
 `cargo run -q -p alembic-cli --`. the exercises cover a uid carried through a
 rename (and the same rename with a recomputed uid, which is a create beside a
-delete), a ref holding a backend id failing validation, an absent attr against a
+delete), a ref holding a backend id failing validation, an absent field against a
 null one, an undeclared object surfacing as `extra` while its delete is refused,
 and `apply` reaching `ensure_schema` only under `--provision`.
 
