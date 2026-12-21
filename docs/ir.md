@@ -18,6 +18,7 @@ attrs: { ... }
 - `type`: canonical type id for the object (any string).
 - `key`: structured key used for matching when no state mapping exists.
 - `attrs`: payload for the object. alembic validates structure and references against the schema.
+- a key field written again in `attrs` is the same field, so both have to hold the same value.
 - `type` may also be spelled `kind`; no other key is accepted, so a typo'd `attrs` is a parse error rather than an object that silently has none.
 
 ## schema

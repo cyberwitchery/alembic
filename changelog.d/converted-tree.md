@@ -1,0 +1,1 @@
+- `alembic-core`: `tree::Tree::join` joins an inventory with its schema into a tree of typed values, each read once by its field's type, with a key field held once among the fields; it fails with the report `validate_inventory` gives

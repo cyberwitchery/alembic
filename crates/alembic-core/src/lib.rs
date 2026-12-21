@@ -1,6 +1,7 @@
 //! core ir and validation primitives for alembic.
 
 pub mod ir;
+pub mod tree;
 pub mod validation;
 
 pub use ir::{
