@@ -1627,6 +1627,114 @@ mod tests {
         assert_eq!(report.applied[0].backend_id, None);
     }
 
+    #[tokio::test]
+    async fn apply_deletes_an_unbound_object_it_finds_by_key() {
+        let server = MockServer::start();
+        let dir = tempdir().unwrap();
+        mock_content_types(&server);
+        mock_empty_custom_fields(&server);
+        let site_id = "33333333-3333-3333-3333-333333333333";
+        let lookup = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api/dcim/sites/")
+                .query_param("name", "FRA1");
+            then.status(200)
+                .json_body(page(json!([{ "id": site_id, "name": "FRA1" }])));
+        });
+        let delete = server.mock(|when, then| {
+            when.method(DELETE)
+                .path(format!("/api/dcim/sites/{site_id}/"));
+            then.status(204);
+        });
+
+        let ops = vec![Op::Delete {
+            uid: uid(1),
+            type_name: TypeName::new("dcim.site"),
+            key: key("name", json!("FRA1")),
+            backend_id: None,
+            refs: Default::default(),
+        }];
+
+        let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
+        let report = adapter
+            .write(&site_schema(), &ops, &state(dir.path()))
+            .await
+            .unwrap();
+
+        assert_eq!(report.applied.len(), 1);
+        lookup.assert_calls(1);
+        delete.assert_calls(1);
+    }
+
+    #[tokio::test]
+    async fn a_resumed_apply_updates_the_object_the_earlier_run_created() {
+        // the create of a deferred-ref pair is journaled as done and the update is
+        // still pending: the re-run must not create again, and the update must reach
+        // the object the first run made through the id the journal recorded.
+        let server = MockServer::start();
+        let dir = tempdir().unwrap();
+        mock_content_types(&server);
+        mock_empty_custom_fields(&server);
+        let site_id = "22222222-2222-2222-2222-222222222222";
+        let create = server.mock(|when, then| {
+            when.method(POST).path("/api/dcim/sites/");
+            then.status(201).json_body(json!({
+                "id": "99999999-9999-9999-9999-999999999999",
+                "name": "FRA1"
+            }));
+        });
+        let patch = server.mock(|when, then| {
+            when.method(PATCH)
+                .path(format!("/api/dcim/sites/{site_id}/"));
+            then.status(200)
+                .json_body(json!({ "id": site_id, "name": "FRA1" }));
+        });
+
+        let desired = Object::new(
+            uid(1),
+            TypeName::new("dcim.site"),
+            key("name", json!("FRA1")),
+            attrs(json!({ "name": "FRA1", "slug": "fra1" })),
+        )
+        .unwrap();
+        let ops = vec![
+            Op::Create {
+                uid: uid(1),
+                type_name: TypeName::new("dcim.site"),
+                desired: desired.clone(),
+            },
+            Op::Update {
+                uid: uid(1),
+                type_name: TypeName::new("dcim.site"),
+                desired,
+                changes: vec![],
+                backend_id: None,
+            },
+        ];
+
+        let state = state(dir.path()).with_journal_dir(dir.path().to_path_buf());
+        let mut journal = alembic_adapter_sdk::journal::Journal::load_or_create_with_file(
+            dir.path(),
+            &state.journal_scope("nautobot"),
+            &ops,
+        )
+        .await
+        .unwrap();
+        journal
+            .mark_op_as_done(&ops[0], Some(&BackendId::String(site_id.to_string())))
+            .await
+            .unwrap();
+        drop(journal);
+
+        let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
+        let report = adapter.write(&site_schema(), &ops, &state).await.unwrap();
+
+        create.assert_calls(0);
+        patch.assert_calls(1);
+        assert_eq!(report.applied.len(), 1);
+        assert_eq!(report.previously_applied_count, Some(1));
+    }
+
     // a non-slug custom field name must be created with `key` = the field name
     // so the read/detect/write paths (which key on `field.key`) match it.
     // nautobot has no writable `name`; sending `name` lets it derive `key` by
