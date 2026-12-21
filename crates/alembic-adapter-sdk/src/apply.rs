@@ -1563,6 +1563,8 @@ mod tests {
     #[derive(Default)]
     struct Plain {
         created: Vec<String>,
+        // every update and delete, by the id it names
+        changed: Vec<String>,
         refuses: Option<&'static str>,
     }
 
@@ -1601,17 +1603,19 @@ mod tests {
         async fn update(
             &mut self,
             _type_name: &TypeName,
-            _id: &BackendId,
+            id: &BackendId,
             _fields: &Fields<BackendId>,
         ) -> Result<(), PlainError> {
+            self.changed.push(format!("update {id}"));
             Ok(())
         }
 
         async fn delete(
             &mut self,
             _type_name: &TypeName,
-            _id: &BackendId,
+            id: &BackendId,
         ) -> Result<(), PlainError> {
+            self.changed.push(format!("delete {id}"));
             Ok(())
         }
 
@@ -1659,6 +1663,8 @@ mod tests {
         let ops = [
             create(site(1, "FRA1")),
             create(site(2, "FRA2")),
+            update(site(3, "FRA3"), Some(30)),
+            update(site(4, "FRA4"), Some(40)),
             delete(&site(5, "FRA5"), Some(50)),
             delete(&site(6, "FRA6"), Some(60)),
         ];
@@ -1666,6 +1672,23 @@ mod tests {
         let report = write(&state_binding(&[]), &ops, &mut writer).unwrap();
 
         assert_eq!(writer.created, ["dcim.site", "dcim.site"]);
-        assert_eq!(report.applied.len(), 4);
+        assert_eq!(
+            writer.changed,
+            ["update 30", "update 40", "delete 50", "delete 60"]
+        );
+        assert_eq!(report.applied.len(), 6);
+    }
+
+    #[test]
+    fn a_write_error_prints_the_error_behind_it_when_debugged() {
+        let lookup: Box<dyn StdError + Send + Sync> = "the backend went away".into();
+        let err = WriteError::Resolve {
+            of: "dcim.site".to_string(),
+            source: Cause::new(lookup),
+        };
+        assert!(
+            format!("{err:?}").contains("the backend went away"),
+            "{err:?}"
+        );
     }
 }
