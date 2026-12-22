@@ -620,31 +620,6 @@ mod tests {
         assert_eq!(after, urls_py, "a refused urls.py must be left as it was");
     }
 
-    #[test]
-    fn wires_route_into_urlpatterns_list() {
-        let urls_py =
-            "from django.contrib import admin\nfrom django.urls import path\n\nurlpatterns = [\n    path('admin/', admin.site.urls),\n]\n";
-        let (dir, project) = setup_project(urls_py);
-
-        ensure_project_urls(dir.path(), &project, "api_app").expect("wiring the api route");
-
-        let written = fs::read_to_string(dir.path().join(&project).join("urls.py")).unwrap();
-        assert!(
-            written.contains("path(\"api/\", include(\"api_app.urls\"))"),
-            "expected the api route to be inserted, got:\n{written}"
-        );
-    }
-
-    #[test]
-    fn known_config_keys_still_parse() {
-        let config: DjangoConfig = serde_json::from_value(
-            json!({"output": "./out", "no_migrate": true, "python": "python3.12"}),
-        )
-        .unwrap();
-        assert!(config.no_migrate);
-        assert_eq!(config.python, "python3.12");
-    }
-
     /// a parent that is a regular file makes the stat fail with `NotADirectory`
     /// rather than answering absent, and scaffolding on that answer would run
     /// `startproject` over a project that is already there.

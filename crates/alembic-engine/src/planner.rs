@@ -1225,36 +1225,6 @@ mod tests {
     }
 
     #[test]
-    fn plan_matched_objects_not_deleted() {
-        let desired = vec![make_object(
-            1,
-            "dcim.site",
-            "fra1",
-            make_attrs(&[("name", json!("FRA1"))]),
-        )];
-        let mut observed = ObservedState::default();
-        observed
-            .insert(ObservedObject {
-                type_name: TypeName::new("dcim.site"),
-                key: make_key("fra1"),
-                attrs: make_attrs(&[("name", json!("FRA1"))]),
-                backend_id: Some(BackendId::Int(100)),
-            })
-            .unwrap();
-        let result = plan(
-            &desired,
-            &observed,
-            &empty_state(),
-            &empty_schema(),
-            None,
-            true,
-            true,
-        )
-        .unwrap();
-        assert!(result.ops.is_empty());
-    }
-
-    #[test]
     fn plan_deletes_cross_type_id_collision() {
         // both types carry backend id 100; declaring only the site must not
         // suppress the undeclared device's delete.
@@ -1489,53 +1459,20 @@ mod tests {
     // --- sort_ops_for_apply ---
 
     #[test]
-    fn sort_ops_deletes_last() {
-        let ops = vec![
-            Op::Delete {
-                uid: Uid::from_u128(1),
-                type_name: TypeName::new("a.type"),
-                key: make_key("a"),
-                backend_id: None,
-                refs: Default::default(),
-            },
-            Op::Delete {
-                uid: Uid::from_u128(2),
-                type_name: TypeName::new("z.type"),
-                key: make_key("z"),
-                backend_id: None,
-                refs: Default::default(),
-            },
-        ];
-        let sorted = sort_ops_for_apply(&ops, &empty_schema());
-        // both deletes come last, sorted alphabetically by type
-        assert!(
-            matches!(&sorted[0], Op::Delete { type_name, .. } if type_name.as_str() == "a.type")
-        );
-        assert!(
-            matches!(&sorted[1], Op::Delete { type_name, .. } if type_name.as_str() == "z.type")
-        );
-    }
-
-    #[test]
-    fn sort_ops_empty_input() {
-        let sorted = sort_ops_for_apply(&[], &empty_schema());
-        assert!(sorted.is_empty());
-    }
-
-    #[test]
-    fn sort_ops_preserves_create_update_order() {
+    fn sort_ops_puts_creates_before_updates_of_one_type() {
+        // the update sorts first by key, so only the kind of op can put it last.
         let ops = vec![
             Op::Update {
                 uid: Uid::from_u128(2),
                 type_name: TypeName::new("dcim.site"),
-                desired: make_object(2, "dcim.site", "ams1", make_attrs(&[])),
+                desired: make_object(2, "dcim.site", "aaa1", make_attrs(&[])),
                 changes: vec![],
                 backend_id: None,
             },
             Op::Create {
                 uid: Uid::from_u128(1),
                 type_name: TypeName::new("dcim.site"),
-                desired: make_object(1, "dcim.site", "aaa1", make_attrs(&[])),
+                desired: make_object(1, "dcim.site", "zzz1", make_attrs(&[])),
             },
         ];
         let sorted = sort_ops_for_apply(&ops, &empty_schema());

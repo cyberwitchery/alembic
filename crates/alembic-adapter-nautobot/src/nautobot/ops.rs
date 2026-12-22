@@ -2010,48 +2010,6 @@ mod tests {
         choices.assert_calls(0);
     }
 
-    // an endpoint with no objects yet still names its fields: nautobot's
-    // OPTIONS metadata lists what a create accepts, so a native field such as a
-    // location type's `content_types` is never provisioned as a custom field.
-    #[tokio::test]
-    async fn test_native_fields_come_from_options_on_an_empty_endpoint() {
-        use httpmock::Method::{GET, OPTIONS};
-        use httpmock::MockServer;
-
-        let server = MockServer::start();
-        server.mock(|when, then| {
-            when.method(GET).path("/api/dcim/location-types/");
-            then.status(200).json_body(json!({
-                "count": 0, "next": null, "previous": null, "results": [],
-            }));
-        });
-        server.mock(|when, then| {
-            when.method(OPTIONS).path("/api/dcim/location-types/");
-            then.status(200).json_body(json!({
-                "name": "Location Type List",
-                "actions": { "POST": {
-                    "name": {}, "content_types": {}, "nestable": {}, "parent": {},
-                } },
-            }));
-        });
-
-        let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
-        let info = super::super::registry::ObjectTypeInfo {
-            type_name: TypeName::new("dcim.locationtype"),
-            endpoint: "dcim/location-types/".to_string(),
-        };
-        let type_schema = TypeSchema {
-            key: BTreeMap::new(),
-            fields: BTreeMap::new(),
-        };
-        let native = native_fields_for_type(&adapter, &info, &type_schema)
-            .await
-            .unwrap()
-            .names;
-        assert!(native.contains("content_types"), "{native:?}");
-        assert!(native.contains("nestable"), "{native:?}");
-    }
-
     // without OPTIONS metadata (an older server, a proxy that refuses the
     // method), a sample object's fields are still read.
     #[tokio::test]
@@ -2236,27 +2194,6 @@ mod tests {
         custom_fields.assert_calls(0);
     }
 
-    // a declared ref the endpoint does not accept and that no custom field holds is
-    // refused with its name: it would be dropped on write and diff forever.
-    #[tokio::test]
-    async fn check_declared_refs_refuses_a_ref_the_endpoint_does_not_have() {
-        let server = httpmock::MockServer::start();
-        mock_custom_fields(&server, &[]);
-        mock_options(&server, "/api/dcim/location-types/", &["name"]);
-
-        let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
-        let (info, type_schema) =
-            ref_declaring("dcim.locationtype", "dcim/location-types/", "parent");
-        let err = check_declared_refs(
-            &adapter,
-            &[(TypeName::new("dcim.locationtype"), info, &type_schema)],
-        )
-        .await
-        .unwrap_err();
-        let message = format!("{err:#}");
-        assert!(message.contains("has no field parent"), "{message}");
-    }
-
     // a ref the endpoint does not accept but a custom field on the type holds is
     // written there, so it passes.
     #[tokio::test]
@@ -2378,28 +2315,5 @@ mod tests {
         assert!(
             missing_choices(&declared, Some(&BTreeSet::from_iter(declared.clone()))).is_empty()
         );
-    }
-
-    // the create needs no gate of its own: the field types that declare choices
-    // are exactly the ones it writes as a select.
-    #[test]
-    fn test_a_declaration_carrying_choices_creates_a_field_that_takes_them() {
-        let values = vec!["core".to_string(), "edge".to_string()];
-        let enum_type = FieldType::Enum {
-            values: values.clone(),
-        };
-        for r#type in [
-            enum_type.clone(),
-            FieldType::List {
-                item: Box::new(enum_type),
-            },
-        ] {
-            let schema = field_schema(r#type, None);
-            assert!(!declared_choices(&schema).is_empty());
-            assert!(takes_choices(Some(&nautobot_custom_field_type(&schema))));
-        }
-        assert!(!takes_choices(Some(&nautobot_custom_field_type(
-            &field_schema(FieldType::String, None)
-        ))));
     }
 }

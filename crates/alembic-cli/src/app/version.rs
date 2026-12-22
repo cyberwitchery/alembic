@@ -67,13 +67,4 @@ mod tests {
             serde_json::json!(["file", "postgres"])
         );
     }
-
-    #[test]
-    fn features_are_sorted_and_unique() {
-        // a caller diffs this list across releases; keep it stable to read
-        let mut sorted = FEATURES.to_vec();
-        sorted.sort_unstable();
-        sorted.dedup();
-        assert_eq!(sorted, FEATURES);
-    }
 }

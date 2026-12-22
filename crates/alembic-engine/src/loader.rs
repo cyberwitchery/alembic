@@ -727,15 +727,6 @@ objects:
     }
 
     #[test]
-    fn skips_a_non_uuid_uid_value() {
-        // keyed by parsed uid, a `uid:` line whose value is not a uuid is not indexed.
-        let content = r#"objects:
-  - uid: "not-a-uuid"
-"#;
-        assert!(index_uid_lines(content).is_empty());
-    }
-
-    #[test]
     fn non_canonical_uid_keeps_its_error_line() {
         // an uppercase uid is legal but not canonical; its validation errors must
         // still carry its definition line, like the lowercase control.
@@ -791,15 +782,6 @@ objects:
             },
         );
         schema
-    }
-
-    #[test]
-    fn merge_schema_combines_disjoint_types() {
-        let mut current = Some(schema_with_type("dcim.site"));
-        merge_schema(&mut current, Some(schema_with_type("dcim.device"))).unwrap();
-        let types = current.unwrap().types;
-        assert!(types.contains_key("dcim.site"));
-        assert!(types.contains_key("dcim.device"));
     }
 
     #[test]

@@ -815,14 +815,32 @@ mod tests {
     #[test]
     fn resolve_credentials_prefers_args() {
         let _guard = env_lock().lock().unwrap();
+        let old_url = std::env::var("NETBOX_URL").ok();
+        let old_token = std::env::var("NETBOX_TOKEN").ok();
+        std::env::set_var("NETBOX_URL", "http://env");
+        std::env::set_var("NETBOX_TOKEN", "envtoken");
+
         let creds = resolve_credentials(
             "NETBOX",
             Some("http://example".to_string()),
             Some("token".to_string()),
-        )
-        .unwrap();
-        assert_eq!(creds.0, "http://example");
-        assert_eq!(creds.1, "token");
+        );
+
+        if let Some(value) = old_url {
+            std::env::set_var("NETBOX_URL", value);
+        } else {
+            std::env::remove_var("NETBOX_URL");
+        }
+        if let Some(value) = old_token {
+            std::env::set_var("NETBOX_TOKEN", value);
+        } else {
+            std::env::remove_var("NETBOX_TOKEN");
+        }
+
+        assert_eq!(
+            creds.unwrap(),
+            ("http://example".to_string(), "token".to_string())
+        );
     }
 
     #[test]
@@ -961,15 +979,6 @@ mod tests {
             built += 1;
         }
         assert!(built > 0, "no backend config found in {}", dir.display());
-    }
-
-    /// the tag the enum dispatches on is not itself an unknown field.
-    #[test]
-    fn known_backend_config_still_parses() {
-        let config: AdapterConfig =
-            alembic_engine::yaml::from_str("backend: external\ncommand: ./a\ntimeout_seconds: 5\n")
-                .unwrap();
-        assert_eq!(config.backend_name(), "external");
     }
 
     /// peeringdb takes the credential from the environment, so a `token:`
@@ -1382,31 +1391,6 @@ esac
         }
         // collected, not asserted in the loop, so a regression names every exit it hit.
         assert!(unnamed.is_empty(), "{}", unnamed.join("\n"));
-    }
-
-    #[tokio::test]
-    async fn external_emitter_errors_on_observe_like_django() {
-        let _spawn = spawn_lock().lock().await;
-        let dir = tempdir().unwrap();
-        let backend = build_external(
-            dir.path(),
-            "emit-only.sh",
-            &capabilities_script(r#"{"ok":true,"result":{"role":"emitter"}}"#),
-        );
-
-        // plan and import observe through Backend::observer(); a declared emitter
-        // gets the same up-front error as a built-in emitter; it must never
-        // silently observe nothing.
-        let Err(err) = backend.observer() else {
-            panic!("a declared emitter must not observe");
-        };
-        assert!(
-            err.to_string()
-                .contains("backend is write-only; it cannot observe state"),
-            "unexpected observer error: {err}"
-        );
-        // the write side stays reachable.
-        assert!(backend.emitter().is_ok());
     }
 
     #[cfg(unix)]

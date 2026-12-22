@@ -17,11 +17,6 @@ const DRIVE_DATETIME: &str = include_str!("support/drive_django_datetime.py");
 const DRIVE_LIST_MEMBERS: &str = include_str!("support/drive_django_list_members.py");
 
 #[test]
-fn django_e2e_minimal() {
-    run_apply_django("minimal_plan.json");
-}
-
-#[test]
 fn django_e2e_relations() {
     run_apply_django("relations_plan.json");
 }

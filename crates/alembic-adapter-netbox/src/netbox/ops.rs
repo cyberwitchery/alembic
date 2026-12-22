@@ -2681,7 +2681,7 @@ mod tests {
     fn conflict_error_rejects_other_status() {
         let err = netbox::Error::ApiError {
             status: 404,
-            message: "Not found".to_string(),
+            message: "site with this name already exists.".to_string(),
             body: String::new(),
         };
         assert!(!is_conflict_error(&err));

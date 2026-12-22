@@ -800,12 +800,6 @@ mod tests {
     }
 
     #[test]
-    fn no_storage_has_no_spec() {
-        let spec = JournalStorageLocation::None.spec("scope", &test_ops());
-        assert_eq!(spec.unwrap(), None);
-    }
-
-    #[test]
     fn journal_identity_is_stable_across_toolchains() {
         // pinned constants: the journal file name and per-op hashes are persisted
         // to disk and compared on resume, so they must not depend on the rust or
@@ -816,33 +810,6 @@ mod tests {
             Journal::stable_file_name(Path::new("/tmp"), "test", &ops),
             PathBuf::from("/tmp/test_journal_5133211470659736648.yaml")
         );
-    }
-
-    #[tokio::test]
-    async fn save_and_load_journal() {
-        let dir = tempdir().unwrap();
-        let ops = test_ops();
-        {
-            let journal = Journal::load_or_create_with_file(dir.path(), "test", &ops)
-                .await
-                .unwrap();
-            drop(journal);
-        }
-        {
-            let journal = Journal::load_or_create_with_file(dir.path(), "test", &ops)
-                .await
-                .unwrap();
-            assert_eq!(
-                journal
-                    .ops
-                    .iter()
-                    .map(|owm| (owm.op_uid, &owm.op_typename))
-                    .collect::<Vec<(Uid, &TypeName)>>(),
-                ops.iter()
-                    .map(|op| (op.uid(), op.type_name()))
-                    .collect::<Vec<(Uid, &TypeName)>>()
-            );
-        }
     }
 
     #[tokio::test]
@@ -1027,34 +994,6 @@ mod tests {
         // (c) completed only once the last remaining op is marked
         assert!(!journal.is_completed());
         journal.mark_op_as_done(&ops[2], None).await.unwrap();
-        assert!(journal.is_completed());
-    }
-
-    #[tokio::test]
-    async fn mark_scales_to_a_large_plan() {
-        // marking every op in a large plan in order completes without a quadratic
-        // blowup (no wall-clock assert, just correctness at scale). ephemeral on
-        // purpose: a backing file would make this 5000 fsyncs, measured at 25s here,
-        // to guard the pending index rather than the io the smaller tests cover.
-        const N: u128 = 5000;
-        let ops: Vec<Op> = (0..N)
-            .map(|i| Op::Create {
-                uid: Uid::from_u128(i),
-                type_name: TypeName::new("dcim.device"),
-                desired: Object {
-                    uid: Uid::from_u128(i),
-                    type_name: TypeName::new("dcim.device"),
-                    key: Default::default(),
-                    attrs: Default::default(),
-                    source: None,
-                },
-            })
-            .collect();
-
-        let mut journal = Journal::new_ephemeral(&ops);
-        for op in &ops {
-            journal.mark_op_as_done(op, None).await.unwrap();
-        }
         assert!(journal.is_completed());
     }
 

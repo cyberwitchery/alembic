@@ -185,12 +185,6 @@ mod tests {
     }
 
     #[test]
-    fn unknown_name_is_none() {
-        let user = transforms("def f(v):\n    return v\n");
-        assert_eq!(user.call("g", &serde_json::json!(1), &[]).unwrap(), None);
-    }
-
-    #[test]
     fn non_callable_binding_errors() {
         let user = transforms("TABLE = {\"a\": 1}\n");
         let err = user

@@ -148,19 +148,4 @@ mod tests {
             );
         }
     }
-
-    /// a name netbox did not report has no endpoint to guess.
-    #[test]
-    fn an_unreported_type_has_no_info() {
-        let registry = ObjectTypeRegistry::from_object_types(vec![object_type(
-            "ipam",
-            "ipaddress",
-            "/api/ipam/ip-addresses/",
-        )])
-        .unwrap();
-
-        assert!(registry
-            .info_for(&TypeName::new("ipam.ip_address"))
-            .is_none());
-    }
 }

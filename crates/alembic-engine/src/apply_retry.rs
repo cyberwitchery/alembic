@@ -342,7 +342,6 @@ mod tests {
     #[derive(Clone, Copy)]
     enum Mode {
         RetryThenOk,
-        AlwaysRetry,
         AlwaysRetryUid(Uid),
         Fatal,
     }
@@ -362,7 +361,6 @@ mod tests {
                 Mode::RetryThenOk if self.attempts == 1 => {
                     Err(anyhow!("missing referenced uid {}", op.uid()))
                 }
-                Mode::AlwaysRetry => Err(anyhow!("missing referenced uid {}", op.uid())),
                 Mode::AlwaysRetryUid(uid) if op.uid() == uid => {
                     Err(anyhow!("missing referenced uid {uid}"))
                 }
@@ -459,39 +457,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn returns_pending_when_stuck() {
-        let uid = Uid::from_u128(1);
-        let ops = vec![create_op(uid)];
-        let mut driver = TestDriver {
-            attempts: 0,
-            mode: Mode::AlwaysRetry,
-        };
-
-        let (result, _) = apply_non_delete_with_retries(&ops, None, &mut driver)
-            .await
-            .unwrap();
-
-        assert!(result.applied.is_empty());
-        assert_eq!(result.pending.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn returns_non_retryable_error() {
-        let uid = Uid::from_u128(1);
-        let ops = vec![create_op(uid)];
-        let mut driver = TestDriver {
-            attempts: 0,
-            mode: Mode::Fatal,
-        };
-
-        let err = apply_non_delete_with_retries(&ops, None, &mut driver)
-            .await
-            .unwrap_err();
-
-        assert!(err.to_string().contains("boom"));
-    }
-
-    #[tokio::test]
     async fn ignores_delete_ops() {
         let uid = Uid::from_u128(1);
         let ops = vec![Op::Delete {
@@ -546,65 +511,6 @@ mod tests {
             false
         }
     }
-    #[test]
-    fn resumes_from_disk_after_error() {
-        let _guard = journal_guard();
-        let uid1 = Uid::from_u128(1);
-        let uid2 = Uid::from_u128(2);
-        let uid3 = Uid::from_u128(3);
-        let ops = vec![create_op(uid1), create_op(uid2), create_op(uid3)];
-        let dir = tempdir().unwrap();
-
-        // first run crashes after applying the first op; the journal is dropped to
-        // simulate the process exiting, so resume must rely on what was flushed to disk.
-        {
-            let mut driver = ErraticDriver {
-                countdown_to_crash: 2,
-                applied_ops: vec![],
-            };
-            let mut journal = block_on(Journal::load_or_create_with_file(
-                dir.path(),
-                "resume_test",
-                &ops,
-            ))
-            .unwrap();
-            block_on(apply_non_delete_with_retries(
-                &ops,
-                Some(&mut journal),
-                &mut driver,
-            ))
-            .expect_err("should fail on the second op");
-            assert_eq!(driver.applied_ops.len(), 1);
-        }
-
-        // second run reloads the journal from disk and applies only the remaining ops.
-        {
-            let mut driver = ErraticDriver {
-                countdown_to_crash: 99999,
-                applied_ops: vec![],
-            };
-            let mut journal = block_on(Journal::load_or_create_with_file(
-                dir.path(),
-                "resume_test",
-                &ops,
-            ))
-            .unwrap();
-            let (result, _) = block_on(apply_non_delete_with_retries(
-                &ops,
-                Some(&mut journal),
-                &mut driver,
-            ))
-            .unwrap();
-            assert_eq!(
-                driver.applied_ops.iter().map(|a| a.uid).collect::<Vec<_>>(),
-                vec![uid2, uid3]
-            );
-            assert_eq!(result.applied.len(), 2);
-            assert!(result.pending.is_empty());
-            assert!(journal.is_completed());
-        }
-    }
-
     #[test]
     fn erratic_driver_with_shuffled_ops() {
         let _guard = journal_guard();

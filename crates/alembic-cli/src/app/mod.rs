@@ -32,8 +32,6 @@ use std::collections::BTreeSet;
 #[cfg(test)]
 use alembic_adapter_django::emit::Runner;
 use alembic_adapter_sdk::{AdapterApplyError, ApplyReport, Op, StateData, Tense};
-#[cfg(test)]
-use alembic_engine::build_plan;
 
 /// top-level cli definition.
 #[derive(Parser)]

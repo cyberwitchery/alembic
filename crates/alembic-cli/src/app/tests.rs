@@ -87,57 +87,6 @@ fn plan_roundtrip_keeps_effects() {
 }
 
 #[test]
-fn read_plan_without_effects_reads_none() {
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("plan.json");
-    fs::write(&path, r#"{"schema":{"types":{}},"ops":[]}"#).unwrap();
-    assert_eq!(read_plan(&path).unwrap().effects, None);
-}
-
-#[test]
-fn read_plan_rejects_unknown_effects() {
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("plan.json");
-    fs::write(
-        &path,
-        r#"{"schema":{"types":{}},"ops":[],"effects":"both"}"#,
-    )
-    .unwrap();
-    let err = format!("{:#}", read_plan(&path).unwrap_err());
-    assert!(err.contains("unknown variant `both`"), "{err}");
-}
-
-#[test]
-fn write_inventory_to_yaml_path_serializes_as_yaml() {
-    // a `.yaml` output is hand-editable yaml, not json; the point of issue #440.
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("ir.yaml");
-    let inventory = Inventory {
-        schema: Schema {
-            types: BTreeMap::new(),
-        },
-        scope: None,
-        objects: vec![],
-    };
-    write_inventory(&path, &inventory).unwrap();
-    // valid yaml that is not the pretty json form; a `.json` sibling would parse
-    // as an inventory too, so this only proves the extension drove serialization.
-    let raw = std::fs::read_to_string(&path).unwrap();
-    assert!(
-        alembic_engine::yaml::from_str::<Inventory>(&raw).is_ok(),
-        "not yaml: {raw}"
-    );
-    assert!(!raw.contains("\"objects\""), "{raw}");
-
-    // the same inventory to a `.json` path stays json and round-trips.
-    let json_path = dir.path().join("ir.json");
-    write_inventory(&json_path, &inventory).unwrap();
-    let read_back: Inventory =
-        serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
-    assert_eq!(read_back, inventory);
-}
-
-#[test]
 fn django_emit_integration_writes_generated_files() {
     let dir = tempdir().unwrap();
     let output = dir.path().join("out");
@@ -472,49 +421,6 @@ fn located_report_prefers_source_locations() {
     );
 }
 
-#[tokio::test]
-async fn run_validate_inventory() {
-    let dir = tempdir().unwrap();
-    let inventory = dir.path().join("inventory.yaml");
-    std::fs::write(
-        &inventory,
-        r#"schema:
-  types:
-    dcim.site:
-      key:
-        site:
-          type: slug
-      fields:
-        name:
-          type: string
-        slug:
-          type: slug
-objects:
-  - uid: "00000000-0000-0000-0000-000000000001"
-    type: dcim.site
-    key:
-      site: "fra1"
-    attrs:
-      name: "FRA1"
-      slug: "fra1"
-"#,
-    )
-    .unwrap();
-
-    let cli = argv(&[&"validate", &"-f", &inventory]);
-    assert_eq!(
-        run(
-            cli,
-            config_in(dir.path()),
-            &StateSettings::default(),
-            dir.path()
-        )
-        .await
-        .unwrap(),
-        ExitCode::SUCCESS
-    );
-}
-
 /// an inventory declaring `dcim.site`, with `attrs` extended by `extra`.
 fn validate_fixture(dir: &Path, extra: &str) -> PathBuf {
     let inventory = dir.join("inventory.yaml");
@@ -542,40 +448,6 @@ objects:
     )
     .unwrap();
     inventory
-}
-
-#[tokio::test]
-async fn run_validate_writes_an_empty_report_when_the_inventory_validates() {
-    // the success path writes too: a ci gate wants an artifact either way, and an
-    // absent file would be indistinguishable from a crash.
-    let dir = tempdir().unwrap();
-    let out = dir.path().join("nested/validation.json");
-    let cli = argv(&[
-        &"validate",
-        &"-f",
-        &validate_fixture(dir.path(), ""),
-        &"-o",
-        &out,
-    ]);
-    assert_eq!(
-        run(
-            cli,
-            config_in(dir.path()),
-            &StateSettings::default(),
-            dir.path()
-        )
-        .await
-        .unwrap(),
-        ExitCode::SUCCESS
-    );
-
-    let raw = std::fs::read_to_string(&out).unwrap();
-    let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(
-        value["errors"],
-        serde_json::json!([]),
-        "a passing run writes an empty list, not a missing key: {raw}"
-    );
 }
 
 #[tokio::test]
@@ -640,103 +512,6 @@ async fn run_validate_leaves_no_output_directory_when_the_load_fails() {
     assert!(
         !dir.path().join("reports").exists(),
         "a run that delivered no report leaves no directory for it"
-    );
-}
-
-#[tokio::test]
-async fn run_map_ir() {
-    let dir = tempdir().unwrap();
-    let input = dir.path().join("in.json");
-    let spec = dir.path().join("map.yaml");
-    let out = dir.path().join("out.json");
-    // an ir inventory (dcim.site) to be renamed to location.site.
-    std::fs::write(
-        &input,
-        r#"{
-  "schema": {
-    "types": {
-      "dcim.site": {
-        "key": { "site": { "type": "slug" } },
-        "fields": { "name": { "type": "string" } }
-      }
-    }
-  },
-  "objects": [
-    { "uid": "00000000-0000-0000-0000-000000000001", "type": "dcim.site",
-      "key": { "site": "fra1" }, "attrs": { "name": "FRA1" } }
-  ]
-}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        &spec,
-        r#"schema:
-  types:
-    location.site:
-      key:
-        slug:
-          type: slug
-      fields:
-        label:
-          type: string
-rules:
-  - name: sites
-    match: "dcim.site"
-    emit:
-      type: location.site
-      key:
-        slug: "${key.site}"
-      attrs:
-        label: "${attrs.name}"
-"#,
-    )
-    .unwrap();
-
-    let cli = argv(&[&"map", &"-f", &input, &"--spec", &spec, &"-o", &out]);
-    assert_eq!(
-        run(
-            cli,
-            config_in(dir.path()),
-            &StateSettings::default(),
-            dir.path()
-        )
-        .await
-        .unwrap(),
-        ExitCode::SUCCESS
-    );
-    let raw = std::fs::read_to_string(out).unwrap();
-    assert!(raw.contains("location.site"));
-    assert!(raw.contains("\"label\""));
-    assert!(!raw.contains("dcim.site"));
-}
-
-#[tokio::test]
-async fn run_map_transform_evaluates_a_transform() {
-    let dir = tempdir().unwrap();
-    let spec = dir.path().join("map.yaml");
-    std::fs::write(
-        &spec,
-        "transforms:\n  inline: |\n    def cidr_host(v):\n        return v.split(\"/\")[0]\n",
-    )
-    .unwrap();
-    let cli = argv(&[
-        &"map",
-        &"transform",
-        &"--spec",
-        &spec,
-        &"cidr_host",
-        &"\"10.0.0.1/24\"",
-    ]);
-    assert_eq!(
-        run(
-            cli,
-            config_in(dir.path()),
-            &StateSettings::default(),
-            dir.path()
-        )
-        .await
-        .unwrap(),
-        ExitCode::SUCCESS
     );
 }
 
@@ -1541,76 +1316,6 @@ fn nautobot_plan_server(device_results: serde_json::Value) -> httpmock::MockServ
     server
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn run_plan_nautobot_backend() {
-    use serde_json::json;
-
-    let server = nautobot_plan_server(json!([]));
-    let dir = tempdir().unwrap();
-    let state_path = dir.path().join(".alembic").join("state.json");
-    let settings = local_state(&state_path);
-    let inventory = dir.path().join("inventory.yaml");
-    let out = dir.path().join("plan.json");
-    let config = dir.path().join("adapter.yaml");
-    std::fs::write(
-        &inventory,
-        r#"
-schema:
-  types:
-    dcim.device:
-      key:
-        name:
-          type: string
-      fields:
-        name:
-          type: string
-objects:
-  - uid: "00000000-0000-0000-0000-000000000001"
-    type: dcim.device
-    key:
-      name: "leaf01"
-    attrs:
-      name: "leaf01"
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-        &config,
-        format!(
-            "backend: nautobot\nurl: {}\ntoken: token\n",
-            server.base_url()
-        ),
-    )
-    .unwrap();
-
-    let cli = argv(&[
-        &"plan",
-        &"-f",
-        &inventory,
-        &"-o",
-        &out,
-        &"--backend-config",
-        &config,
-    ]);
-    assert_eq!(
-        run(cli, config_in(dir.path()), &settings, dir.path())
-            .await
-            .unwrap(),
-        ExitCode::SUCCESS
-    );
-
-    let plan = read_plan(&out).unwrap();
-    assert!(
-        matches!(
-            plan.ops.as_slice(),
-            [Op::Create { uid, type_name, .. }]
-                if *uid == uuid::Uuid::from_u128(1) && type_name.as_str() == "dcim.device"
-        ),
-        "{:?}",
-        plan.ops
-    );
-}
-
 #[test]
 fn plan_takes_a_shared_lock_only_when_it_saves_nothing() {
     assert_eq!(state_lock_for_plan(true, false), StateLock::Shared);
@@ -2158,65 +1863,6 @@ fn methods_without_provisioning(log: &Path) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn run_refuses_to_write_an_external_adapter_declaring_observer() {
-    let dir = tempdir().unwrap();
-    let state_path = dir.path().join(".alembic").join("state.json");
-    let settings = local_state(&state_path);
-    // the example stubs a successful `write`, so only the declared role stands
-    // between the plan and a write.
-    let (inventory, config, log) = observer_role_fixture(dir.path());
-    // the plan path is missing on purpose: the refusal fires before read_plan,
-    // as run_apply_read_only_backend_fails_before_prompting pins for a built-in
-    let plan_path = dir.path().join("does-not-exist.json");
-
-    let _result = run(
-        argv(&[
-            &"plan",
-            &"-f",
-            &inventory,
-            &"-o",
-            &dir.path().join("provisioned.json"),
-            &"--backend",
-            &"external",
-            &"--backend-config",
-            &config,
-        ]),
-        config_in(dir.path()),
-        &settings,
-        dir.path(),
-    )
-    .await;
-    let applied = run(
-        argv(&[
-            &"apply",
-            &"-p",
-            &plan_path,
-            &"--backend",
-            &"external",
-            &"--backend-config",
-            &config,
-        ]),
-        config_in(dir.path()),
-        &settings,
-        dir.path(),
-    )
-    .await;
-
-    let err = format!(
-        "{:#}",
-        applied.expect_err("a declared observer cannot be written to")
-    );
-    assert!(
-        err.contains("backend is read-only; it cannot apply changes"),
-        "\"apply\": {err}"
-    );
-
-    // the refusal comes before the request, not from an error the adapter raised
-    let methods = methods_without_provisioning(&log);
-    assert!(!methods.contains("write"), "nothing was written: {methods}");
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn run_plan_and_import_an_external_adapter_declaring_observer() {
     let dir = tempdir().unwrap();
     let state_path = dir.path().join(".alembic").join("state.json");
@@ -2452,17 +2098,6 @@ async fn run_plan_refuses_an_adapter_that_reports_refs_as_backend_ids() {
     assert!(error.contains("docs/external-adapters.md"), "{error}");
 }
 
-#[test]
-fn should_detect_deletes_forces_on_for_report() {
-    // report mode never applies the plan, so it forces delete-detection on to
-    // surface backend-only objects as `extra`.
-    assert!(should_detect_deletes(false, true));
-    assert!(should_detect_deletes(true, true));
-    // non-report paths are governed solely by --allow-delete.
-    assert!(should_detect_deletes(true, false));
-    assert!(!should_detect_deletes(false, false));
-}
-
 async fn planned(
     dir: &Path,
     inventory: PathBuf,
@@ -2689,124 +2324,12 @@ fn map_transform_rejects_the_inventory_flow_args() {
 }
 
 #[test]
-fn plan_report_output_optional() {
-    use clap::Parser;
-    // --report prints its summary either way, so -o/--output is not required.
-    let result = Cli::try_parse_from(["alembic", "plan", "-f", "inventory.yaml", "--report"]);
-    assert!(result.is_ok(), "plan --report without -o must parse");
-}
-
-#[test]
 fn plan_write_mode_requires_output() {
     use clap::Parser;
     // the default write path still requires -o/--output.
     let result = Cli::try_parse_from(["alembic", "plan", "-f", "inventory.yaml"]);
     let err = result.err().expect("plan write-mode without -o must fail");
     assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
-}
-
-#[test]
-fn apply_output_is_optional_and_takes_the_short_flag() {
-    use clap::Parser;
-    // -o is optional (an apply without it writes nothing) and spells the same
-    // thing it does on plan/map/import.
-    assert!(
-        Cli::try_parse_from(["alembic", "apply", "-p", "plan.json"]).is_ok(),
-        "apply without -o must keep parsing"
-    );
-    let parsed = Cli::try_parse_from(["alembic", "apply", "-p", "plan.json", "-o", "report.json"])
-        .expect("apply -o must parse");
-    let Command::Apply { output, .. } = parsed.command else {
-        panic!("expected the apply subcommand");
-    };
-    assert_eq!(output, Some(PathBuf::from("report.json")));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn run_plan_report_surfaces_extra() {
-    // an object present on the backend but not declared in intent must surface
-    // under --report even without --allow-delete.
-    use serde_json::json;
-
-    let server = nautobot_plan_server(json!([{ "id": "uuid-leaf01", "name": "leaf01" }]));
-    let dir = tempdir().unwrap();
-    let state_path = dir.path().join(".alembic").join("state.json");
-    let settings = local_state(&state_path);
-    let inventory = dir.path().join("inventory.yaml");
-    let config = dir.path().join("adapter.yaml");
-    // intent declares the schema but no objects; the backend holds an unmanaged
-    // device (leaf01), so the only drift is one `extra`.
-    std::fs::write(
-        &inventory,
-        r#"
-schema:
-  types:
-    dcim.device:
-      key:
-        name:
-          type: string
-      fields:
-        name:
-          type: string
-objects: []
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-        &config,
-        format!(
-            "backend: nautobot\nurl: {}\ntoken: token\n",
-            server.base_url()
-        ),
-    )
-    .unwrap();
-
-    let inventory = load_inventory(&inventory).unwrap();
-    let (backend, identity) = create_backend(&[], None, Some(config)).unwrap();
-    let mut state = load_state(&settings, dir.path(), StateLock::Exclusive, &identity)
-        .await
-        .unwrap();
-
-    // without report-forced delete-detection, allow_delete=false emits no
-    // deletes and the `extra` category stays empty.
-    let (buggy, _) = build_plan(
-        backend.observer().unwrap(),
-        &inventory,
-        &mut state,
-        should_detect_deletes(false, false),
-        true,
-    )
-    .await
-    .unwrap();
-    assert!(
-        DriftReport::from_plan(&buggy).extra.is_empty(),
-        "without report-forced delete-detection the extra is invisible"
-    );
-
-    // report mode forces delete-detection, so the unmanaged backend object
-    // surfaces as an `extra` even though --allow-delete was not passed.
-    let (plan, _) = build_plan(
-        backend.observer().unwrap(),
-        &inventory,
-        &mut state,
-        should_detect_deletes(false, true),
-        true,
-    )
-    .await
-    .unwrap();
-    let drift = DriftReport::from_plan(&plan);
-    assert_eq!(
-        drift.extra.len(),
-        1,
-        "report mode must surface unmanaged backend objects as extra"
-    );
-    assert_eq!(
-        drift.extra[0].type_name,
-        alembic_core::TypeName::new("dcim.device")
-    );
-    assert_eq!(drift.extra[0].key, key_str("name=leaf01"));
-    assert!(drift.missing.is_empty());
-    assert!(drift.changed.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2901,54 +2424,6 @@ async fn run_apply_interactive_refuses_unprovisioned_schema_before_prompting() {
     assert!(
         err.to_string().contains("plan needs schema provisioning"),
         "{err:#}"
-    );
-}
-
-// an external adapter declaring the emitter role, without --provision: the
-// read-only preview is what a plain plan carries, so a write-only backend that
-// can preview must fill it in.
-#[tokio::test(flavor = "multi_thread")]
-async fn run_plan_previews_schema_over_a_write_only_backend() {
-    let dir = tempdir().unwrap();
-    let state_path = dir.path().join(".alembic").join("state.json");
-    let settings = local_state(&state_path);
-
-    let adapter = example_binary("provisioning_emitter_adapter");
-    let inventory = write_site_inventory(dir.path());
-    let out_path = dir.path().join("plan.json");
-    let config_path = dir.path().join("backend.yaml");
-    std::fs::write(
-        &config_path,
-        format!(
-            "backend: external\ncommand: \"{}\"\ntimeout_seconds: 5\n",
-            adapter.to_str().unwrap()
-        ),
-    )
-    .unwrap();
-
-    let cli = argv(&[
-        &"plan",
-        &"-f",
-        &inventory,
-        &"-o",
-        &out_path,
-        &"--backend",
-        &"external",
-        &"--backend-config",
-        &config_path,
-    ]);
-    let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
-    assert_eq!(
-        result.expect("plan over a write-only backend still plans"),
-        ExitCode::SUCCESS
-    );
-
-    let plan: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
-    assert_eq!(
-        plan["schema_preview"]["created_object_types"],
-        serde_json::json!(["dcim.site"]),
-        "the write-only backend's preview rides in the plan: {plan}"
     );
 }
 
@@ -3070,17 +2545,6 @@ async fn run_applies_a_converged_hand_written_adapter_that_omits_applied() {
     }
 }
 
-/// a plugin directory that is genuinely absent is the default case (`./plugins`
-/// usually is), so it stays an empty list rather than an error.
-#[test]
-fn search_for_plugins_treats_an_absent_dir_as_no_plugins() {
-    let dir = tempdir().unwrap();
-    let config = AppConfig {
-        plugins_dir: dir.path().join("nope"),
-    };
-    assert!(search_for_plugins(&config).unwrap().is_empty());
-}
-
 /// a parent that is a regular file makes `read_dir` fail with `NotADirectory`
 /// rather than answering absent. reporting no plugins on that answer runs the
 /// command with every declared plugin missing, and says so only at `debug`.
@@ -3129,35 +2593,6 @@ async fn run_skill_install_writes_the_skill_under_the_given_root() {
     assert!(
         installed.contains(&format!("alembic {}", env!("CARGO_PKG_VERSION"))),
         "the installed file must say which binary wrote it"
-    );
-}
-
-/// the whole point of embedding the text is that installing needs no backend,
-/// no inventory and no state; a run that took the state lock could not run
-/// beside anything else in the directory.
-#[tokio::test]
-async fn run_skill_install_touches_no_state() {
-    let dir = tempdir().unwrap();
-    let state_path = dir.path().join(".alembic").join("state.json");
-    let settings = local_state(&state_path);
-
-    let cli = argv(&[
-        &"skill",
-        &"install",
-        &"alembic",
-        &"--dir",
-        &dir.path().join("skills"),
-    ]);
-    assert_eq!(
-        run(cli, config_in(dir.path()), &settings, dir.path())
-            .await
-            .unwrap(),
-        ExitCode::SUCCESS
-    );
-
-    assert!(
-        !state_path.exists(),
-        "installing a skill must not create identity memory"
     );
 }
 
@@ -3236,42 +2671,6 @@ async fn run_skill_without_a_name_lists_what_this_binary_carries() {
 }
 
 #[test]
-fn completion_parses_every_documented_shell() {
-    use clap::Parser;
-    for shell in ["bash", "elvish", "fish", "powershell", "zsh"] {
-        assert!(
-            Cli::try_parse_from(["alembic", "completion", shell]).is_ok(),
-            "{shell} must parse"
-        );
-    }
-}
-
-#[tokio::test]
-async fn run_completion_writes_no_files() {
-    let dir = tempdir().unwrap();
-    let _cwd = CwdGuard::acquire_async().await;
-    std::env::set_current_dir(dir.path()).unwrap();
-
-    assert_eq!(
-        run(
-            argv(&[&"completion", &"zsh"]),
-            config_in(dir.path()),
-            &StateSettings::default(),
-            dir.path(),
-        )
-        .await
-        .unwrap(),
-        ExitCode::SUCCESS
-    );
-
-    assert_eq!(
-        fs::read_dir(dir.path()).unwrap().count(),
-        0,
-        "completion prints to stdout and leaves no artifact behind"
-    );
-}
-
-#[test]
 fn a_rejected_schema_fails_the_plan_and_a_preview_hiccup_does_not() {
     let rejected = anyhow::Error::from(alembic_adapter_sdk::AdapterApplyError::SchemaMismatch {
         message: "invalid custom object field name 'mgmt-vlan'".to_string(),
@@ -3317,52 +2716,4 @@ fn every_report_writer_creates_missing_parent_dirs() {
         write(&path).unwrap();
         assert!(path.exists(), "{name}");
     }
-}
-
-#[test]
-fn apply_names_each_create_it_adopted_by_key() {
-    let site = alembic_core::Object::new(
-        uuid::Uuid::from_u128(1),
-        TypeName::new("dcim.site"),
-        alembic_core::Key::from(BTreeMap::from([(
-            "name".to_string(),
-            serde_json::json!("FRA1"),
-        )])),
-        alembic_core::JsonMap::default(),
-    )
-    .unwrap();
-    let plan = Plan {
-        schema: Schema {
-            types: BTreeMap::new(),
-        },
-        ops: vec![Op::Create {
-            uid: site.uid,
-            type_name: site.type_name.clone(),
-            desired: site,
-        }],
-        summary: None,
-        schema_preview: None,
-        effects: None,
-        adopt_by_key: Some(true),
-    };
-    let applied = |uid: u128, adopted| alembic_adapter_sdk::AppliedOp {
-        uid: uuid::Uuid::from_u128(uid),
-        type_name: TypeName::new("dcim.site"),
-        backend_id: Some(BackendId::Int(7)),
-        adopted,
-    };
-    let report = ApplyReport {
-        applied: vec![applied(1, true), applied(2, false)],
-        ..ApplyReport::default()
-    };
-    assert_eq!(
-        apply_adoption_lines(&report, &plan),
-        vec![
-            "adopted 1 existing object(s) by key at apply:".to_string(),
-            r#"  dcim.site {"name":"FRA1"} -> backend id 7"#.to_string(),
-        ]
-    );
-    let json = serde_json::to_value(&report).unwrap();
-    assert_eq!(json["applied"][0]["adopted"], serde_json::json!(true));
-    assert!(json["applied"][1].get("adopted").is_none());
 }

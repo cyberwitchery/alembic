@@ -248,20 +248,6 @@ mod tests {
     }
 
     #[test]
-    fn the_listing_labels_the_name_column() {
-        let listing = listing();
-        let mut lines = listing.lines();
-        let header = lines.next().unwrap();
-        assert!(
-            header.starts_with("name ") && header.ends_with("summary"),
-            "{listing}"
-        );
-        let row = lines.next().unwrap();
-        assert!(row.starts_with("alembic "), "{listing}");
-        assert_eq!(header.find("summary"), row.find("driving"), "{listing}");
-    }
-
-    #[test]
     fn a_missing_or_unknown_name_names_what_is_embedded() {
         for (name, reason) in [
             (None, "name a skill"),

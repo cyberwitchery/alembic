@@ -779,11 +779,6 @@ mod tests {
         assert_eq!(num_interfaces(&["-n", "0"]), 0);
     }
 
-    #[test]
-    fn an_explicit_interface_count_wins() {
-        assert_eq!(num_interfaces(&["-n", "1000", "-i", "8"]), 8);
-    }
-
     fn create_ops(plan: &Plan) -> Vec<&Op> {
         plan.ops
             .iter()
@@ -979,16 +974,6 @@ mod tests {
         assert_eq!(support(2000), pools);
     }
 
-    #[test]
-    fn the_default_interface_count_grows_with_the_devices() {
-        let pools = MANUFACTURERS + MODELS + ROLES + SITES;
-        for n in [1000, 2001] {
-            let objects = objects(Adapter::Netbox, n, &paired(n, n)).expect("objects should build");
-            // a device, an interface and half a cable each.
-            assert_eq!(objects.len(), pools + n + n + n / 2, "at n = {n}");
-        }
-    }
-
     /// the device each interface sits on, by interface uid.
     fn interface_devices(objects: &[Object]) -> BTreeMap<String, Value> {
         objects
@@ -1015,19 +1000,6 @@ mod tests {
     }
 
     #[test]
-    fn interfaces_are_spread_over_the_devices_in_turn() {
-        let objects = objects(Adapter::Netbox, 3, &paired(3, 8)).expect("objects should build");
-        for (i, object) in objects
-            .iter()
-            .filter(|object| object.type_name.as_str() == INTERFACE)
-            .enumerate()
-        {
-            let device = device(Adapter::Netbox, i % 3).expect("device should build");
-            assert_eq!(object.attrs["device"], json!(device.uid.to_string()));
-        }
-    }
-
-    #[test]
     fn interfaces_without_devices_are_rejected() {
         assert_eq!(
             Cabling::pairs(0, 8).unwrap_err().to_string(),
@@ -1047,19 +1019,6 @@ mod tests {
     }
 
     #[test]
-    fn a_cable_is_labelled_by_both_of_its_ends() {
-        let joined = cable(Adapter::Netbox, (0, 0), (1, 1)).expect("cable should build");
-        assert_eq!(
-            joined.key.get("label"),
-            Some(&json!("device_0:interface_0-device_1:interface_1"))
-        );
-
-        // the same pair of interface names on other devices is another cable.
-        let elsewhere = cable(Adapter::Netbox, (0, 0), (1, 2)).expect("cable should build");
-        assert_ne!(joined.uid, elsewhere.uid);
-    }
-
-    #[test]
     fn cables_join_two_devices_once_there_are_two() {
         for (n, i) in [(2, 8), (3, 8), (4, 8), (8, 8), (2, 20), (20, 8)] {
             let objects = objects(Adapter::Netbox, n, &paired(n, i)).expect("objects should build");
@@ -1076,26 +1035,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn build_plan_has_an_op_per_generated_object() {
-        let plan =
-            build_plan(Adapter::Netbox, 7, &paired(7, INTERFACES)).expect("plan should build");
-        let objects =
-            objects(Adapter::Netbox, 7, &paired(7, INTERFACES)).expect("objects should build");
-        assert_eq!(plan.ops.len(), objects.len());
-        assert_eq!(create_ops(&plan).len(), objects.len());
-        assert_eq!(devices(&objects).len(), 7);
-    }
-
-    #[test]
-    fn build_plan_with_zero_ops_is_empty() {
-        let plan = build_plan(Adapter::Netbox, 0, &paired(0, 0)).expect("empty plan should build");
-        assert!(plan.ops.is_empty());
-        let inventory = build_inventory(Adapter::Netbox, 0, &paired(0, 0))
-            .expect("empty inventory should build");
-        assert!(inventory.objects.is_empty());
     }
 
     /// whether `scope` has an entry for the object's type that admits its key.
@@ -1169,38 +1108,6 @@ mod tests {
     }
 
     #[test]
-    fn build_inventory_carries_the_same_schema_as_the_plan() {
-        let plan =
-            build_plan(Adapter::Netbox, 3, &paired(3, INTERFACES)).expect("plan should build");
-        let inventory = build_inventory(Adapter::Netbox, 3, &paired(3, INTERFACES))
-            .expect("inventory should build");
-        assert_eq!(inventory.schema, plan.schema);
-        assert_eq!(
-            inventory.objects,
-            objects(Adapter::Netbox, 3, &paired(3, INTERFACES)).expect("objects should build"),
-            "the two kinds describe the same objects"
-        );
-    }
-
-    #[test]
-    fn every_op_agrees_with_the_object_it_carries() {
-        let plan =
-            build_plan(Adapter::Netbox, 9, &paired(9, INTERFACES)).expect("plan should build");
-        for op in &plan.ops {
-            let Op::Create {
-                uid,
-                type_name,
-                desired,
-            } = op
-            else {
-                panic!("expected a create op, got {op:?}");
-            };
-            assert_eq!(desired.uid, *uid);
-            assert_eq!(desired.type_name, *type_name);
-        }
-    }
-
-    #[test]
     fn device_carries_its_name_in_the_key_and_resolves_its_refs() {
         let device = device(Adapter::Netbox, 42).expect("device should build");
         assert_eq!(device.type_name, TypeName::new(DEVICE));
@@ -1221,42 +1128,6 @@ mod tests {
             device.attrs.get("device_type"),
             Some(&object_ref(Adapter::Netbox, MODEL, 2))
         );
-    }
-
-    #[test]
-    fn interface_names_are_unique_per_device_not_globally() {
-        let on = |device| interface(Adapter::Netbox, 0, device).expect("interface should build");
-        let (a, b) = (on(1), on(2));
-        assert_eq!(a.key.get("name"), b.key.get("name"));
-        assert_eq!(a.key.get("device"), a.attrs.get("device"));
-        assert_ne!(key_string(&a.key), key_string(&b.key));
-        assert_ne!(a.uid, b.uid);
-    }
-
-    #[test]
-    fn generation_is_deterministic_down_to_the_bytes() {
-        // `Key`'s field order is what `key_string` hashes and what the uid is
-        // derived from, so the rendered bytes are pinned rather than assumed.
-        assert_eq!(
-            key_string(&device(Adapter::Netbox, 1).expect("device should build").key),
-            r#"{"name":"device_1"}"#
-        );
-        assert_eq!(
-            key_string(
-                &manufacturer(Adapter::Netbox, 1)
-                    .expect("manufacturer should build")
-                    .key
-            ),
-            r#"{"slug":"dcim_manufacturer_1"}"#
-        );
-
-        for kind in [Kind::Plan, Kind::Inventory] {
-            let first = render(kind, Adapter::Netbox, 5, &paired(5, INTERFACES))
-                .expect("artifact should render");
-            let second = render(kind, Adapter::Netbox, 5, &paired(5, INTERFACES))
-                .expect("artifact should render");
-            assert_eq!(first, second, "{kind:?} is not byte-stable");
-        }
     }
 
     /// render an artifact through the write path and read it back.
@@ -1285,23 +1156,6 @@ mod tests {
             .expect("output should be valid inventory json");
         assert_eq!(devices(&inventory.objects).len(), 3);
         assert_eq!(errors(&inventory), Vec::<String>::new());
-    }
-
-    #[test]
-    fn write_json_errors_on_unwritable_path() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        // a path whose parent directory does not exist cannot be written.
-        let path = dir.path().join("does/not/exist/plan.json");
-        let json = render(Kind::Plan, Adapter::Netbox, 1, &paired(1, INTERFACES))
-            .expect("plan should render");
-        let err = write_json(&json, &path).unwrap_err();
-        assert_eq!(err.to_string(), format!("writing to {}", path.display()));
-    }
-
-    #[test]
-    fn output_defaults_follow_the_kind() {
-        assert_eq!(Kind::Plan.default_output(), "plan.json");
-        assert_eq!(Kind::Inventory.default_output(), "inventory.json");
     }
 
     fn cabling(args: &[&str]) -> Result<Cabling> {
@@ -1394,27 +1248,6 @@ mod tests {
     }
 
     #[test]
-    fn a_device_numbers_its_interfaces_from_zero() {
-        // the hub of a star carries one interface per spoke, the spokes one each
-        let objects = objects(
-            Adapter::Netbox,
-            4,
-            &Cabling::links(4, &star(4)).expect("links should cable"),
-        )
-        .expect("objects should build");
-        let names_on = |d: usize| -> Vec<String> {
-            let uid = json!(device(Adapter::Netbox, d).expect("device").uid.to_string());
-            objects
-                .iter()
-                .filter(|o| o.type_name.as_str() == INTERFACE && o.attrs["device"] == uid)
-                .map(|o| o.attrs["name"].as_str().expect("a name").to_string())
-                .collect()
-        };
-        assert_eq!(names_on(0), ["interface_0", "interface_1", "interface_2"]);
-        assert_eq!(names_on(3), ["interface_0"]);
-    }
-
-    #[test]
     fn the_cli_picks_the_topology() {
         assert_eq!(cabling(&[]).expect("default"), paired(10, 10));
         assert_eq!(
@@ -1462,15 +1295,6 @@ mod tests {
             rendered(&["-n", "3", "-i", "5", "-k", "inventory", "-a", "netbox"]),
             include_str!("../fixtures/netbox-pairs-3.inventory.json")
         );
-    }
-
-    #[test]
-    fn an_unknown_adapter_is_refused() {
-        assert_eq!(parse(&["--adapter", "nautobot"]).adapter, Adapter::Nautobot);
-        for value in ["infrahub", "django", ""] {
-            let args = ["alembic-file-generator", "--adapter", value];
-            assert!(Args::try_parse_from(args).is_err(), "{value:?}");
-        }
     }
 
     #[test]

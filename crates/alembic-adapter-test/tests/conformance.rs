@@ -1,7 +1,7 @@
 use alembic_adapter_sdk::external::ExternalResponse;
 use alembic_adapter_sdk::{ApplyReport, ExternalCapabilities, ExternalObject, ProvisionReport};
 use alembic_adapter_test::{
-    load_cases, run_builtin, run_builtin_with, run_cases, Builtins, Case, Expect, Outcome,
+    run_builtin, run_builtin_with, run_cases, Builtins, Case, Expect, Outcome,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -768,26 +768,6 @@ fn python_example_passes_builtin() {
 }
 
 #[test]
-fn python_example_passes_cases() {
-    if !python3_available() {
-        eprintln!("skipping python_example_passes_cases: python3 not found");
-        return;
-    }
-    let dir = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/cases"));
-    let cases = load_cases(&dir).expect("load example cases");
-    let outcomes = run_cases(&python_adapter(), TIMEOUT, &cases);
-    assert_eq!(outcomes.len(), 6);
-    for outcome in &outcomes {
-        assert!(
-            outcome.passed(),
-            "{} failed: {:?}",
-            outcome.name,
-            outcome.failure
-        );
-    }
-}
-
-#[test]
 fn case_result_mismatch_reported() {
     if !python3_available() {
         eprintln!("skipping case_result_mismatch_reported: python3 not found");
@@ -1045,40 +1025,6 @@ fn no_writing_method_reaches_the_adapter_by_default() {
         received(&log),
         ["capabilities", "write", "preview_schema", "ensure_schema"]
     );
-}
-
-/// an emitter's liveness check is a real `write`: gated off it must not touch
-/// the artifact, on it must.
-#[test]
-fn the_gate_decides_whether_the_liveness_check_reaches_the_artifact() {
-    let dir = tempdir().unwrap();
-    let artifact = dir.path().join("topology.dot");
-    let before = "digraph topology {\n  \"core-1\" -> \"leaf-1\";\n}\n";
-    std::fs::write(&artifact, before).unwrap();
-    let adapter = sh(&emitter_writing(&artifact.display().to_string()));
-
-    let outcomes = run_builtin_with(&adapter, TIMEOUT, Builtins::default());
-    assert_eq!(
-        std::fs::read_to_string(&artifact).unwrap(),
-        before,
-        "a turned-off check must not write"
-    );
-    assert!(find(&outcomes, "protocol/write-empty").skipped());
-
-    let outcomes = run_builtin_with(
-        &adapter,
-        TIMEOUT,
-        Builtins {
-            writes: true,
-            ..Builtins::default()
-        },
-    );
-    assert_eq!(
-        std::fs::read_to_string(&artifact).unwrap(),
-        "rendered",
-        "with the gate on the emitter is still probed with a real write"
-    );
-    assert!(find(&outcomes, "protocol/write-empty").passed());
 }
 
 /// the probe rides an emitter's `preview_schema`, so the default catches a

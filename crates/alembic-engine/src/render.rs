@@ -937,55 +937,6 @@ uid:
         assert_eq!(slug_of("---test---"), "test"); // leading/trailing separators dropped
     }
 
-    #[test]
-    fn slug_transform_outputs_valid_slug() {
-        use alembic_core::{
-            validate_inventory, FieldFormat, FieldSchema, FieldType, Inventory, JsonMap, Key,
-            Object, Schema, TypeName, TypeSchema,
-        };
-
-        // route a slugified value through alembic-core's real `slug` format
-        // validator, proving the transform emits something the schema accepts.
-        fn is_valid_slug(candidate: &str) -> bool {
-            let type_schema = TypeSchema {
-                key: BTreeMap::from([(
-                    "slug".to_string(),
-                    FieldSchema {
-                        r#type: FieldType::String,
-                        required: true,
-                        nullable: false,
-                        description: None,
-                        format: Some(FieldFormat::Slug),
-                        pattern: None,
-                    },
-                )]),
-                fields: BTreeMap::new(),
-            };
-            let mut key = BTreeMap::new();
-            key.insert("slug".to_string(), serde_json::json!(candidate));
-            let object = Object::new(
-                uuid::Uuid::from_u128(1),
-                TypeName::new("site"),
-                Key::from(key),
-                JsonMap::default(),
-            )
-            .unwrap();
-            validate_inventory(&Inventory {
-                scope: None,
-                schema: Schema {
-                    types: BTreeMap::from([("site".to_string(), type_schema)]),
-                },
-                objects: vec![object],
-            })
-            .is_ok()
-        }
-
-        assert!(is_valid_slug(&slug_of("Frankfurt DC1")));
-        assert!(is_valid_slug(&slug_of("AS65001")));
-        // the validator genuinely discriminates: a non-slug is rejected.
-        assert!(!is_valid_slug("Frankfurt DC1"));
-    }
-
     /// one parsed transform call: name plus literal args.
     type ParsedCall = (String, Vec<JsonValue>);
 

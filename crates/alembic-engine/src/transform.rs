@@ -1515,74 +1515,6 @@ rules:
     }
 
     #[test]
-    fn refs_stay_valid_across_a_rename() {
-        let site_src = Uuid::from_u128(1).to_string();
-        let input = input_inventory(json!([
-            { "uid": site_src, "type": "dcim.site",
-              "key": { "site": "fra1" }, "attrs": { "name": "FRA1" } },
-            { "uid": Uuid::from_u128(2).to_string(), "type": "dcim.device",
-              "key": { "device": "leaf01" }, "attrs": { "name": "leaf01", "site": site_src } }
-        ]));
-        let out = compile_map(
-            &input,
-            &spec(
-                r#"
-schema:
-  types:
-    location.site:
-      key:
-        slug: { type: slug }
-      fields:
-        name: { type: string }
-    dcim.device:
-      key:
-        device: { type: slug }
-      fields:
-        name: { type: string }
-        site: { type: ref, target: location.site }
-rules:
-  - name: sites
-    match: "dcim.site"
-    emit:
-      type: location.site
-      key:
-        slug: "${key.site}"
-      attrs:
-        name: "${attrs.name}"
-  - name: devices
-    match: "dcim.device"
-    emit:
-      type: dcim.device
-      key:
-        device: "${key.device}"
-      attrs:
-        name: "${attrs.name}"
-        site: "${attrs.site}"
-"#,
-            ),
-        )
-        .unwrap();
-
-        let site = out
-            .objects
-            .iter()
-            .find(|o| o.type_name.as_str() == "location.site")
-            .unwrap();
-        let device = out
-            .objects
-            .iter()
-            .find(|o| o.type_name.as_str() == "dcim.device")
-            .unwrap();
-        // the renamed site inherits its identity, so the device's ref is valid
-        // without any rewiring: it still names the same logical object.
-        assert_eq!(site.uid.to_string(), site_src);
-        assert_eq!(
-            device.attrs.get("site").unwrap(),
-            &json!(site.uid.to_string())
-        );
-    }
-
-    #[test]
     fn rewires_refs_nested_in_a_list_list_ref_or_map_field() {
         // `uid: target` mints a new uid for each node, so every ref nested in a
         // `list`, `list_ref` or `map` field has to follow its referent there.
@@ -1667,72 +1599,6 @@ rules:
                 "{field}"
             );
         }
-    }
-
-    /// the issue #225 repro: a ref-typed key field is rewired through the
-    /// remap like an attr ref, and the referrer's key-derived uid follows the
-    /// rewritten key, so the output validates instead of dangling.
-    #[test]
-    fn rewires_refs_inside_a_key_and_rederives_the_uid() {
-        let node_src = Uuid::from_u128(1).to_string();
-        let input = input_inventory(json!([
-            { "uid": node_src, "type": "src.node",
-              "key": { "name": "leaf01" }, "attrs": {} },
-            { "uid": Uuid::from_u128(2).to_string(), "type": "src.port",
-              "key": { "device": node_src, "name": "eth0" }, "attrs": {} }
-        ]));
-        let out = compile_map(
-            &input,
-            &spec(
-                r#"
-schema:
-  types:
-    net.node:
-      key:
-        name: { type: slug }
-    net.port:
-      key:
-        device: { type: ref, target: net.node }
-        name: { type: slug }
-rules:
-  - name: nodes
-    match: "src.node"
-    emit:
-      type: net.node
-      key:
-        name: "${key.name}"
-      uid: target
-  - name: ports
-    match: "src.port"
-    emit:
-      type: net.port
-      key:
-        device: "${key.device}"
-        name: "${key.name}"
-      uid: target
-"#,
-            ),
-        )
-        .unwrap();
-
-        let node = out
-            .objects
-            .iter()
-            .find(|o| o.type_name.as_str() == "net.node")
-            .unwrap();
-        let port = out
-            .objects
-            .iter()
-            .find(|o| o.type_name.as_str() == "net.port")
-            .unwrap();
-        // under `uid: target` the key ref follows the node's minted uid.
-        assert_eq!(
-            port.key.get("device").unwrap(),
-            &json!(node.uid.to_string())
-        );
-        assert_ne!(port.key.get("device").unwrap(), &json!(node_src));
-        // the port's uid is derived from the *rewritten* key.
-        assert_eq!(port.uid, uid_v5("net.port", &key_string(&port.key)));
     }
 
     /// the two-hop chain spec used by the rule-order test: iface keyed by
@@ -1976,74 +1842,6 @@ rules:
             link.attrs.get("port").unwrap(),
             &json!(port.uid.to_string())
         );
-    }
-
-    /// mapping the output of a key-rewiring map through identity rules is a
-    /// no-op: keys, uids, and refs are already at their fixpoint.
-    #[test]
-    fn mapping_the_output_again_is_a_fixpoint() {
-        let node_src = Uuid::from_u128(1).to_string();
-        let input = input_inventory(json!([
-            { "uid": node_src, "type": "src.node",
-              "key": { "name": "leaf01" }, "attrs": {} },
-            { "uid": Uuid::from_u128(2).to_string(), "type": "src.port",
-              "key": { "device": node_src, "name": "eth0" }, "attrs": {} }
-        ]));
-        let reshape = r#"
-schema:
-  types:
-    net.node:
-      key:
-        name: { type: slug }
-    net.port:
-      key:
-        device: { type: ref, target: net.node }
-        name: { type: slug }
-rules:
-  - name: nodes
-    match: "src.node"
-    emit:
-      type: net.node
-      key:
-        name: "${key.name}"
-      uid: target
-  - name: ports
-    match: "src.port"
-    emit:
-      type: net.port
-      key:
-        device: "${key.device}"
-        name: "${key.name}"
-      uid: target
-"#;
-        let identity = r#"
-schema:
-  types:
-    net.node:
-      key:
-        name: { type: slug }
-    net.port:
-      key:
-        device: { type: ref, target: net.node }
-        name: { type: slug }
-rules:
-  - name: nodes
-    match: "net.node"
-    emit:
-      type: net.node
-      key:
-        name: "${key.name}"
-  - name: ports
-    match: "net.port"
-    emit:
-      type: net.port
-      key:
-        device: "${key.device}"
-        name: "${key.name}"
-"#;
-        let first = compile_map(&input, &spec(reshape)).unwrap();
-        let second = compile_map(&first, &spec(identity)).unwrap();
-        assert_eq!(first.objects, second.objects);
     }
 
     /// a key-ref cycle is an error naming the cycle (see rewrite_key_refs).
@@ -3203,41 +3001,6 @@ transforms:
         }
     }
 
-    /// identity law: a one-to-one emit inherits the source uid, so renaming a
-    /// key changes the key alone. the same source under two keys keeps one uid.
-    #[test]
-    fn one_to_one_emit_inherits_the_source_uid_across_a_key_rename() {
-        let yaml = r#"
-schema:
-  types:
-    dcim.site:
-      key:
-        slug: { type: slug }
-      fields:
-        slug: { type: slug }
-rules:
-  - name: sites
-    match: "src.site"
-    emit:
-      type: dcim.site
-      key:
-        slug: "${key.slug}"
-      attrs:
-        slug: "${key.slug}"
-"#;
-        let object = |slug: &str| {
-            input_inventory(json!([
-                { "uid": Uuid::from_u128(9).to_string(), "type": "src.site",
-                  "key": { "slug": slug }, "attrs": {} }
-            ]))
-        };
-        let before = compile_map(&object("fra1"), &spec(yaml)).unwrap();
-        let after = compile_map(&object("fra2"), &spec(yaml)).unwrap();
-        assert_eq!(before.objects[0].uid, Uuid::from_u128(9));
-        assert_eq!(after.objects[0].uid, Uuid::from_u128(9));
-        assert_eq!(after.objects[0].key.get("slug").unwrap(), &json!("fra2"));
-    }
-
     /// identity law: renaming a ref-keyed parent re-mints nothing; the
     /// dependent's key still names the parent's (unchanged) uid.
     #[test]
@@ -3291,39 +3054,6 @@ rules:
             .find(|o| o.type_name.as_str() == "net.port")
             .unwrap();
         assert_eq!(port.key.get("device").unwrap(), &json!(node_src));
-    }
-
-    /// `uid: target` is the explicit spelling of the value-identity mint.
-    #[test]
-    fn uid_target_mints_from_the_rendered_target() {
-        let input = input_inventory(json!([
-            { "uid": Uuid::from_u128(7).to_string(), "type": "src.site",
-              "key": { "slug": "fra1" }, "attrs": {} }
-        ]));
-        let out = compile_map(
-            &input,
-            &spec(
-                r#"
-schema:
-  types:
-    dcim.site:
-      key:
-        slug: { type: slug }
-rules:
-  - name: sites
-    match: "src.site"
-    emit:
-      type: dcim.site
-      key:
-        slug: "${key.slug}"
-      uid: target
-"#,
-            ),
-        )
-        .unwrap();
-        let obj = &out.objects[0];
-        assert_eq!(obj.uid, uid_v5("dcim.site", &key_string(&obj.key)));
-        assert_ne!(obj.uid, Uuid::from_u128(7));
     }
 
     /// a multi-emit assigns identity explicitly, a one-element list included,

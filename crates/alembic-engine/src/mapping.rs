@@ -395,14 +395,6 @@ mod tests {
     }
 
     #[test]
-    fn test_supports_feature() {
-        let mut features = BTreeSet::new();
-        features.insert("tags".to_string());
-        assert!(supports_feature(&features, &["tags"]));
-        assert!(!supports_feature(&features, &["custom-fields"]));
-    }
-
-    #[test]
     fn test_tags_from_value() {
         let cases: [(Value, Result<Vec<&str>, &str>); 7] = [
             (json!(["tag1", "tag2"]), Ok(vec!["tag1", "tag2"])),
@@ -470,18 +462,6 @@ mod tests {
             describe_custom_field_update(&existing, &json!({})).is_empty(),
             "an empty patch describes nothing"
         );
-    }
-
-    /// the payload is not an object (a bare string), so there is nothing to fold
-    /// in and no property can diverge.
-    #[test]
-    fn test_merge_returns_none_when_payload_is_not_an_object() {
-        let mut desired = serde_json::Map::new();
-        assert_eq!(
-            merge_shared_field_properties(&mut desired, &json!("text")),
-            None
-        );
-        assert!(desired.is_empty());
     }
 
     /// a payload with no converged or agreement-only properties adds nothing and

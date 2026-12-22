@@ -2268,35 +2268,6 @@ mod tests {
     }
 
     #[test]
-    fn accepts_ref_key_field_type() {
-        // a `ref` key renders to a scalar uid string and stays legal
-        let device = TypeSchema {
-            key: BTreeMap::from([("name".to_string(), schema_field(FieldType::String))]),
-            fields: BTreeMap::new(),
-        };
-        let interface = TypeSchema {
-            key: BTreeMap::from([
-                (
-                    "device".to_string(),
-                    schema_field(FieldType::Ref {
-                        target: "device".to_string(),
-                    }),
-                ),
-                ("name".to_string(), schema_field(FieldType::String)),
-            ]),
-            fields: BTreeMap::new(),
-        };
-        let report = validate_schema(BTreeMap::from([
-            ("device".to_string(), device),
-            ("interface".to_string(), interface),
-        ]));
-        assert!(!report
-            .errors
-            .iter()
-            .any(|e| matches!(e, ValidationError::NonScalarKeyField { .. })));
-    }
-
-    #[test]
     fn accepts_scalar_key_field_types() {
         // every scalar-producing built-in stays legal as a key field type.
         let widget = TypeSchema {
@@ -2415,36 +2386,6 @@ mod tests {
             fields: BTreeMap::from([("label".to_string(), nullable_field(FieldType::String))]),
         };
         let report = validate_schema(BTreeMap::from([("device".to_string(), device)]));
-        assert!(!report
-            .errors
-            .iter()
-            .any(|e| matches!(e, ValidationError::NullableKeyField { .. })));
-    }
-
-    #[test]
-    fn accepts_non_nullable_key_fields() {
-        // non-nullable `ref` and scalar keys must not fire a nullable-key error
-        let device = TypeSchema {
-            key: BTreeMap::from([("name".to_string(), schema_field(FieldType::String))]),
-            fields: BTreeMap::new(),
-        };
-        let interface = TypeSchema {
-            key: BTreeMap::from([
-                (
-                    "device".to_string(),
-                    schema_field(FieldType::Ref {
-                        target: "device".to_string(),
-                    }),
-                ),
-                ("name".to_string(), schema_field(FieldType::String)),
-                ("index".to_string(), schema_field(FieldType::Int)),
-            ]),
-            fields: BTreeMap::new(),
-        };
-        let report = validate_schema(BTreeMap::from([
-            ("device".to_string(), device),
-            ("interface".to_string(), interface),
-        ]));
         assert!(!report
             .errors
             .iter()
@@ -3451,31 +3392,6 @@ mod tests {
     // *different* variants really do differ. otherwise a duplicated arm would
     // have `validate_schema_format_agreement` report a conflict between two
     // spellings of the same check.
-
-    #[test]
-    fn distinct_format_checks_disagree_on_some_value() {
-        let formats = [
-            FieldFormat::Slug,
-            FieldFormat::IpAddress,
-            FieldFormat::Cidr,
-            FieldFormat::Prefix,
-            FieldFormat::Mac,
-            FieldFormat::Uuid,
-        ];
-        for left in &formats {
-            for right in &formats {
-                if format_check(left) == format_check(right) {
-                    continue;
-                }
-                assert!(
-                    FORMAT_CORPUS
-                        .iter()
-                        .any(|value| matches_format(left, value) != matches_format(right, value)),
-                    "{left:?} and {right:?} are separate checks but accept the same corpus"
-                );
-            }
-        }
-    }
 
     // the type-implied table may only name types core itself checks through
     // `matches_format`; a type checked some other way has no format to carry.

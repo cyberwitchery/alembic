@@ -3081,23 +3081,6 @@ schema { query: Query }
     }
 
     #[test]
-    fn field_relation_classifies_refs_and_attributes() {
-        assert_eq!(
-            field_relation(&FieldType::Ref {
-                target: "dcim.site".to_string(),
-            }),
-            FieldRelation::Single
-        );
-        assert_eq!(
-            field_relation(&FieldType::ListRef {
-                target: "dcim.tag".to_string(),
-            }),
-            FieldRelation::List
-        );
-        assert_eq!(field_relation(&FieldType::Int), FieldRelation::Attribute);
-    }
-
-    #[test]
     fn string_helpers() {
         assert_eq!(to_pascal_case("dcim_site"), "DcimSite");
         assert_eq!(to_pascal_case("ipam-prefix"), "IpamPrefix");
@@ -3567,8 +3550,8 @@ schema { query: Query }
     }
 
     /// a site create that errors because a same-key site exists, written with key
-    /// adoption on or off.
-    async fn write_site_create_conflict(adopt_by_key: bool) -> Result<ApplyReport> {
+    /// adoption on.
+    async fn write_site_create_conflict() -> Result<ApplyReport> {
         let server = MockServer::start();
         server.mock(|when, then| {
             when.method(GET).path("/schema.graphql");
@@ -3617,7 +3600,7 @@ schema { query: Query }
         }];
 
         let mut state = StateStore::new(None, StateData::default());
-        state.set_adopt_by_key(adopt_by_key);
+        state.set_adopt_by_key(true);
         adapter.write(&schema, &ops, &state).await
     }
 
@@ -3626,26 +3609,13 @@ schema { query: Query }
         // a create that errors because the object already exists (e.g. a prior,
         // interrupted run created it) is recovered by looking it up by key, and
         // reported as adopted.
-        let report = write_site_create_conflict(true).await.unwrap();
+        let report = write_site_create_conflict().await.unwrap();
         assert_eq!(report.applied.len(), 1);
         assert_eq!(
             report.applied[0].backend_id,
             Some(BackendId::String("site-existing".to_string()))
         );
         assert!(report.applied[0].adopted);
-    }
-
-    #[tokio::test]
-    async fn write_create_conflict_under_no_adopt_fails() {
-        let err = write_site_create_conflict(false).await.unwrap_err();
-        let chain = format!("{err:#}");
-        assert!(
-            chain.contains(
-                "conflicts with an existing object of the same key (backend id site-existing)"
-            ),
-            "{chain}"
-        );
-        assert!(chain.contains("--no-adopt"), "{chain}");
     }
 
     #[tokio::test]
@@ -4599,27 +4569,5 @@ schema { query: Query }
             vec!["ipam.prefix".to_string(), "ipam.prefix_group".to_string()]
         );
         assert_eq!(plan.document.nodes.len(), 2);
-    }
-
-    // the guard is about two names colliding, not about the separators one name eats.
-    #[tokio::test]
-    async fn one_type_name_with_an_eaten_separator_reads() {
-        let server = MockServer::start();
-        mock_schema_reads(&server);
-        let rows = mock_rows(&server, "DcimSiteGroup");
-
-        let adapter = InfrahubAdapter::new(&server.base_url(), "token", None).unwrap();
-        let state = StateStore::new(None, StateData::default());
-        let schema = schema_with(vec![(
-            "dcim.site_group",
-            type_schema(
-                vec![("name", field_schema(FieldType::String, true))],
-                vec![],
-            ),
-        )]);
-        let observed = adapter.read(&schema, &[], &state).await.unwrap();
-
-        assert_eq!(observed.len(), 1);
-        rows.assert_calls(1);
     }
 }

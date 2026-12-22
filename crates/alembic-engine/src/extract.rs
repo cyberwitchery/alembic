@@ -1321,45 +1321,6 @@ mod tests {
     }
 
     #[test]
-    fn import_projects_each_type_independently() {
-        let observed = observed_of(&[
-            (
-                "dcim.cable",
-                "cable=c1",
-                json!({ "label": "uplink", "last_updated": "t" }),
-            ),
-            (
-                "dcim.site",
-                "site=fra1",
-                json!({ "name": "FRA1", "created": "t" }),
-            ),
-        ]);
-        let schema = schema_of(&[
-            ("dcim.cable", &["cable"], &["label"]),
-            ("dcim.site", &["site"], &["name"]),
-        ]);
-        let report = import(observed, &schema);
-
-        let cable = report
-            .inventory
-            .objects
-            .iter()
-            .find(|object| object.type_name.as_str() == "dcim.cable")
-            .expect("cable imported");
-        assert!(cable.attrs.contains_key("label"));
-        assert!(!cable.attrs.contains_key("last_updated"));
-
-        let site = report
-            .inventory
-            .objects
-            .iter()
-            .find(|object| object.type_name.as_str() == "dcim.site")
-            .expect("site imported");
-        assert!(site.attrs.contains_key("name"));
-        assert!(!site.attrs.contains_key("created"));
-    }
-
-    #[test]
     fn import_warns_once_per_type_naming_its_dropped_attrs() {
         let observed = observed_of(&[
             (

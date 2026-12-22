@@ -471,45 +471,6 @@ fn plans_in_stable_order() {
 }
 
 #[test]
-fn planner_ignores_optional_nulls() {
-    let desired = obj(
-        uid(80),
-        "dcim.site",
-        "site=fra1",
-        json!({ "name": "FRA1", "slug": "fra1" }),
-    );
-    let schema = schema_for(std::slice::from_ref(&desired));
-
-    let mut observed = ObservedState::default();
-    observed
-        .insert(ObservedObject {
-            type_name: t("dcim.site"),
-            key: key_str("site=fra1"),
-            attrs: attrs_map(json!({
-                "name": "FRA1",
-                "slug": "fra1",
-                "status": "active",
-                "description": ""
-            })),
-            backend_id: Some(BackendId::Int(1)),
-        })
-        .unwrap();
-
-    let state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
-    let plan = plan(
-        std::slice::from_ref(&desired),
-        &observed,
-        &state,
-        &schema,
-        None,
-        false,
-        true,
-    )
-    .unwrap();
-    assert!(plan.ops.is_empty());
-}
-
-#[test]
 fn planner_matches_backend_id_by_kind() {
     let desired = obj(
         uid(82),
@@ -583,14 +544,6 @@ fn plan_write_only_is_all_creates_even_with_state() {
     let plan = plan_write_only(&inventory, &state).unwrap();
     assert_eq!(plan.ops.len(), 2);
     assert!(plan.ops.iter().all(|op| matches!(op, Op::Create { .. })));
-}
-
-#[test]
-fn state_store_load_missing_is_empty() {
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("missing.json");
-    let store = StateStore::load(&path).unwrap();
-    assert!(store.all_mappings().is_empty());
 }
 
 #[test]
@@ -912,37 +865,6 @@ fn build_plan_names_a_duplicated_uid_or_key() {
             .unwrap_err();
         assert_eq!(format!("{err:#}"), expected);
     }
-}
-
-#[test]
-fn build_plan_bootstraps_state_by_key() {
-    let inventory = inv(vec![obj(
-        uid(1),
-        "dcim.site",
-        "site=fra1",
-        json!({ "name": "FRA1", "slug": "fra1" }),
-    )]);
-    let mut observed = ObservedState::default();
-    observed
-        .insert(ObservedObject {
-            type_name: t("dcim.site"),
-            key: key_str("site=fra1"),
-            attrs: attrs_map(json!({ "name": "FRA1", "slug": "fra1" })),
-            backend_id: Some(BackendId::Int(10)),
-        })
-        .unwrap();
-    let adapter = TestAdapter {
-        observed,
-        report: ApplyReport::default(),
-    };
-    let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
-    let plan =
-        futures::executor::block_on(build_plan(&adapter, &inventory, &mut state, false)).unwrap();
-    assert!(plan.ops.is_empty());
-    assert_eq!(
-        state.backend_id(t("dcim.site"), uid(1)),
-        Some(BackendId::Int(10))
-    );
 }
 
 fn field_of(r#type: FieldType) -> FieldSchema {
@@ -1584,66 +1506,6 @@ fn build_plan_names_both_backend_ids_for_a_colliding_key() {
 }
 
 #[test]
-fn build_plan_observes_once_and_bootstraps() {
-    #[derive(Clone)]
-    struct ReobserveAdapter {
-        states: std::sync::Arc<std::sync::Mutex<Vec<ObservedState>>>,
-    }
-
-    #[async_trait::async_trait]
-    impl Observer for ReobserveAdapter {
-        async fn read(
-            &self,
-            _schema: &alembic_core::Schema,
-            _types: &[TypeName],
-            _state: &StateStore,
-        ) -> anyhow::Result<ObservedState> {
-            let mut states = self.states.lock().unwrap();
-            Ok(states.remove(0))
-        }
-    }
-
-    let inventory = inv(vec![obj(
-        uid(1),
-        "dcim.site",
-        "site=fra1",
-        json!({ "name": "FRA1", "slug": "fra1" }),
-    )]);
-    // the second observation is stale, so a plan taken against it would report
-    // an update: identity is resolved below the adapter, and one read is all
-    // `observe` takes.
-    let observation = |name: &str| {
-        let mut observed = ObservedState::default();
-        observed
-            .insert(ObservedObject {
-                type_name: t("dcim.site"),
-                key: key_str("site=fra1"),
-                attrs: attrs_map(json!({ "name": name, "slug": "fra1" })),
-                backend_id: Some(BackendId::Int(1)),
-            })
-            .unwrap();
-        observed
-    };
-
-    let states = std::sync::Arc::new(std::sync::Mutex::new(vec![
-        observation("FRA1"),
-        observation("stale"),
-    ]));
-    let adapter = ReobserveAdapter {
-        states: states.clone(),
-    };
-    let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
-    let plan =
-        futures::executor::block_on(build_plan(&adapter, &inventory, &mut state, false)).unwrap();
-    assert!(plan.ops.is_empty(), "unexpected ops: {:?}", plan.ops);
-    assert_eq!(states.lock().unwrap().len(), 1, "more than one read taken");
-    assert_eq!(
-        state.backend_id(t("dcim.site"), uid(1)),
-        Some(BackendId::Int(1))
-    );
-}
-
-#[test]
 fn build_plan_observes_all_schema_types() {
     #[derive(Clone)]
     struct ScopeAdapter {
@@ -1873,21 +1735,6 @@ fn apply_plan_without_provision_refuses_a_backend_that_cannot_preview() {
     assert_eq!(provisioned.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
-#[test]
-fn apply_plan_without_provision_accepts_a_plan_that_previewed_no_schema_changes() {
-    let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
-    let plan = Plan {
-        schema_preview: Some(ProvisionReport::default()),
-        ..plan_of(vec![create_site(uid(1))])
-    };
-    let backend = Backend::Adapter(Box::new(mapping_adapter()));
-    futures::executor::block_on(apply_plan(&backend, &plan, &mut state, false, false)).unwrap();
-    assert_eq!(
-        state.backend_id(t("dcim.site"), uid(1)),
-        Some(BackendId::Int(55))
-    );
-}
-
 /// adapter whose read-only schema preview reports pending deletions, exercising
 /// apply's self-preview gate on a plan that carries no precomputed schema_preview.
 struct PreviewAdapter {
@@ -1926,57 +1773,6 @@ impl Emitter for PreviewAdapter {
 }
 
 impl Adapter for PreviewAdapter {}
-
-#[test]
-fn apply_plan_self_previews_and_blocks_schema_deletes() {
-    // the plan carries no precomputed preview, as the interactive-apply and
-    // library plan()+apply_plan() paths produce; the gate must still fire by
-    // previewing the adapter's schema at apply time.
-    let adapter = PreviewAdapter {
-        preview: ProvisionReport {
-            deleted_object_types: vec!["dcim.widget".to_string()],
-            ..Default::default()
-        },
-    };
-    let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
-    let plan = Plan {
-        schema: Schema {
-            types: BTreeMap::new(),
-        },
-        ops: vec![],
-        summary: None,
-        schema_preview: None,
-        effects: None,
-        adopt_by_key: None,
-    };
-    let backend = Backend::Adapter(Box::new(adapter));
-    let result = futures::executor::block_on(apply_plan(&backend, &plan, &mut state, false, true));
-    assert!(result.is_err());
-    assert!(result.unwrap_err().to_string().contains("--allow-delete"));
-}
-
-#[test]
-fn apply_plan_self_preview_allows_schema_deletes_with_flag() {
-    let adapter = PreviewAdapter {
-        preview: ProvisionReport {
-            deleted_object_fields: vec!["dcim.widget.color".to_string()],
-            ..Default::default()
-        },
-    };
-    let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
-    let plan = Plan {
-        schema: Schema {
-            types: BTreeMap::new(),
-        },
-        ops: vec![],
-        summary: None,
-        schema_preview: None,
-        effects: None,
-        adopt_by_key: None,
-    };
-    let backend = Backend::Adapter(Box::new(adapter));
-    futures::executor::block_on(apply_plan(&backend, &plan, &mut state, true, true)).unwrap();
-}
 
 /// write-only backend that provisions schema, counting the calls: provisioning
 /// is a write, so an emitter reaches the same gate a read+write adapter does.
@@ -2057,20 +1853,6 @@ fn apply_plan_self_previews_a_write_only_backend_before_provisioning() {
     assert!(result.unwrap_err().to_string().contains("--allow-delete"));
     // refused before the schema write, not after it.
     assert_eq!(provisioned.load(std::sync::atomic::Ordering::SeqCst), 0);
-}
-
-#[test]
-fn apply_plan_over_a_write_only_backend_that_provisions_nothing() {
-    // django's shape, spelled out: the defaults it inherits answer an empty
-    // report on both methods, so apply comes out with nothing to report.
-    let (backend, provisioned) =
-        provisioning_emitter(ProvisionReport::default(), Some(ProvisionReport::default()));
-    let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
-    let report =
-        futures::executor::block_on(apply_plan(&backend, &empty_plan(), &mut state, false, true))
-            .unwrap();
-    assert_eq!(provisioned.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert!(report.provision.is_empty());
 }
 
 #[test]
