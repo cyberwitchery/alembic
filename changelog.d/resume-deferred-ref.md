@@ -1,0 +1,1 @@
+- apply: re-running an interrupted apply resumes when its plan breaks a reference cycle, instead of being refused with `is now a different backend object`

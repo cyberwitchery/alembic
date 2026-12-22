@@ -160,7 +160,8 @@ fn moved(needed: &Op, planned: &[Op]) -> Option<String> {
                     None => format!("{object} changed on the backend"),
                 });
             };
-            if planned_id != backend_id {
+            // a deferred ref's update is planned without an id, before its object exists
+            if planned_id.is_some() && planned_id != backend_id {
                 return Some(different_object(type_name, &desired.key));
             }
             let fields: Vec<String> = changes

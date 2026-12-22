@@ -3537,6 +3537,42 @@ fn stale_check(then: ObservedState, now: ObservedState) -> anyhow::Result<()> {
     futures::executor::block_on(guard_stale_plan(&site_backend(now), &plan, &state))
 }
 
+/// a site and a device that reference each other, planned against an empty backend:
+/// two creates, and an update for the device's deferred `site`. the guard then runs
+/// with both created and that field holding `site`. with `bound`, state still holds
+/// the ids of an earlier pair that is gone.
+fn stale_check_deferred(site: serde_json::Value, bound: bool) -> anyhow::Result<()> {
+    let mut inventory = ref_backend_inventory(uid(1), uid(2));
+    let site_schema = inventory.schema.types.get_mut("dcim.site").unwrap();
+    site_schema
+        .fields
+        .insert("lead".to_string(), ref_field("dcim.device"));
+    inventory.objects[0].attrs = attrs_map(json!({ "lead": uid(2).to_string() }));
+    let mut state = StateStore::new(None, StateData::default());
+    if bound {
+        state.set_backend_id(t("dcim.site"), uid(1), BackendId::Int(1));
+        state.set_backend_id(t("dcim.device"), uid(2), BackendId::Int(2));
+    }
+    let empty = RefChainAdapter::new(vec![]);
+    let plan =
+        futures::executor::block_on(build_plan(&empty, &inventory, &mut state, false)).unwrap();
+    let now = RefChainAdapter::new(vec![
+        (
+            t("dcim.site"),
+            BackendId::Int(3),
+            json!({ "slug": "fra1", "lead": 4 }),
+        ),
+        (
+            t("dcim.device"),
+            BackendId::Int(4),
+            json!({ "name": "leaf01", "site": site }),
+        ),
+        (t("dcim.site"), BackendId::Int(5), json!({ "slug": "fra2" })),
+    ]);
+    let backend = Backend::Observer(Box::new(now));
+    futures::executor::block_on(guard_stale_plan(&backend, &plan, &state))
+}
+
 #[test]
 fn guard_stale_plan_passes_a_backend_that_did_not_move() {
     stale_check(observed_site("A"), observed_site("A")).unwrap();
@@ -3552,6 +3588,16 @@ fn guard_stale_plan_names_a_field_that_moved() {
     assert!(
         msg.contains(r#"dcim.site {"slug":"fra1"}: `name` is "C", planned against "A""#),
         "{msg}"
+    );
+
+    // a ref deferred past its create, set to another site meanwhile
+    let err = stale_check_deferred(json!(5), false).unwrap_err();
+    let fra2 = alembic_core::uid_v5("dcim.site", &key_string(&key_str("slug=fra2")));
+    assert_eq!(
+        err.downcast_ref::<StalePlan>().unwrap().changed,
+        [format!(
+            r#"dcim.device {{"name":"leaf01"}}: `site` is "{fra2}", planned against null"#
+        )]
     );
 }
 
@@ -3592,6 +3638,13 @@ fn guard_stale_plan_passes_what_was_applied_already() {
     stale_check(observed_site("A"), observed_site("B")).unwrap();
     // the create landed with the declared values
     stale_check(ObservedState::default(), observed_site("B")).unwrap();
+    // the creates landed, and the ref one of them deferred did not yet, or did
+    for bound in [false, true] {
+        for site in [None, Some(3)] {
+            stale_check_deferred(json!(site), bound)
+                .unwrap_or_else(|err| panic!("site {site:?}, bound {bound}: {err:#}"));
+        }
+    }
 }
 
 #[test]
