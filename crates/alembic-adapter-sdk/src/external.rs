@@ -464,9 +464,9 @@ macro_rules! alembic_external_main {
 #[cfg(test)]
 mod tests {
     use super::{
-        run_external_adapter, struct_fields, ExternalAdapter, ExternalCapabilities,
-        ExternalEnvelope, ExternalEnvelopeRef, ExternalRequest, ExternalRequestRef,
-        ExternalResponse, ExternalRole, EXTERNAL_PROTOCOL_VERSION,
+        run_external_adapter, ExternalAdapter, ExternalCapabilities, ExternalEnvelope,
+        ExternalRequest, ExternalRequestRef, ExternalResponse, ExternalRole,
+        EXTERNAL_PROTOCOL_VERSION,
     };
     use crate::apply_retry::{apply_non_delete_with_requested_journal, RetryApplyDriver};
     use crate::journal::{JournalSpec, PostgresTlsMode};

@@ -752,10 +752,6 @@ mod tests {
         build_tree(adapter, num_devices, cabling).map(|tree| Inventory::from(&tree))
     }
 
-    fn build_plan(adapter: Adapter, num_devices: usize, cabling: &Cabling) -> Result<Plan> {
-        build_tree(adapter, num_devices, cabling).map(|tree| plan_of(&tree))
-    }
-
     fn created(plan: &Plan) -> Vec<Node> {
         plan.ops
             .iter()

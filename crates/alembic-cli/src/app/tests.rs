@@ -2,7 +2,6 @@ use super::test_support::*;
 use super::*;
 use alembic_adapter_django::emit::{run_emit, DjangoConfig};
 use alembic_adapter_sdk::BackendId;
-use alembic_core::authored::Inventory;
 use alembic_core::{Schema, Tree};
 use alembic_engine::{Effects, StateLock, StateStore};
 use clap::Parser;
