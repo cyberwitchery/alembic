@@ -3,9 +3,10 @@
 use crate::state::StateStore;
 use crate::types::{Backend, Plan};
 use alembic_adapter_sdk::{FieldChange, Op, StateData};
-use alembic_core::{key_string, Inventory, Object, TypeName, Uid};
+use alembic_core::{key_string, Inventory, Key, Object, TypeName, Uid};
 use anyhow::Result;
-use std::collections::BTreeMap;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use thiserror::Error;
 
@@ -32,7 +33,8 @@ impl fmt::Display for StalePlan {
 /// with the same `from` values.
 ///
 /// an op the diff no longer needs was applied already (an interrupted run, or
-/// the same edit made by hand), which is not a conflict. deletes and write-only
+/// the same edit made by hand), which is not a conflict, unless it updates an
+/// object since recreated under another backend id (`recreated`). deletes and write-only
 /// backends are not checked.
 pub async fn guard_stale_plan(backend: &Backend, plan: &Plan, state: &StateStore) -> Result<()> {
     let Ok(observer) = backend.observer() else {
@@ -71,10 +73,20 @@ pub async fn guard_stale_plan(backend: &Backend, plan: &Plan, state: &StateStore
         &bootstrap,
     )?;
 
+    let needed: BTreeSet<_> = now
+        .ops
+        .iter()
+        .map(|op| (op.uid(), op.type_name()))
+        .collect();
+    let unneeded = plan
+        .ops
+        .iter()
+        .filter(|op| !needed.contains(&(op.uid(), op.type_name())));
     let changed: Vec<String> = now
         .ops
         .iter()
-        .filter_map(|needed| moved(needed, &plan.ops))
+        .filter_map(|op| moved(op, &plan.ops))
+        .chain(unneeded.filter_map(|op| recreated(op, &scratch)))
         .collect();
     if changed.is_empty() {
         Ok(())
@@ -149,12 +161,16 @@ fn moved(needed: &Op, planned: &[Op]) -> Option<String> {
                     None => format!("{object} changed on the backend"),
                 });
             };
-            if planned_id != backend_id {
-                return Some(format!("{object} is now a different backend object"));
+            // a deferred ref's update is planned without an id, before its object exists
+            if planned_id.is_some() && planned_id != backend_id {
+                return Some(different_object(type_name, &desired.key));
             }
             let fields: Vec<String> = changes
                 .iter()
-                .filter(|change| !planned_changes.contains(change))
+                .filter(|change| {
+                    !planned_changes.contains(change)
+                        && !(planned_id.is_none() && left_out(change, planned_changes))
+                })
                 .map(|change| describe_field(change, planned_changes))
                 .collect();
             (!fields.is_empty()).then(|| format!("{object}: {}", fields.join(", ")))
@@ -162,6 +178,59 @@ fn moved(needed: &Op, planned: &[Op]) -> Option<String> {
         // deletes are never re-planned here
         Op::Delete { .. } => None,
     }
+}
+
+/// whether the create left this list or map of refs to the update, and the backend
+/// holds nothing in it but what the plan puts there.
+fn left_out(now: &FieldChange, planned: &[FieldChange]) -> bool {
+    let only_wanted = match (&now.from, &now.to) {
+        (Value::Array(held), Value::Array(wanted)) => held.iter().all(|item| wanted.contains(item)),
+        (Value::Object(held), Value::Object(wanted)) => held
+            .iter()
+            .all(|(name, item)| wanted.get(name) == Some(item)),
+        _ => false,
+    };
+    only_wanted
+        && planned
+            .iter()
+            .any(|change| change.field == now.field && change.from.is_null())
+}
+
+/// what moved, when the diff needs nothing for an update because its object came
+/// back under another id: the update still writes to the id it was planned for.
+/// an update of a key field is let through, since that moves the id itself where
+/// the backend's ids are the names.
+fn recreated(planned: &Op, now: &StateStore) -> Option<String> {
+    match planned {
+        Op::Update {
+            uid,
+            type_name,
+            desired,
+            changes,
+            backend_id: Some(planned_id),
+        } => {
+            if changes
+                .iter()
+                .any(|change| desired.key.contains_key(&change.field))
+            {
+                return None;
+            }
+            let bound = now.backend_id(type_name.clone(), *uid)?;
+            (bound != *planned_id).then(|| different_object(type_name, &desired.key))
+        }
+        Op::Update {
+            backend_id: None, ..
+        }
+        | Op::Create { .. }
+        | Op::Delete { .. } => None,
+    }
+}
+
+fn different_object(type_name: &TypeName, key: &Key) -> String {
+    format!(
+        "{type_name} {} is now a different backend object",
+        key_string(key)
+    )
 }
 
 fn describe_field(now: &FieldChange, planned: &[FieldChange]) -> String {

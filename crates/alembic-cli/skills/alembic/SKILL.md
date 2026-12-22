@@ -77,11 +77,11 @@ these hold whatever the task is.
    `apply` of a plan whose preview lists schema changes is refused before it
    writes anything.
 6. **planning can persist identity.** when no state mapping answers for a
-   declared object, `plan` adopts the backend object sharing its key and saves
-   that binding, which later authorizes updates and deletes of that row. the run
-   reports it (`adopted N existing object(s) by key`, plus any `superseded:`
-   line). only `--report` and `--dry-run` save nothing. read the adoption lines
-   before treating a plan run as a look.
+   declared object, or the backend id it names is gone, `plan` adopts the backend
+   object sharing its key and saves that binding, which later authorizes updates
+   and deletes of that row. the run reports it (`adopted N existing object(s) by
+   key`, plus any `superseded:` line). only `--report` and `--dry-run` save
+   nothing. read the adoption lines before treating a plan run as a look.
 7. **`--allow-delete` is an assertion, not a retry flag.** it says the inventory
    is complete inside its top-level `scope:` (`docs/inventory.md`): only observed
    objects matching a scope entry are delete candidates, and a type with no entry

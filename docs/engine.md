@@ -7,7 +7,7 @@ the engine is responsible for loading, validating, planning, and applying change
 1) load inventory files (supports `include` / `imports`)
 2) validate object envelopes, keys, and schema references
 3) observe backend state via adapter (default scope: desired + schema types). the observation is raw: backend ids must be unique, key ambiguity is data (see `docs/identity.md`, key ambiguity)
-4) bootstrap state mappings by key when missing
+4) bootstrap state mappings by key when missing, or when the backend id they name is gone
 5) plan deterministic operations
 6) provision schema primitives on `apply --provision` (custom fields/custom objects where supported)
 7) apply operations in dependency order

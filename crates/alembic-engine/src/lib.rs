@@ -146,7 +146,12 @@ pub(crate) fn bootstrap_state_from_observed(
 ) -> Result<types::BootstrapReport> {
     let mut report = types::BootstrapReport::default();
     for object in desired {
-        if let Some(backend_id) = state.backend_id(object.type_name.clone(), object.uid) {
+        // an id the observation does not hold may be an object recreated under
+        // another, so it goes on to the key like an unbound one.
+        let bound = state
+            .backend_id(object.type_name.clone(), object.uid)
+            .filter(|id| observed.by_backend_id(&object.type_name, id).is_some());
+        if let Some(backend_id) = bound {
             // the desired set is the only place a superseded uid can be settled
             // with information rather than by uid ordering: it says which uid the
             // object answers to now.

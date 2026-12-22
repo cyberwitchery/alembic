@@ -290,10 +290,11 @@ pub trait Observer: Send + Sync {
     ) -> anyhow::Result<ObservedState>;
 
     /// read only objects already bound in `state`. the engine calls this when
-    /// delete detection is disabled and key adoption is either disabled or no
-    /// longer possible. an adapter that can address its backend by id may skip
-    /// the full listing. returning more remains correct, so the default delegates
-    /// to [`Observer::read`].
+    /// delete detection is disabled and key adoption is either disabled or has
+    /// every declared object bound. an adapter that can address its backend by id
+    /// may skip the full listing. returning more remains correct, so the default
+    /// delegates to [`Observer::read`]. with key adoption on, the engine calls that
+    /// too when a declared object is missing from this answer.
     async fn read_bound(
         &self,
         schema: &Schema,
@@ -390,8 +391,9 @@ pub enum SchemaPreview<'a> {
 }
 
 /// one key-match adoption: the run bound a declared uid to an existing
-/// backend object because no state mapping answered for it. adoption writes
-/// identity memory, so every adoption is reported.
+/// backend object because no state mapping answered for it, or the one it had
+/// names a backend id that is gone. adoption writes identity memory, so every
+/// adoption is reported.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Adoption {

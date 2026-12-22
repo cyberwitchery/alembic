@@ -1,0 +1,1 @@
+- plan: an object deleted and recreated on the backend is adopted by key under its new backend id, and reported as an adoption, instead of planned as a create (#643)
