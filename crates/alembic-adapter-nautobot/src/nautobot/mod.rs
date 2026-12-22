@@ -1078,6 +1078,32 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn observe_maps_a_nested_brief_to_the_uid_state_holds() {
+        let server = MockServer::start();
+        let dir = tempdir().unwrap();
+        mock_content_types(&server);
+        let [site_id, parent_id] = [21, 22].map(|n| uid(n).to_string());
+        let parent = json!({ "id": parent_id, "url": format!("/api/dcim/sites/{parent_id}/") });
+        let _sites = server.mock(|when, then| {
+            when.method(GET).path("/api/dcim/sites/");
+            then.status(200).json_body(page(json!([
+                { "id": site_id, "name": "FRA1", "parent": parent }
+            ])));
+        });
+        let mut state = state(dir.path());
+        state.set_backend_id(TypeName::new("dcim.site"), uid(2), parent_id.into());
+
+        let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
+        let observed = adapter
+            .read(&site_schema(), &[TypeName::new("dcim.site")], &state)
+            .await
+            .unwrap();
+
+        let site = observed.objects().next().unwrap();
+        assert_eq!(site.attrs.get("parent"), Some(&json!(uid(2).to_string())));
+    }
+
     /// a nautobot whose page size is capped below the 200 a read asks for
     /// still hands over every object: the read follows each page's `next` link.
     #[tokio::test]
@@ -1560,6 +1586,69 @@ mod tests {
         assert_eq!(report.applied.len(), 1);
         lookup.assert_calls(1);
         delete.assert_calls(1);
+    }
+
+    /// an update after the create of the same object, and the delete of a site state
+    /// holds: only the map knows their ids.
+    #[tokio::test]
+    async fn an_op_without_a_backend_id_takes_it_from_the_map() {
+        let type_name = || TypeName::new("dcim.site");
+        let [site_id, stale_id] = [21, 22].map(|n| uid(n).to_string());
+        // the create makes the site, or adopts the one it conflicts with.
+        for (status, lookups) in [(201, 0), (409, 1)] {
+            let server = MockServer::start();
+            let dir = tempdir().unwrap();
+            mock_content_types(&server);
+            mock_empty_custom_fields(&server);
+            let request = |method, path: &str, status, answer| {
+                server.mock(|when, then| {
+                    when.method(method).path(format!("/api/dcim/sites/{path}"));
+                    then.status(status).json_body(answer);
+                })
+            };
+            let site = json!({ "id": site_id, "detail": "already exists" });
+            request(POST, "", status, site.clone());
+            let lookup = request(GET, "", 200, page(json!([site])));
+            let patch = request(PATCH, &format!("{site_id}/"), 200, site);
+            let delete = request(DELETE, &format!("{stale_id}/"), 200, json!(null));
+
+            let mut state = state(dir.path());
+            state.set_backend_id(type_name(), uid(2), stale_id.clone().into());
+            let desired = Object::new(
+                uid(1),
+                type_name(),
+                key("name", json!("FRA1")),
+                attrs(json!({ "name": "FRA1" })),
+            )
+            .unwrap();
+            let ops = [
+                Op::Create {
+                    uid: uid(1),
+                    type_name: type_name(),
+                    desired: desired.clone(),
+                },
+                Op::Update {
+                    uid: uid(1),
+                    type_name: type_name(),
+                    desired,
+                    changes: vec![],
+                    backend_id: None,
+                },
+                Op::Delete {
+                    uid: uid(2),
+                    type_name: type_name(),
+                    key: key("name", json!("FRA2")),
+                    backend_id: None,
+                    refs: Default::default(),
+                },
+            ];
+            let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
+            adapter.write(&site_schema(), &ops, &state).await.unwrap();
+
+            lookup.assert_calls(lookups);
+            patch.assert_calls(1);
+            delete.assert_calls(1);
+        }
     }
 
     #[tokio::test]

@@ -2927,6 +2927,16 @@ mod test_normalization {
     }
 
     #[test]
+    fn a_ref_to_an_object_bound_to_a_string_id_goes_out_as_that_string() {
+        let mut resolved = ResolvedIds::default();
+        resolved.insert("dcim.site", Uid::from_u128(1), "x".to_string().into());
+        let target = "dcim.site".to_string();
+        let value = json!(Uid::from_u128(1).to_string());
+        let sent = resolve_value_for_type(&FieldType::Ref { target }, value, &resolved);
+        assert_eq!(sent.unwrap(), json!("x"));
+    }
+
+    #[test]
     fn test_encode_generic_fk_split() {
         // an ip address's `assigned_object` is written as a split
         // `assigned_object_type` / `assigned_object_id` pair.
