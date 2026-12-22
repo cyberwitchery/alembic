@@ -4,7 +4,6 @@ mod client;
 mod mapping;
 mod ops;
 mod registry;
-mod state;
 
 use anyhow::Result;
 
@@ -1493,6 +1492,23 @@ mod tests {
         }
     }
 
+    fn site_update(n: u128) -> Op {
+        match site_create(n) {
+            Op::Create {
+                uid,
+                type_name,
+                desired,
+            } => Op::Update {
+                uid,
+                type_name,
+                desired,
+                changes: vec![],
+                backend_id: Some(BackendId::Int(n as u64)),
+            },
+            _ => unreachable!(),
+        }
+    }
+
     #[tokio::test]
     async fn creates_of_one_type_go_in_one_bulk_request() {
         let server = MockServer::start();
@@ -1552,23 +1568,10 @@ mod tests {
             then.status(200)
                 .json_body(json!([{ "id": 1 }, { "id": 2 }]));
         });
-        let update = |n: u128| match site_create(n) {
-            Op::Create {
-                uid,
-                type_name,
-                desired,
-            } => Op::Update {
-                uid,
-                type_name,
-                desired,
-                changes: vec![],
-                backend_id: Some(BackendId::Int(n as u64)),
-            },
-            _ => unreachable!(),
-        };
 
+        let ops = [site_update(1), site_update(2)];
         let report = adapter
-            .write(&site_name_schema(), &[update(1), update(2)], &state)
+            .write(&site_name_schema(), &ops, &state)
             .await
             .unwrap();
 
@@ -1613,6 +1616,164 @@ mod tests {
 
         bulk.assert_calls(1);
         assert_eq!(report.applied.len(), 2);
+    }
+
+    /// creates of sites 1 and 2, then an update of each and the deletes of sites 3
+    /// and 4, which state holds. only the map knows the ids of the last four.
+    async fn write_ops_without_backend_ids(server: &MockServer) {
+        let dir = tempdir().unwrap();
+        let mut state = StateStore::load(dir.path().join("state.json")).unwrap();
+        for n in [3, 4] {
+            state.set_backend_id(TypeName::new("dcim.site"), uid(n), BackendId::Int(n as u64));
+        }
+        let mut ops = Vec::from([1, 2].map(site_create));
+        ops.extend([1, 2].map(site_update));
+        ops.extend([3, 4].map(site_delete));
+        for op in &mut ops {
+            if let Op::Update { backend_id, .. } | Op::Delete { backend_id, .. } = op {
+                *backend_id = None;
+            }
+        }
+        mock_site_type(server);
+        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
+        adapter
+            .write(&site_name_schema(), &ops, &state)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn bulk_requests_take_a_missing_backend_id_from_the_map() {
+        use httpmock::Method::DELETE;
+
+        let server = MockServer::start();
+        let bulk = |method, ids: &str| {
+            server.mock(|when, then| {
+                when.method(method)
+                    .path("/api/dcim/sites/")
+                    .json_body_includes(ids);
+                then.status(200)
+                    .json_body(json!([{ "id": 11 }, { "id": 12 }]));
+            })
+        };
+        let requests = [
+            bulk(POST, r#"[{ "slug": "s1" }, { "slug": "s2" }]"#),
+            bulk(PATCH, r#"[{ "id": 11 }, { "id": 12 }]"#),
+            bulk(DELETE, r#"[{ "id": 3 }, { "id": 4 }]"#),
+        ];
+        write_ops_without_backend_ids(&server).await;
+        requests.iter().for_each(|request| request.assert_calls(1));
+    }
+
+    #[tokio::test]
+    async fn single_requests_take_a_missing_backend_id_from_the_map() {
+        use httpmock::Method::DELETE;
+
+        // no bulk request is answered, so each op goes on its own. site 2 exists
+        // already, and its create adopts it.
+        let server = MockServer::start();
+        let site = |n| json!({ "slug": format!("s{n}"), "name": format!("s{n}") });
+        let single = |method, path: &str, body, status, answer| {
+            server.mock(|when, then| {
+                when.method(method)
+                    .path(format!("/api/dcim/sites/{path}"))
+                    .json_body(body);
+                then.status(status).json_body(answer);
+            })
+        };
+        let requests = [
+            single(POST, "", site(1), 201, json!({ "id": 11 })),
+            single(POST, "", site(2), 409, json!("already exists")),
+            server.mock(|when, then| {
+                when.method(GET)
+                    .path("/api/dcim/sites/")
+                    .query_param("name", "s2");
+                then.status(200).json_body(page(json!([{ "id": 12 }])));
+            }),
+            single(PATCH, "11/", site(1), 200, json!({ "id": 11 })),
+            single(PATCH, "12/", site(2), 200, json!({ "id": 12 })),
+            single(DELETE, "", json!([{ "id": 3 }]), 200, json!(null)),
+            single(DELETE, "", json!([{ "id": 4 }]), 200, json!(null)),
+        ];
+        write_ops_without_backend_ids(&server).await;
+        requests.iter().for_each(|request| request.assert_calls(1));
+    }
+
+    /// `site_name_schema` with a ref from one site to another.
+    fn site_parent_schema() -> alembic_core::Schema {
+        let mut schema = site_name_schema();
+        let fields = &mut schema.types.get_mut("dcim.site").unwrap().fields;
+        let mut parent = fields["slug"].clone();
+        parent.required = false;
+        parent.r#type = alembic_core::FieldType::Ref {
+            target: "dcim.site".to_string(),
+        };
+        fields.insert("parent".to_string(), parent);
+        schema
+    }
+
+    fn site_create_under(n: u128, parent: u128) -> Op {
+        let mut op = site_create(n);
+        if let Op::Create { desired, .. } = &mut op {
+            let parent = json!(uid(parent).to_string());
+            desired.attrs.insert("parent".to_string(), parent);
+        }
+        op
+    }
+
+    #[tokio::test]
+    async fn a_ref_to_an_object_state_binds_to_a_string_id_is_refused() {
+        let server = MockServer::start();
+        let mut state = StateStore::new(None, StateData::default());
+        state.set_backend_id(TypeName::new("dcim.site"), uid(1), "5".to_string().into());
+        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
+        mock_site_type(&server);
+
+        let err = adapter
+            .write(&site_parent_schema(), &[site_create_under(2, 1)], &state)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!("unresolved references: {}", uid(1))
+        );
+    }
+
+    /// state still binds site 1 to 5, which is gone, so the plan creates it again. both
+    /// creates fit one bulk request, and the old id must not be what completes it.
+    #[tokio::test]
+    async fn a_ref_to_an_object_created_again_goes_out_with_its_new_id() {
+        let server = MockServer::start();
+        let mut state = StateStore::new(None, StateData::default());
+        state.set_backend_id(TypeName::new("dcim.site"), uid(1), BackendId::Int(5));
+        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
+        mock_site_type(&server);
+        let create = |body, answer| {
+            server.mock(|when, then| {
+                when.method(POST).path("/api/dcim/sites/").json_body(body);
+                then.status(201).json_body(answer);
+            })
+        };
+        let first = json!({ "slug": "s1", "name": "s1" });
+        let second = |parent| json!({ "slug": "s2", "name": "s2", "parent": parent });
+        let bulk = create(
+            json!([first, second(5)]),
+            json!([{ "id": 11 }, { "id": 12 }]),
+        );
+        let singles = [
+            create(first, json!({ "id": 11 })),
+            create(second(11), json!({ "id": 12 })),
+        ];
+
+        let ops = [site_create(1), site_create_under(2, 1)];
+        adapter
+            .write(&site_parent_schema(), &ops, &state)
+            .await
+            .unwrap();
+
+        bulk.assert_calls(0);
+        singles.iter().for_each(|single| single.assert_calls(1));
     }
 
     #[tokio::test]

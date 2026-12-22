@@ -4,7 +4,6 @@ mod client;
 mod mapping;
 mod ops;
 mod registry;
-mod state;
 
 use anyhow::Result;
 use std::sync::Arc;
@@ -1079,6 +1078,32 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn observe_maps_a_nested_brief_to_the_uid_state_holds() {
+        let server = MockServer::start();
+        let dir = tempdir().unwrap();
+        mock_content_types(&server);
+        let [site_id, parent_id] = [21, 22].map(|n| uid(n).to_string());
+        let parent = json!({ "id": parent_id, "url": format!("/api/dcim/sites/{parent_id}/") });
+        let _sites = server.mock(|when, then| {
+            when.method(GET).path("/api/dcim/sites/");
+            then.status(200).json_body(page(json!([
+                { "id": site_id, "name": "FRA1", "parent": parent }
+            ])));
+        });
+        let mut state = state(dir.path());
+        state.set_backend_id(TypeName::new("dcim.site"), uid(2), parent_id.into());
+
+        let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
+        let observed = adapter
+            .read(&site_schema(), &[TypeName::new("dcim.site")], &state)
+            .await
+            .unwrap();
+
+        let site = observed.objects().next().unwrap();
+        assert_eq!(site.attrs.get("parent"), Some(&json!(uid(2).to_string())));
+    }
+
     /// a nautobot whose page size is capped below the 200 a read asks for
     /// still hands over every object: the read follows each page's `next` link.
     #[tokio::test]
@@ -1561,6 +1586,145 @@ mod tests {
         assert_eq!(report.applied.len(), 1);
         lookup.assert_calls(1);
         delete.assert_calls(1);
+    }
+
+    /// an update after the create of the same object, and the delete of a site state
+    /// holds: only the map knows their ids.
+    #[tokio::test]
+    async fn an_op_without_a_backend_id_takes_it_from_the_map() {
+        let type_name = || TypeName::new("dcim.site");
+        let [site_id, stale_id] = [21, 22].map(|n| uid(n).to_string());
+        // the create makes the site, or adopts the one it conflicts with.
+        for (status, lookups) in [(201, 0), (409, 1)] {
+            let server = MockServer::start();
+            let dir = tempdir().unwrap();
+            mock_content_types(&server);
+            mock_empty_custom_fields(&server);
+            let request = |method, path: &str, status, answer| {
+                server.mock(|when, then| {
+                    when.method(method).path(format!("/api/dcim/sites/{path}"));
+                    then.status(status).json_body(answer);
+                })
+            };
+            let site = json!({ "id": site_id, "detail": "already exists" });
+            request(POST, "", status, site.clone());
+            let lookup = request(GET, "", 200, page(json!([site])));
+            let patch = request(PATCH, &format!("{site_id}/"), 200, site);
+            let delete = request(DELETE, &format!("{stale_id}/"), 200, json!(null));
+
+            let mut state = state(dir.path());
+            state.set_backend_id(type_name(), uid(2), stale_id.clone().into());
+            let desired = Object::new(
+                uid(1),
+                type_name(),
+                key("name", json!("FRA1")),
+                attrs(json!({ "name": "FRA1" })),
+            )
+            .unwrap();
+            let ops = [
+                Op::Create {
+                    uid: uid(1),
+                    type_name: type_name(),
+                    desired: desired.clone(),
+                },
+                Op::Update {
+                    uid: uid(1),
+                    type_name: type_name(),
+                    desired,
+                    changes: vec![],
+                    backend_id: None,
+                },
+                Op::Delete {
+                    uid: uid(2),
+                    type_name: type_name(),
+                    key: key("name", json!("FRA2")),
+                    backend_id: None,
+                    refs: Default::default(),
+                },
+            ];
+            let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
+            adapter.write(&site_schema(), &ops, &state).await.unwrap();
+
+            lookup.assert_calls(lookups);
+            patch.assert_calls(1);
+            delete.assert_calls(1);
+        }
+    }
+
+    /// `site_schema` with a ref from one site to another.
+    fn site_parent_schema() -> Schema {
+        let mut schema = site_schema();
+        let target = "dcim.site".to_string();
+        let fields = &mut schema.types.get_mut("dcim.site").unwrap().fields;
+        fields.insert("parent".to_string(), field(FieldType::Ref { target }));
+        schema
+    }
+
+    fn site_create(n: u128, desired: serde_json::Value) -> Op {
+        let type_name = TypeName::new("dcim.site");
+        let key = key("name", desired["name"].clone());
+        Op::Create {
+            uid: uid(n),
+            type_name: type_name.clone(),
+            desired: Object::new(uid(n), type_name, key, attrs(desired)).unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ref_to_an_object_state_binds_to_an_integer_id_is_refused() {
+        let server = MockServer::start();
+        let dir = tempdir().unwrap();
+        mock_content_types(&server);
+        mock_empty_custom_fields(&server);
+        let mut state = state(dir.path());
+        state.set_backend_id(TypeName::new("dcim.site"), uid(1), BackendId::Int(5));
+
+        let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
+        let ops = [site_create(2, json!({ "name": "s2", "parent": uid(1) }))];
+        let err = adapter
+            .write(&site_parent_schema(), &ops, &state)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!("unresolved references: {}", uid(1))
+        );
+    }
+
+    /// state still binds site 1 to an id that is gone, so the plan creates it again. a ref
+    /// to it that comes first waits for the new id instead of going out with the old one.
+    #[tokio::test]
+    async fn a_ref_to_an_object_created_again_goes_out_with_its_new_id() {
+        let server = MockServer::start();
+        let dir = tempdir().unwrap();
+        mock_content_types(&server);
+        mock_empty_custom_fields(&server);
+        let [gone_id, new_id] = [21, 22].map(|n| uid(n).to_string());
+        let mut state = state(dir.path());
+        state.set_backend_id(TypeName::new("dcim.site"), uid(1), gone_id.into());
+        let create = |body| {
+            server.mock(|when, then| {
+                when.method(POST).path("/api/dcim/sites/").json_body(body);
+                then.status(201).json_body(json!({ "id": new_id }));
+            })
+        };
+        let requests = [
+            create(json!({ "name": "s1" })),
+            create(json!({ "name": "s2", "parent": new_id })),
+        ];
+
+        let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
+        let ops = [
+            site_create(2, json!({ "name": "s2", "parent": uid(1) })),
+            site_create(1, json!({ "name": "s1" })),
+        ];
+        adapter
+            .write(&site_parent_schema(), &ops, &state)
+            .await
+            .unwrap();
+
+        requests.iter().for_each(|request| request.assert_calls(1));
     }
 
     #[tokio::test]

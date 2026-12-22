@@ -53,14 +53,14 @@ pub fn collect_tag_names(
     Ok(tags)
 }
 
-pub fn build_request_body<Id, F>(
+pub fn build_request_body<F>(
     type_schema: &TypeSchema,
     attrs: &JsonMap,
-    resolved: &ResolvedIds<Id>,
+    resolved: &ResolvedIds,
     encode_ref: F,
 ) -> Result<Value>
 where
-    F: Fn(&Id) -> Value + Copy,
+    F: Fn(&BackendId) -> Value + Copy,
 {
     let mut map = Map::new();
     for (key, value) in attrs.iter() {
@@ -80,14 +80,14 @@ where
     Ok(Value::Object(map))
 }
 
-pub fn resolve_value_for_type<Id, F>(
+pub fn resolve_value_for_type<F>(
     field_type: &FieldType,
     value: Value,
-    resolved: &ResolvedIds<Id>,
+    resolved: &ResolvedIds,
     encode_ref: F,
 ) -> Result<Value>
 where
-    F: Fn(&Id) -> Value + Copy,
+    F: Fn(&BackendId) -> Value + Copy,
 {
     match field_type {
         FieldType::Ref { target } => resolve_ref_value(target, value, resolved, encode_ref),
@@ -117,14 +117,11 @@ where
     }
 }
 
-pub fn query_filters_from_key<Id>(
+pub fn query_filters_from_key(
     type_schema: &TypeSchema,
     key: &Key,
-    resolved: &ResolvedIds<Id>,
-) -> Result<Vec<(String, String)>>
-where
-    Id: ToString,
-{
+    resolved: &ResolvedIds,
+) -> Result<Vec<(String, String)>> {
     let mut filters = Vec::new();
     for (field, value) in key.iter() {
         let field_schema = type_schema
@@ -138,11 +135,11 @@ where
 
 /// resolve a ref value (a uuid string) to its backend id under `target`, shared
 /// by `resolve_ref_value` and `resolve_query_ref`; a missing mapping yields `MissingRef`.
-fn resolve_ref_id<'a, Id>(
+fn resolve_ref_id<'a>(
     target: &str,
     value: &Value,
-    resolved: &'a ResolvedIds<Id>,
-) -> Result<&'a Id> {
+    resolved: &'a ResolvedIds,
+) -> Result<&'a BackendId> {
     let Value::String(raw) = value else {
         return Err(anyhow!("ref value must be a uuid string"));
     };
@@ -152,26 +149,26 @@ fn resolve_ref_id<'a, Id>(
         .ok_or_else(|| AdapterApplyError::MissingRef { uid }.into())
 }
 
-fn resolve_ref_value<Id, F>(
+fn resolve_ref_value<F>(
     target: &str,
     value: Value,
-    resolved: &ResolvedIds<Id>,
+    resolved: &ResolvedIds,
     encode_ref: F,
 ) -> Result<Value>
 where
-    F: Fn(&Id) -> Value + Copy,
+    F: Fn(&BackendId) -> Value + Copy,
 {
     Ok(encode_ref(resolve_ref_id(target, &value, resolved)?))
 }
 
-fn resolve_list_ref_value<Id, F>(
+fn resolve_list_ref_value<F>(
     target: &str,
     value: Value,
-    resolved: &ResolvedIds<Id>,
+    resolved: &ResolvedIds,
     encode_ref: F,
 ) -> Result<Value>
 where
-    F: Fn(&Id) -> Value + Copy,
+    F: Fn(&BackendId) -> Value + Copy,
 {
     let Value::Array(items) = value else {
         return Err(anyhow!("list_ref value must be an array"));
@@ -183,14 +180,14 @@ where
     Ok(Value::Array(out))
 }
 
-fn resolve_list_value<Id, F>(
+fn resolve_list_value<F>(
     item_type: &FieldType,
     value: Value,
-    resolved: &ResolvedIds<Id>,
+    resolved: &ResolvedIds,
     encode_ref: F,
 ) -> Result<Value>
 where
-    F: Fn(&Id) -> Value + Copy,
+    F: Fn(&BackendId) -> Value + Copy,
 {
     let Value::Array(items) = value else {
         return Err(anyhow!("list value must be an array"));
@@ -204,14 +201,14 @@ where
     Ok(Value::Array(out))
 }
 
-fn resolve_map_value<Id, F>(
+fn resolve_map_value<F>(
     value_type: &FieldType,
     value: Value,
-    resolved: &ResolvedIds<Id>,
+    resolved: &ResolvedIds,
     encode_ref: F,
 ) -> Result<Value>
 where
-    F: Fn(&Id) -> Value + Copy,
+    F: Fn(&BackendId) -> Value + Copy,
 {
     let Value::Object(map) = value else {
         return Err(anyhow!("map value must be an object"));
@@ -226,16 +223,13 @@ where
     Ok(Value::Object(out))
 }
 
-fn add_query_filters<Id>(
+fn add_query_filters(
     filters: &mut Vec<(String, String)>,
     field: &str,
     field_type: &FieldType,
     value: &Value,
-    resolved: &ResolvedIds<Id>,
-) -> Result<()>
-where
-    Id: ToString,
-{
+    resolved: &ResolvedIds,
+) -> Result<()> {
     match field_type {
         FieldType::Ref { target } => {
             let id = resolve_query_ref(target, value, resolved)?;
@@ -282,10 +276,7 @@ where
     }
 }
 
-fn resolve_query_ref<Id>(target: &str, value: &Value, resolved: &ResolvedIds<Id>) -> Result<String>
-where
-    Id: ToString,
-{
+fn resolve_query_ref(target: &str, value: &Value, resolved: &ResolvedIds) -> Result<String> {
     Ok(resolve_ref_id(target, value, resolved)?.to_string())
 }
 
@@ -299,49 +290,21 @@ fn value_to_query_value(value: &Value) -> Result<String> {
     }
 }
 
-/// project the state store into a per-type `backend-id -> uid` map, keeping only
-/// the backend ids `extract` accepts (the variant a given adapter retains). reads
-/// the inverse index, so a backend id resolves to the uid the inventory claims.
-pub fn state_mappings_by_id<I: Ord>(
-    state: &StateStore,
-    extract: impl Fn(&BackendId) -> Option<I>,
-) -> BTreeMap<String, BTreeMap<I, Uid>> {
-    let mut by_type = BTreeMap::new();
-    for (type_name, index) in state.backend_ids() {
-        let mut id_to_uid = BTreeMap::new();
-        for (backend_id, uid) in index {
-            if let Some(id) = extract(backend_id) {
-                id_to_uid.insert(id, *uid);
-            }
-        }
-        by_type.insert(type_name.as_str().to_string(), id_to_uid);
-    }
-    by_type
-}
-
 /// the backend ids an apply writes refs with, per type and uid. state binds a
 /// uid per type, and a retype leaves it bound under its old and its new type.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedIds<Id> {
-    by_type: BTreeMap<String, BTreeMap<Uid, Id>>,
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ResolvedIds {
+    by_type: BTreeMap<String, BTreeMap<Uid, BackendId>>,
 }
 
-impl<Id> Default for ResolvedIds<Id> {
-    fn default() -> Self {
-        Self {
-            by_type: BTreeMap::new(),
-        }
-    }
-}
-
-impl<Id> ResolvedIds<Id> {
+impl ResolvedIds {
     /// the backend id `uid` is bound to under `type_name`, if known.
-    pub fn get(&self, type_name: &str, uid: &Uid) -> Option<&Id> {
+    pub fn get(&self, type_name: &str, uid: &Uid) -> Option<&BackendId> {
         self.by_type.get(type_name).and_then(|ids| ids.get(uid))
     }
 
     /// bind `uid` to `id` under `type_name`.
-    pub fn insert(&mut self, type_name: &str, uid: Uid, id: Id) {
+    pub fn insert(&mut self, type_name: &str, uid: Uid, id: BackendId) {
         self.by_type
             .entry(type_name.to_string())
             .or_default()
@@ -349,20 +312,23 @@ impl<Id> ResolvedIds<Id> {
     }
 
     /// drop the binding of `uid` under `type_name`.
-    pub fn remove(&mut self, type_name: &str, uid: &Uid) -> Option<Id> {
+    pub fn remove(&mut self, type_name: &str, uid: &Uid) -> Option<BackendId> {
         self.by_type
             .get_mut(type_name)
             .and_then(|ids| ids.remove(uid))
+    }
+
+    /// drop every binding whose id `keep` turns down.
+    pub fn retain(&mut self, keep: impl Fn(&BackendId) -> bool) {
+        for ids in self.by_type.values_mut() {
+            ids.retain(|_, id| keep(id));
+        }
     }
 }
 
 /// comma-joined uids the ref fields of `ops` point at that `resolved` does not
 /// bind under the field's target type.
-pub fn describe_missing_refs<Id>(
-    ops: &[Op],
-    schema: &Schema,
-    resolved: &ResolvedIds<Id>,
-) -> String {
+pub fn describe_missing_refs(ops: &[Op], schema: &Schema, resolved: &ResolvedIds) -> String {
     let mut missing = BTreeSet::new();
     for op in ops {
         let (Op::Create {
@@ -395,10 +361,10 @@ pub fn describe_missing_refs<Id>(
         .join(", ")
 }
 
-fn collect_missing_refs<Id>(
+fn collect_missing_refs(
     field_type: &FieldType,
     value: &Value,
-    resolved: &ResolvedIds<Id>,
+    resolved: &ResolvedIds,
     missing: &mut BTreeSet<Uid>,
 ) {
     let mut check = |target: &str, item: &Value| {
@@ -444,47 +410,15 @@ fn collect_missing_refs<Id>(
     }
 }
 
-/// project the state store into per-type `uid -> backend-id` bindings, keeping
-/// only the backend ids `extract` accepts. companion to [`state_mappings_by_id`].
-pub fn resolved_ids_from_state<I>(
-    state: &StateStore,
-    extract: impl Fn(&BackendId) -> Option<I>,
-) -> ResolvedIds<I> {
-    let mut resolved = ResolvedIds::default();
-    for (type_name, mapping) in state.all_mappings() {
-        for (uid, backend_id) in mapping {
-            if let Some(id) = extract(backend_id) {
-                resolved.insert(type_name.as_str(), *uid, id);
-            }
-        }
-    }
-    resolved
-}
-
-/// project the whole state store into per-type backend-id -> uid mappings.
+/// project the state store into per-type `backend-id -> uid` mappings. reads the
+/// inverse index, so a backend id resolves to the uid the inventory claims.
 pub fn state_mappings_from_state(state: &StateStore) -> StateMappings {
-    StateMappings::from_by_type(state_mappings_by_id(state, |b| Some(b.clone())))
-}
-
-/// the per-type `backend-id -> uid` map an adapter resolves refs through, so
-/// [`resolve_ref_keyed_identity`] can learn mappings in the id space each
-/// adapter keeps (netbox integers, nautobot uuids).
-pub trait RefMappings {
-    /// the canonical uid a backend id maps to for `type_name`, if known.
-    fn uid_of(&self, type_name: &str, backend_id: &BackendId) -> Option<Uid>;
-
-    /// record a `backend-id -> uid` mapping for `type_name`.
-    fn learn(&mut self, type_name: &str, backend_id: BackendId, uid: Uid);
-}
-
-impl RefMappings for StateMappings {
-    fn uid_of(&self, type_name: &str, backend_id: &BackendId) -> Option<Uid> {
-        self.uid_for(type_name, backend_id)
-    }
-
-    fn learn(&mut self, type_name: &str, backend_id: BackendId, uid: Uid) {
-        self.insert(type_name, backend_id, uid);
-    }
+    let by_type = state
+        .backend_ids()
+        .iter()
+        .map(|(type_name, index)| (type_name.as_str().to_string(), index.clone()))
+        .collect();
+    StateMappings::from_by_type(by_type)
 }
 
 /// a node as a backend returned it, before its refs are resolved: ref-typed
@@ -512,18 +446,17 @@ pub struct RawNode {
 /// the stragglers on backend ids, still internally consistent.
 ///
 /// `normalize` rewrites a node's refs through the mappings learned so far and
-/// `build_key` reads the key out of the result: the id space and the error
+/// `build_key` reads the key out of the result: the ref shapes and the error
 /// context are each adapter's own.
-pub fn resolve_ref_keyed_identity<M, N, K>(
+pub fn resolve_ref_keyed_identity<N, K>(
     raw: &[RawNode],
     schema: &Schema,
-    mappings: &mut M,
+    mappings: &mut StateMappings,
     normalize: N,
     build_key: K,
 ) -> Result<Vec<ObservedObject>>
 where
-    M: RefMappings + Clone,
-    N: Fn(&RawNode, &TypeSchema, &M) -> JsonMap,
+    N: Fn(&RawNode, &TypeSchema, &StateMappings) -> JsonMap,
     K: Fn(&RawNode, &TypeSchema, &JsonMap) -> Result<Key>,
 {
     settle_ref_keyed_uids(raw, schema, mappings, &normalize, &build_key)?;
@@ -586,17 +519,16 @@ impl ReadNode for ObservedObject {
 /// already holds keeps its uid, and one with no backend id, or of a type the
 /// schema does not declare, learns nothing. both callers refuse an undeclared
 /// type afterwards.
-pub(crate) fn settle_ref_keyed_uids<T, M, N, K>(
+pub(crate) fn settle_ref_keyed_uids<T, N, K>(
     nodes: &[T],
     schema: &Schema,
-    mappings: &mut M,
+    mappings: &mut StateMappings,
     normalize: N,
     build_key: K,
 ) -> Result<()>
 where
     T: ReadNode,
-    M: RefMappings + Clone,
-    N: Fn(&T, &TypeSchema, &M) -> JsonMap,
+    N: Fn(&T, &TypeSchema, &StateMappings) -> JsonMap,
     K: Fn(&T, &TypeSchema, &JsonMap) -> Result<Key>,
 {
     let mut pending: Vec<_> = nodes
@@ -610,12 +542,12 @@ where
     loop {
         pending.retain(|(node, backend_id, _)| {
             mappings
-                .uid_of(node.type_name().as_str(), backend_id)
+                .uid_for(node.type_name().as_str(), backend_id)
                 .is_none()
         });
         let mut probe = mappings.clone();
         for (node, backend_id, _) in &pending {
-            probe.learn(node.type_name().as_str(), (*backend_id).clone(), Uid::max());
+            probe.insert(node.type_name().as_str(), (*backend_id).clone(), Uid::max());
         }
 
         let before = pending.len();
@@ -628,7 +560,7 @@ where
                 continue;
             }
             let type_name = node.type_name().as_str();
-            mappings.learn(
+            mappings.insert(
                 type_name,
                 backend_id.clone(),
                 uid_v5(type_name, &key_string(&key)),
@@ -641,10 +573,15 @@ where
     }
 }
 
-/// project the state store into per-type `uid -> backend-id` bindings, keeping
-/// every mapping. identity companion to [`resolved_ids_from_state`].
-pub fn resolved_ids_identity(state: &StateStore) -> ResolvedIds<BackendId> {
-    resolved_ids_from_state(state, |b| Some(b.clone()))
+/// project the state store into per-type `uid -> backend-id` bindings. companion
+/// to [`state_mappings_from_state`].
+pub fn resolved_ids_identity(state: &StateStore) -> ResolvedIds {
+    let by_type = state
+        .all_mappings()
+        .iter()
+        .map(|(type_name, ids)| (type_name.as_str().to_string(), ids.clone()))
+        .collect();
+    ResolvedIds { by_type }
 }
 
 /// rewrite every reference-typed field of `attrs` from backend ids back to
@@ -764,9 +701,7 @@ pub(crate) fn backend_id_from_value(value: &Value) -> Option<BackendId> {
 /// briefs themselves.
 ///
 /// `lookup` resolves a `(type_name, backend_id)` to a recorded uid and
-/// `type_for_endpoint` maps a brief's `url` to its type name; taking both as
-/// closures keeps the resolver blind to each adapter's id-space (netbox
-/// integers, nautobot uuids).
+/// `type_for_endpoint` maps a brief's `url` to its type name.
 pub fn resolve_nested_ref_uid<L, E>(
     map: &Map<String, Value>,
     target_hint: Option<&str>,
@@ -856,19 +791,19 @@ mod tests {
         )
     }
 
-    fn empty_resolved() -> ResolvedIds<i64> {
+    fn empty_resolved() -> ResolvedIds {
         ResolvedIds::default()
     }
 
-    fn ids<Id: Copy>(entries: &[(&str, u128, Id)]) -> ResolvedIds<Id> {
+    fn ids(entries: &[(&str, u128, u64)]) -> ResolvedIds {
         let mut resolved = ResolvedIds::default();
         for &(type_name, n, id) in entries {
-            resolved.insert(type_name, Uuid::from_u128(n), id);
+            resolved.insert(type_name, Uuid::from_u128(n), BackendId::Int(id));
         }
         resolved
     }
 
-    fn encode_ref(id: &i64) -> Value {
+    fn encode_ref(id: &BackendId) -> Value {
         json!(id)
     }
 
@@ -941,7 +876,7 @@ mod tests {
         };
         let a = attrs(vec![("site", json!(uid.to_string()))]);
         let mut resolved = ResolvedIds::default();
-        resolved.insert("dcim.site", uid, 99_i64);
+        resolved.insert("dcim.site", uid, BackendId::Int(99));
         let body = build_request_body(&schema, &a, &resolved, encode_ref).unwrap();
         assert_eq!(body.as_object().unwrap().get("site"), Some(&json!(99)));
     }
@@ -977,7 +912,7 @@ mod tests {
     #[test]
     fn resolve_value_resolves_refs_at_any_depth() {
         let uid = |n| Uuid::from_u128(n).to_string();
-        let resolved = ids(&[("t", 1, 10_i64), ("t", 2, 20), ("t", 3, 7), ("t", 4, 50)]);
+        let resolved = ids(&[("t", 1, 10), ("t", 2, 20), ("t", 3, 7), ("t", 4, 50)]);
         let cases = [
             (list_ref_type("t"), json!([uid(1), uid(2)]), json!([10, 20])),
             (
@@ -1050,7 +985,7 @@ mod tests {
     fn query_filters_follow_the_key_field_type() {
         let filter = |field: &str, value: &str| (field.to_string(), value.to_string());
         let resolved = ids(&[
-            ("extras.tag", 1, 100_i64),
+            ("extras.tag", 1, 100),
             ("extras.tag", 2, 200),
             ("dcim.site", 10, 77),
         ]);
@@ -1143,46 +1078,6 @@ mod tests {
         StateStore::new(None, data)
     }
 
-    fn keep_int(b: &BackendId) -> Option<u64> {
-        match b {
-            BackendId::Int(i) => Some(*i),
-            _ => None,
-        }
-    }
-
-    fn keep_string(b: &BackendId) -> Option<String> {
-        match b {
-            BackendId::String(s) => Some(s.clone()),
-            _ => None,
-        }
-    }
-
-    #[test]
-    fn state_mappings_by_id_keeps_only_accepted_variant() {
-        let store = store_with_mixed_ids("dcim.site");
-
-        let ints = state_mappings_by_id(&store, keep_int);
-        assert_eq!(ints["dcim.site"].get(&5), Some(&Uid::from_u128(1)));
-        assert_eq!(ints["dcim.site"].len(), 1);
-
-        let strings = state_mappings_by_id(&store, keep_string);
-        assert_eq!(strings["dcim.site"].get("uuid-2"), Some(&Uid::from_u128(2)));
-        assert_eq!(strings["dcim.site"].len(), 1);
-    }
-
-    #[test]
-    fn resolved_ids_from_state_filters_by_variant() {
-        let store = store_with_mixed_ids("t");
-
-        let ints = resolved_ids_from_state(&store, keep_int);
-        assert_eq!(ints, ids(&[("t", 1, 5u64)]));
-
-        let strings = resolved_ids_from_state(&store, keep_string);
-        let mut expected = ResolvedIds::default();
-        expected.insert("t", Uid::from_u128(2), "uuid-2".to_string());
-        assert_eq!(strings, expected);
-    }
-
     #[test]
     fn ref_resolves_through_the_binding_of_its_target_type() {
         use alembic_core::TypeName;
@@ -1198,13 +1093,13 @@ mod tests {
                 .insert(uid, BackendId::Int(id));
         }
         let store = StateStore::new(None, data);
-        let resolved = resolved_ids_from_state(&store, keep_int);
+        let resolved = resolved_ids_identity(&store);
 
         let value = json!(uid.to_string());
-        let encode = |id: &u64| json!(id);
         for (target, expected) in [("aa.site", 4), ("zz.site", 1)] {
-            let out = resolve_value_for_type(&ref_type(target), value.clone(), &resolved, encode)
-                .unwrap();
+            let out =
+                resolve_value_for_type(&ref_type(target), value.clone(), &resolved, encode_ref)
+                    .unwrap();
             assert_eq!(out, json!(expected), "ref to {target}");
         }
     }
@@ -1251,7 +1146,7 @@ mod tests {
             desired,
         };
         // 5 is bound, but under another type than the ref targets.
-        let resolved = ids(&[("extras.tag", 3, 1_i64), ("dcim.site", 5, 9)]);
+        let resolved = ids(&[("extras.tag", 3, 1), ("dcim.site", 5, 9)]);
         assert_eq!(
             describe_missing_refs(&[op], &schema, &resolved),
             [uid(2), uid(4), uid(5)]
@@ -1352,6 +1247,10 @@ mod tests {
         assert_eq!(
             m.uid_for("dcim.site", &BackendId::Int(5)),
             Some(Uid::from_u128(1))
+        );
+        assert_eq!(
+            m.uid_for("dcim.site", &BackendId::String("uuid-2".to_string())),
+            Some(Uid::from_u128(2))
         );
         let resolved = resolved_ids_identity(&store);
         assert_eq!(

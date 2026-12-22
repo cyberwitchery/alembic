@@ -5,7 +5,7 @@ use alembic_adapter_sdk::{AppliedOp, ApplyReport, Op};
 use async_trait::async_trait;
 
 /// what `apply_journaled` needs from an adapter beyond the retry loop. the map its ops
-/// resolve references through stays the driver's, keyed in its backend's own id type.
+/// resolve references through stays the driver's.
 #[async_trait]
 pub trait ApplyDriver: RetryApplyDriver {
     /// add applied ops to the resolved map. `apply_journaled` calls it with the ops a

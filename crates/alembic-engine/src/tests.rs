@@ -2569,12 +2569,15 @@ fn a_doubled_state_file_inverts_to_one_uid_per_backend_id() {
     let state = StateStore::load(&path).unwrap();
     assert_eq!(state.all_mappings()[&t("dcim.site")].len(), 2);
 
-    let by_id = state_mappings_by_id(&state, |id| match id {
-        BackendId::Int(n) => Some(*n),
-        BackendId::String(_) => None,
-    });
-    assert_eq!(by_id["dcim.site"], BTreeMap::from([(1, uid(10))]));
-    assert_eq!(by_id["dcim.device"], BTreeMap::from([(2, uid(11))]));
+    let by_id = state_mappings_from_state(&state);
+    assert_eq!(
+        by_id.uid_for("dcim.site", &BackendId::Int(1)),
+        Some(uid(10))
+    );
+    assert_eq!(
+        by_id.uid_for("dcim.device", &BackendId::Int(2)),
+        Some(uid(11))
+    );
 }
 
 /// a backend holding a site with a non-key attr, and a device referencing it by
