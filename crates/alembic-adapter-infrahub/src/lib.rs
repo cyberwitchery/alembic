@@ -215,7 +215,7 @@ impl InfrahubAdapter {
         &self,
         op: &Op,
         schema: &Schema,
-        resolved: &mut ResolvedIds<BackendId>,
+        resolved: &mut ResolvedIds,
     ) -> Result<AppliedOp> {
         let (uid, type_name, desired) = match op {
             Op::Create {
@@ -305,7 +305,7 @@ impl InfrahubAdapter {
         &self,
         op: &Op,
         schema: &Schema,
-        resolved: &ResolvedIds<BackendId>,
+        resolved: &ResolvedIds,
     ) -> Result<AppliedOp> {
         let (uid, type_name, desired, backend_id) = match op {
             Op::Update {
@@ -360,7 +360,7 @@ impl InfrahubAdapter {
         &self,
         op: &Op,
         schema: &Schema,
-        resolved: &ResolvedIds<BackendId>,
+        resolved: &ResolvedIds,
     ) -> Result<AppliedOp> {
         let (uid, type_name, backend_id, key) = match op {
             Op::Delete {
@@ -445,7 +445,7 @@ impl InfrahubAdapter {
         type_name: &TypeName,
         type_schema: &alembic_core::TypeSchema,
         key: &Key,
-        resolved: &ResolvedIds<BackendId>,
+        resolved: &ResolvedIds,
     ) -> Result<Option<String>> {
         let target_key = key_in_backend_id_space(type_schema, key, resolved)?;
         let schema_info = self.load_schema_info().await?;
@@ -484,7 +484,7 @@ impl InfrahubAdapter {
         type_name: &TypeName,
         type_schema: &alembic_core::TypeSchema,
         key: &Key,
-        resolved: &ResolvedIds<BackendId>,
+        resolved: &ResolvedIds,
     ) -> Result<String> {
         self.find_backend_id(type_name, type_schema, key, resolved)
             .await?
@@ -808,7 +808,7 @@ impl Emitter for InfrahubAdapter {
         struct Driver<'a> {
             adapter: &'a InfrahubAdapter,
             schema: &'a Schema,
-            resolved: ResolvedIds<BackendId>,
+            resolved: ResolvedIds,
         }
 
         #[async_trait]
@@ -2208,7 +2208,7 @@ fn field_schema_for<'a>(
 fn build_input(
     attrs: &JsonMap,
     type_schema: &alembic_core::TypeSchema,
-    resolved: &ResolvedIds<BackendId>,
+    resolved: &ResolvedIds,
 ) -> Result<Value> {
     let mut map = Map::new();
     for (field, value) in attrs.iter() {
@@ -2271,7 +2271,7 @@ fn key_from_inventory(
 fn key_in_backend_id_space(
     type_schema: &alembic_core::TypeSchema,
     key: &Key,
-    resolved: &ResolvedIds<BackendId>,
+    resolved: &ResolvedIds,
 ) -> Result<Key> {
     let mut map = BTreeMap::new();
     for (field, value) in key.iter() {

@@ -218,7 +218,7 @@ impl Emitter for NautobotAdapter {
 
         struct Driver<'a> {
             adapter: &'a NautobotAdapter,
-            resolved: ResolvedIds<BackendId>,
+            resolved: ResolvedIds,
             registry: &'a ObjectTypeRegistry,
             schema: &'a Schema,
             custom_fields_by_type: &'a BTreeMap<String, BTreeSet<String>>,
@@ -624,7 +624,7 @@ impl NautobotAdapter {
     async fn apply_create(
         &self,
         op: &Op,
-        resolved: &mut ResolvedIds<BackendId>,
+        resolved: &mut ResolvedIds,
         registry: &ObjectTypeRegistry,
         schema: &Schema,
         custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
@@ -680,7 +680,7 @@ impl NautobotAdapter {
     async fn apply_update(
         &self,
         op: &Op,
-        resolved: &ResolvedIds<BackendId>,
+        resolved: &ResolvedIds,
         registry: &ObjectTypeRegistry,
         schema: &Schema,
         custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
@@ -747,7 +747,7 @@ impl NautobotAdapter {
         info: &super::registry::ObjectTypeInfo,
         type_schema: &TypeSchema,
         key: &Key,
-        resolved: &ResolvedIds<BackendId>,
+        resolved: &ResolvedIds,
     ) -> Result<Option<String>> {
         let query = query_from_key(type_schema, key, resolved)?;
         let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
@@ -1158,7 +1158,7 @@ fn resolve_ref_uid(
 fn build_request_body(
     type_schema: &TypeSchema,
     attrs: &JsonMap,
-    resolved: &ResolvedIds<BackendId>,
+    resolved: &ResolvedIds,
     custom_fields: &BTreeSet<String>,
 ) -> Result<Value> {
     let mut body = Map::new();
@@ -1200,7 +1200,7 @@ fn build_request_body(
 fn resolve_value_for_type(
     field_type: &alembic_core::FieldType,
     value: Value,
-    resolved: &ResolvedIds<BackendId>,
+    resolved: &ResolvedIds,
 ) -> Result<Value> {
     alembic_engine::resolve_value_for_type(field_type, value, resolved, |id| match id {
         BackendId::Int(n) => Value::Number((*n).into()),
@@ -1211,7 +1211,7 @@ fn resolve_value_for_type(
 fn query_from_key(
     type_schema: &TypeSchema,
     key: &Key,
-    resolved: &ResolvedIds<BackendId>,
+    resolved: &ResolvedIds,
 ) -> Result<QueryBuilder> {
     let mut query = QueryBuilder::new();
     for (field, value) in query_filters_from_key(type_schema, key, resolved)? {

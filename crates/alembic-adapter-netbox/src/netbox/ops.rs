@@ -283,7 +283,7 @@ impl Emitter for NetBoxAdapter {
 
         struct Driver<'a> {
             adapter: &'a NetBoxAdapter,
-            resolved: ResolvedIds<BackendId>,
+            resolved: ResolvedIds,
             registry: &'a ObjectTypeRegistry,
             schema: &'a Schema,
             custom_fields_by_type: &'a BTreeMap<String, BTreeSet<String>>,
@@ -786,7 +786,7 @@ impl NetBoxAdapter {
     async fn apply_create(
         &self,
         op: &Op,
-        resolved: &mut ResolvedIds<BackendId>,
+        resolved: &mut ResolvedIds,
         registry: &ObjectTypeRegistry,
         schema: &Schema,
         custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
@@ -827,7 +827,7 @@ impl NetBoxAdapter {
     async fn apply_update(
         &self,
         op: &Op,
-        resolved: &ResolvedIds<BackendId>,
+        resolved: &ResolvedIds,
         registry: &ObjectTypeRegistry,
         schema: &Schema,
         custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
@@ -879,7 +879,7 @@ impl NetBoxAdapter {
         &self,
         ops: &[Op],
         registry: &ObjectTypeRegistry,
-        resolved: &ResolvedIds<BackendId>,
+        resolved: &ResolvedIds,
     ) -> Result<()> {
         let ids = ops
             .iter()
@@ -915,7 +915,7 @@ impl NetBoxAdapter {
         op: &Op,
         registry: &ObjectTypeRegistry,
         schema: &Schema,
-        resolved: &ResolvedIds<BackendId>,
+        resolved: &ResolvedIds,
     ) -> Result<()> {
         let Op::Delete {
             uid,
@@ -967,7 +967,7 @@ impl NetBoxAdapter {
     async fn apply_create_batch(
         &self,
         ops: &[Op],
-        resolved: &mut ResolvedIds<BackendId>,
+        resolved: &mut ResolvedIds,
         registry: &ObjectTypeRegistry,
         schema: &Schema,
         custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
@@ -1010,7 +1010,7 @@ impl NetBoxAdapter {
     async fn apply_update_batch(
         &self,
         ops: &[Op],
-        resolved: &ResolvedIds<BackendId>,
+        resolved: &ResolvedIds,
         registry: &ObjectTypeRegistry,
         schema: &Schema,
         custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
@@ -1055,7 +1055,7 @@ impl NetBoxAdapter {
         info: &super::registry::ObjectTypeInfo,
         type_schema: &TypeSchema,
         key: &Key,
-        resolved: &ResolvedIds<BackendId>,
+        resolved: &ResolvedIds,
     ) -> Result<Option<u64>> {
         let query = query_from_key(type_schema, key, resolved)?;
         let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
@@ -1796,7 +1796,7 @@ fn deleted(op: &Op) -> AppliedOp {
 /// the type's registry entry and schema, and the request body for a create or update.
 fn write_body(
     op: &Op,
-    resolved: &ResolvedIds<BackendId>,
+    resolved: &ResolvedIds,
     registry: &ObjectTypeRegistry,
     schema: &Schema,
     custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
@@ -1837,7 +1837,7 @@ fn build_request_body(
     type_name: &TypeName,
     type_schema: &TypeSchema,
     attrs: &JsonMap,
-    resolved: &ResolvedIds<BackendId>,
+    resolved: &ResolvedIds,
     custom_fields: &BTreeSet<String>,
     features: &BTreeSet<String>,
     registry: &ObjectTypeRegistry,
@@ -1923,7 +1923,7 @@ fn encode_generic_fk(
     encoding: netbox::GenericFkEncoding,
     field_type: &FieldType,
     value: Value,
-    resolved: &ResolvedIds<BackendId>,
+    resolved: &ResolvedIds,
     registry: &ObjectTypeRegistry,
 ) -> Result<()> {
     if value.is_null() {
@@ -1980,7 +1980,7 @@ fn encode_generic_fk(
 fn resolve_value_for_type(
     field_type: &alembic_core::FieldType,
     value: Value,
-    resolved: &ResolvedIds<BackendId>,
+    resolved: &ResolvedIds,
 ) -> Result<Value> {
     alembic_engine::resolve_value_for_type(field_type, value, resolved, |id| match id {
         BackendId::Int(n) => Value::Number((*n).into()),
@@ -1991,7 +1991,7 @@ fn resolve_value_for_type(
 fn query_from_key(
     type_schema: &TypeSchema,
     key: &Key,
-    resolved: &ResolvedIds<BackendId>,
+    resolved: &ResolvedIds,
 ) -> Result<QueryBuilder> {
     let mut query = QueryBuilder::new();
     for (field, value) in query_filters_from_key(type_schema, key, resolved)? {
@@ -2698,7 +2698,7 @@ mod test_normalization {
     use alembic_core::{format_regex, FieldFormat, FieldSchema};
     use serde_json::json;
 
-    fn resolved_ids(entries: &[(&str, u128, u64)]) -> ResolvedIds<BackendId> {
+    fn resolved_ids(entries: &[(&str, u128, u64)]) -> ResolvedIds {
         let mut resolved = ResolvedIds::default();
         for &(type_name, n, id) in entries {
             resolved.insert(type_name, Uid::from_u128(n), BackendId::Int(id));

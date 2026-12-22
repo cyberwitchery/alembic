@@ -1,0 +1,1 @@
+- **breaking** `alembic-engine`: `RefMappings`, `state_mappings_by_id` and `resolved_ids_from_state` are gone; resolve refs through `alembic-adapter-sdk`'s `StateMappings`, which `resolve_ref_keyed_identity` takes, and read the state store with `state_mappings_from_state` and `resolved_ids_identity`, which keep every id as a `BackendId` (#551)

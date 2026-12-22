@@ -135,7 +135,7 @@ impl GenericAdapter {
         desired: &alembic_core::Object,
         schema: &Schema,
         mappings: &StateMappings,
-        resolved: &mut ResolvedIds<BackendId>,
+        resolved: &mut ResolvedIds,
     ) -> Result<AppliedOp> {
         let endpoint = self
             .config
@@ -255,7 +255,7 @@ impl GenericAdapter {
         desired: &alembic_core::Object,
         backend_id: Option<&BackendId>,
         schema: &Schema,
-        resolved: &ResolvedIds<BackendId>,
+        resolved: &ResolvedIds,
     ) -> Result<AppliedOp> {
         let endpoint = self
             .config
@@ -508,7 +508,7 @@ impl Emitter for GenericAdapter {
 
         struct Driver<'a> {
             adapter: &'a GenericAdapter,
-            resolved: ResolvedIds<BackendId>,
+            resolved: ResolvedIds,
             schema: &'a Schema,
             mappings: &'a StateMappings,
         }
@@ -874,7 +874,7 @@ fn key_from_inventory(
 fn resolve_attrs(
     attrs: &JsonMap,
     type_schema: &alembic_core::TypeSchema,
-    resolved: &ResolvedIds<BackendId>,
+    resolved: &ResolvedIds,
 ) -> Result<serde_json::Value> {
     alembic_engine::build_request_body(type_schema, attrs, resolved, |id| match id {
         BackendId::Int(n) => serde_json::Value::Number((*n).into()),
