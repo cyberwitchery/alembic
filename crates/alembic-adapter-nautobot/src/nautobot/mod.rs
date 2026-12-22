@@ -1692,6 +1692,41 @@ mod tests {
         );
     }
 
+    /// state still binds site 1 to an id that is gone, so the plan creates it again. a ref
+    /// to it that comes first waits for the new id instead of going out with the old one.
+    #[tokio::test]
+    async fn a_ref_to_an_object_created_again_goes_out_with_its_new_id() {
+        let server = MockServer::start();
+        let dir = tempdir().unwrap();
+        mock_content_types(&server);
+        mock_empty_custom_fields(&server);
+        let [gone_id, new_id] = [21, 22].map(|n| uid(n).to_string());
+        let mut state = state(dir.path());
+        state.set_backend_id(TypeName::new("dcim.site"), uid(1), gone_id.into());
+        let create = |body| {
+            server.mock(|when, then| {
+                when.method(POST).path("/api/dcim/sites/").json_body(body);
+                then.status(201).json_body(json!({ "id": new_id }));
+            })
+        };
+        let requests = [
+            create(json!({ "name": "s1" })),
+            create(json!({ "name": "s2", "parent": new_id })),
+        ];
+
+        let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
+        let ops = [
+            site_create(2, json!({ "name": "s2", "parent": uid(1) })),
+            site_create(1, json!({ "name": "s1" })),
+        ];
+        adapter
+            .write(&site_parent_schema(), &ops, &state)
+            .await
+            .unwrap();
+
+        requests.iter().for_each(|request| request.assert_calls(1));
+    }
+
     #[tokio::test]
     async fn a_resumed_apply_updates_the_object_the_earlier_run_created() {
         // the create of a deferred-ref pair is journaled as done and the update is

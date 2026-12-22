@@ -1740,6 +1740,42 @@ mod tests {
         );
     }
 
+    /// state still binds site 1 to 5, which is gone, so the plan creates it again. both
+    /// creates fit one bulk request, and the old id must not be what completes it.
+    #[tokio::test]
+    async fn a_ref_to_an_object_created_again_goes_out_with_its_new_id() {
+        let server = MockServer::start();
+        let mut state = StateStore::new(None, StateData::default());
+        state.set_backend_id(TypeName::new("dcim.site"), uid(1), BackendId::Int(5));
+        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
+        mock_site_type(&server);
+        let create = |body, answer| {
+            server.mock(|when, then| {
+                when.method(POST).path("/api/dcim/sites/").json_body(body);
+                then.status(201).json_body(answer);
+            })
+        };
+        let first = json!({ "slug": "s1", "name": "s1" });
+        let second = |parent| json!({ "slug": "s2", "name": "s2", "parent": parent });
+        let bulk = create(
+            json!([first, second(5)]),
+            json!([{ "id": 11 }, { "id": 12 }]),
+        );
+        let singles = [
+            create(first, json!({ "id": 11 })),
+            create(second(11), json!({ "id": 12 })),
+        ];
+
+        let ops = [site_create(1), site_create_under(2, 1)];
+        adapter
+            .write(&site_parent_schema(), &ops, &state)
+            .await
+            .unwrap();
+
+        bulk.assert_calls(0);
+        singles.iter().for_each(|single| single.assert_calls(1));
+    }
+
     #[tokio::test]
     async fn apply_tolerates_already_deleted_404() {
         // re-issued deletes must tolerate an already-gone object (404) as a no-op.
