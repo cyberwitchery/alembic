@@ -3537,12 +3537,35 @@ fn stale_check(then: ObservedState, now: ObservedState) -> anyhow::Result<()> {
     futures::executor::block_on(guard_stale_plan(&site_backend(now), &plan, &state))
 }
 
+/// the uid the key of the second site derives.
+fn fra2_uid() -> Uid {
+    alembic_core::uid_v5("dcim.site", &key_string(&key_str("slug=fra2")))
+}
+
 /// a site and a device that reference each other, planned against an empty backend:
-/// two creates, and an update for the device's deferred `site`. the guard then runs
-/// with both created and that field holding `site`. with `bound`, state still holds
+/// their creates, and an update for the device's deferred `site`. the guard then runs
+/// with them created and that field holding `held`. with `bound`, state still holds
 /// the ids of an earlier pair that is gone.
-fn stale_check_deferred(site: serde_json::Value, bound: bool) -> anyhow::Result<()> {
+fn stale_check_deferred(held: serde_json::Value, bound: bool) -> anyhow::Result<()> {
+    let site = FieldType::Ref {
+        target: "dcim.site".to_string(),
+    };
+    stale_check_deferred_as(site, json!(uid(1).to_string()), held, bound)
+}
+
+/// `stale_check_deferred` with `site` declared as `field_type` and holding `wanted`.
+fn stale_check_deferred_as(
+    field_type: FieldType,
+    wanted: serde_json::Value,
+    held: serde_json::Value,
+    bound: bool,
+) -> anyhow::Result<()> {
     let mut inventory = ref_backend_inventory(uid(1), uid(2));
+    let device_schema = inventory.schema.types.get_mut("dcim.device").unwrap();
+    device_schema.fields.get_mut("site").unwrap().r#type = field_type;
+    inventory.objects[1].attrs = attrs_map(json!({ "site": wanted }));
+    let fra2 = obj(fra2_uid(), "dcim.site", "slug=fra2", json!({}));
+    inventory.objects.push(fra2);
     let site_schema = inventory.schema.types.get_mut("dcim.site").unwrap();
     site_schema
         .fields
@@ -3552,6 +3575,7 @@ fn stale_check_deferred(site: serde_json::Value, bound: bool) -> anyhow::Result<
     if bound {
         state.set_backend_id(t("dcim.site"), uid(1), BackendId::Int(1));
         state.set_backend_id(t("dcim.device"), uid(2), BackendId::Int(2));
+        state.set_backend_id(t("dcim.site"), fra2_uid(), BackendId::Int(5));
     }
     let empty = RefChainAdapter::new(vec![]);
     let plan =
@@ -3565,7 +3589,7 @@ fn stale_check_deferred(site: serde_json::Value, bound: bool) -> anyhow::Result<
         (
             t("dcim.device"),
             BackendId::Int(4),
-            json!({ "name": "leaf01", "site": site }),
+            json!({ "name": "leaf01", "site": held }),
         ),
         (t("dcim.site"), BackendId::Int(5), json!({ "slug": "fra2" })),
     ]);
@@ -3592,7 +3616,7 @@ fn guard_stale_plan_names_a_field_that_moved() {
 
     // a ref deferred past its create, set to another site meanwhile
     let err = stale_check_deferred(json!(5), false).unwrap_err();
-    let fra2 = alembic_core::uid_v5("dcim.site", &key_string(&key_str("slug=fra2")));
+    let fra2 = fra2_uid();
     assert_eq!(
         err.downcast_ref::<StalePlan>().unwrap().changed,
         [format!(
@@ -3645,6 +3669,92 @@ fn guard_stale_plan_passes_what_was_applied_already() {
                 .unwrap_or_else(|err| panic!("site {site:?}, bound {bound}: {err:#}"));
         }
     }
+}
+
+/// a create that leaves a list or map of refs out leaves it empty, not null, and a
+/// backend that keeps both sides of a relation can fill part of it in.
+#[test]
+fn guard_stale_plan_passes_a_deferred_collection_unless_it_holds_something_else() {
+    let site = || FieldType::Ref {
+        target: "dcim.site".to_string(),
+    };
+    let list = FieldType::ListRef {
+        target: "dcim.site".to_string(),
+    };
+    let map = FieldType::Map {
+        value: Box::new(site()),
+    };
+    let fra1 = uid(1).to_string();
+    let fra2 = fra2_uid().to_string();
+    let wanted_list = json!([fra1, fra2]);
+    let wanted_map = json!({ "a": fra1, "b": fra2 });
+
+    let passes = [
+        (&list, &wanted_list, json!([])),
+        (&list, &wanted_list, json!([3])),
+        (&map, &wanted_map, json!({})),
+        (&map, &wanted_map, json!({ "a": 3 })),
+    ];
+    for (field_type, wanted, held) in passes {
+        for bound in [false, true] {
+            stale_check_deferred_as(field_type.clone(), wanted.clone(), held.clone(), bound)
+                .unwrap_or_else(|err| panic!("{held}, bound {bound}: {err:#}"));
+        }
+    }
+
+    let refused = [
+        (list, json!([fra1]), json!([5])),
+        (map, json!({ "a": fra1 }), json!({ "a": 5 })),
+    ];
+    for (field_type, wanted, held) in refused {
+        let err = stale_check_deferred_as(field_type, wanted, held.clone(), false).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("planned against null"), "{held}: {msg}");
+    }
+}
+
+/// where the backend's ids are the names, the plan's own rename moves the id.
+#[test]
+fn guard_stale_plan_passes_a_rename_applied_already_that_changed_the_id() {
+    let named = |slug: &str| {
+        let mut observed = ObservedState::default();
+        observed
+            .insert(ObservedObject {
+                type_name: t("dcim.site"),
+                key: key_str(&format!("slug={slug}")),
+                attrs: attrs_map(json!({ "slug": slug })),
+                backend_id: Some(BackendId::String(slug.to_string())),
+            })
+            .unwrap();
+        observed
+    };
+    let mut inventory = ref_backend_inventory(uid(1), uid(2));
+    let site_schema = inventory.schema.types.get_mut("dcim.site").unwrap();
+    site_schema.fields = site_schema.key.clone();
+    inventory.objects = vec![obj(
+        uid(1),
+        "dcim.site",
+        "slug=fra2",
+        json!({ "slug": "fra2" }),
+    )];
+    let mut state = StateStore::new(None, StateData::default());
+    state.set_backend_id(t("dcim.site"), uid(1), BackendId::String("fra1".into()));
+    let then = site_backend(named("fra1"));
+    let plan = futures::executor::block_on(build_plan(
+        then.observer().unwrap(),
+        &inventory,
+        &mut state,
+        false,
+    ))
+    .unwrap();
+    assert!(matches!(plan.ops.as_slice(), [Op::Update { .. }]));
+
+    futures::executor::block_on(guard_stale_plan(
+        &site_backend(named("fra2")),
+        &plan,
+        &state,
+    ))
+    .unwrap();
 }
 
 #[test]
