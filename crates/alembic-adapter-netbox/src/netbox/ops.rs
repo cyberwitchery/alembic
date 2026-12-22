@@ -1984,10 +1984,7 @@ fn resolve_value_for_type(
     value: Value,
     resolved: &ResolvedIds,
 ) -> Result<Value> {
-    alembic_engine::resolve_value_for_type(field_type, value, resolved, |id| match id {
-        BackendId::Int(n) => Value::Number((*n).into()),
-        BackendId::String(s) => Value::String(s.clone()),
-    })
+    alembic_engine::resolve_value_for_type(field_type, value, resolved, |id| json!(id))
 }
 
 fn query_from_key(

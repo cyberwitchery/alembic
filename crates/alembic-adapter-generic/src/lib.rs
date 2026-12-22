@@ -876,10 +876,7 @@ fn resolve_attrs(
     type_schema: &alembic_core::TypeSchema,
     resolved: &ResolvedIds,
 ) -> Result<serde_json::Value> {
-    alembic_engine::build_request_body(type_schema, attrs, resolved, |id| match id {
-        BackendId::Int(n) => serde_json::Value::Number((*n).into()),
-        BackendId::String(s) => serde_json::Value::String(s.clone()),
-    })
+    alembic_engine::build_request_body(type_schema, attrs, resolved, |id| serde_json::json!(id))
 }
 
 #[cfg(test)]
