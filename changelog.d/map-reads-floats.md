@@ -1,0 +1,1 @@
+- **breaking** map: a template and the written file spell a float as `3.0` however the inventory wrote it, so a `v5` uid whose `stable` holds a float written `3` changes; a predicate compares a float by value (`[fields.weight=3]` selects `3` and `3.0`)

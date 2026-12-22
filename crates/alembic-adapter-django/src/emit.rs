@@ -1,5 +1,5 @@
 use crate::DjangoEmitOptions;
-use alembic_core::Inventory;
+use alembic_core::{Node, Schema};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -90,7 +90,12 @@ impl Default for DjangoConfig {
     }
 }
 
-pub fn run_emit(runner: &dyn Runner, inventory: &Inventory, config: &DjangoConfig) -> Result<()> {
+pub fn run_emit(
+    runner: &dyn Runner,
+    schema: &Schema,
+    nodes: &[Node],
+    config: &DjangoConfig,
+) -> Result<()> {
     let project_name = config.project.as_deref().unwrap_or("alembic_project");
     let app_name = config.app.as_deref().unwrap_or("alembic_app");
     validate_python_identifier(project_name, "project")?;
@@ -115,7 +120,7 @@ pub fn run_emit(runner: &dyn Runner, inventory: &Inventory, config: &DjangoConfi
         filter_backend,
         schema_view,
     };
-    crate::emit_django_app(&app_dir, inventory, options)?;
+    crate::emit_django_app(&app_dir, schema, nodes, options)?;
 
     let mut installed = vec!["rest_framework"];
     if filter_backend {
@@ -140,9 +145,9 @@ pub fn run_emit(runner: &dyn Runner, inventory: &Inventory, config: &DjangoConfi
     let mut loaded = 0;
     if !config.no_migrate {
         run_manage_migrate(runner, output_dir, &config.python)?;
-        if !inventory.objects.is_empty() {
+        if !nodes.is_empty() {
             run_manage_loaddata(runner, output_dir, &config.python)?;
-            loaded = inventory.objects.len();
+            loaded = nodes.len();
         }
     }
 
@@ -154,7 +159,7 @@ pub fn run_emit(runner: &dyn Runner, inventory: &Inventory, config: &DjangoConfi
             output_dir.display(),
             project_name,
             app_name,
-            inventory.objects.len()
+            nodes.len()
         );
     } else {
         tracing::info!(
@@ -419,11 +424,19 @@ fn run_manage_loaddata(runner: &dyn Runner, output_dir: &Path, python: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alembic_core::{FieldSchema, FieldType, Key, Object, Schema, TypeName, TypeSchema};
-    use serde_json::{json, Value};
+    use alembic_core::authored::{Inventory, Object};
+    use alembic_core::{FieldSchema, FieldType, Tree, TypeName, TypeSchema};
+    use serde_json::json;
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use tempfile::tempdir;
+
+    /// run the emit on `inventory` as the engine hands it over: joined with its schema.
+    fn emit(runner: &dyn Runner, inventory: &Inventory, config: &DjangoConfig) -> Result<()> {
+        let tree =
+            Tree::join(inventory.clone()).unwrap_or_else(|report| panic!("{:?}", report.errors));
+        run_emit(runner, tree.schema(), tree.nodes(), config)
+    }
 
     /// records what run_emit would have shelled out to, and reports every module
     /// as importable so the preflight checks pass without django installed.
@@ -483,8 +496,11 @@ mod tests {
         types.insert(
             "dcim.site".to_string(),
             TypeSchema {
-                key: BTreeMap::from([("slug".to_string(), field(FieldType::Slug))]),
-                fields: BTreeMap::from([("name".to_string(), field(FieldType::String))]),
+                key: vec!["slug".to_string()],
+                fields: BTreeMap::from([
+                    ("slug".to_string(), field(FieldType::Slug)),
+                    ("name".to_string(), field(FieldType::String)),
+                ]),
             },
         );
         Inventory {
@@ -498,13 +514,11 @@ mod tests {
         Object::new(
             uuid::Uuid::from_u128(1),
             TypeName::new("dcim.site"),
-            Key::from(BTreeMap::from([(
-                "slug".to_string(),
-                Value::String("fra1".to_string()),
-            )])),
-            alembic_core::JsonMap::from(BTreeMap::from([("name".to_string(), json!("FRA1"))])),
+            alembic_core::JsonMap::from(BTreeMap::from([
+                ("slug".to_string(), json!("fra1")),
+                ("name".to_string(), json!("FRA1")),
+            ])),
         )
-        .unwrap()
     }
 
     fn config_for(dir: &Path) -> DjangoConfig {
@@ -522,7 +536,7 @@ mod tests {
         scaffold_project(dir.path(), "proj", "app");
         let runner = FakeRunner::default();
 
-        run_emit(
+        emit(
             &runner,
             &one_type_inventory(vec![site_object()]),
             &config_for(dir.path()),
@@ -572,7 +586,7 @@ mod tests {
             scaffold_project(dir.path(), "proj", "app");
             let runner = FakeRunner::default();
 
-            run_emit(&runner, &inventory, &config_for(dir.path())).expect("emit the app");
+            emit(&runner, &inventory, &config_for(dir.path())).expect("emit the app");
 
             assert!(runner.ran("manage.py migrate"), "{:?}", runner.calls());
             assert!(!runner.ran("loaddata"), "{:?}", runner.calls());
@@ -589,7 +603,7 @@ mod tests {
             ..config_for(dir.path())
         };
 
-        run_emit(&runner, &one_type_inventory(vec![site_object()]), &config).expect("emit the app");
+        emit(&runner, &one_type_inventory(vec![site_object()]), &config).expect("emit the app");
 
         assert!(!runner.ran("manage.py migrate"), "{:?}", runner.calls());
         assert!(!runner.ran("loaddata"), "{:?}", runner.calls());

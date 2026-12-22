@@ -9,41 +9,39 @@ every object is represented as:
 ```yaml
 uid: "<uuid>"
 type: "<type name>"
-key:
+fields:
   <field>: <value>
-attrs: { ... }
 ```
 
 - `uid`: the object's identity (uuid), assigned once and never recomputed; see `docs/identity.md`. never use backend ids in input files.
 - `type`: canonical type id for the object (any string).
-- `key`: structured key used for matching when no state mapping exists.
-- `attrs`: payload for the object. alembic validates structure and references against the schema.
-- `type` may also be spelled `kind`; no other key is accepted, so a typo'd `attrs` is a parse error rather than an object that silently has none.
+- `fields`: the object's values. the schema says what each one is, and which of them make up the key.
+- `type` may also be spelled `kind`; no other key is accepted, so a typo'd `fields` is a parse error rather than an object that silently has none.
+
+an object carries no types of its own. the schema holds the types and the object holds the values, and alembic joins the two once, when it loads the file (see the tree, below).
 
 ## schema
 
-schemas define key fields, field types, and reference targets so the engine can validate payloads and relationships.
+schemas define field types, reference targets and each type's key, so the engine can validate payloads and relationships.
 
 ```yaml
 schema:
   types:
     dcim.site:
-      key:
+      key: [slug]
+      fields:
+        name: { type: string, required: true }
         slug: { type: slug }
-      fields:
-        name: { type: string, required: true }
-        slug: { type: slug, required: true }
     dcim.device:
-      key:
-        name: { type: slug }
+      key: [name]
       fields:
-        name: { type: string, required: true }
+        name: { type: slug }
         site: { type: ref, target: dcim.site, required: true }
         role: { type: string }
         device_type: { type: string }
 ```
 
-a type block takes `key` and `fields` only; anything else is a parse error.
+a type block takes `key` and `fields` only; anything else is a parse error. `key` lists the names of the fields that locate an object when no state mapping exists (see matching semantics); each is declared under `fields` like any other field.
 
 supported field types include scalar types (string, text, int, float, bool, uuid, date, datetime, time), network types (ip_address, cidr, prefix, mac, slug), structured types (list, map, json, enum), and typed references (`ref`, `list_ref`).
 
@@ -103,58 +101,55 @@ list and map elements are validated as required and non-nullable, so a null insi
 
 ### key field rules
 
-a key field feeds uid derivation (see `docs/map.md`, uid), which constrains its declaration:
+a key is a non-empty list of names, each naming a field declared under `fields` and none of them twice. a key field feeds uid derivation (see `docs/map.md`, uid), which constrains its declaration:
 
 - it may not be `nullable`: a null has no identity form.
 - it may not be a composite type (`list`, `list_ref`, `map`): there is no scalar identity form.
 - `required` is not consulted; key fields are mandatory.
-- declared again in `fields:`, it must carry the same schema: every consumer of the type would otherwise have to pick a winner, and each would pick its own. an identical duplicate is fine.
 
-all but the `required` rule are schema-load errors, raised before any object is read.
-
-### key field shorthand
-
-instead of typing a full copy of each field definition as a
-dictionary, the key can also be defined using a list of field names,
-eg:
-
-```yaml
-schema:
-  types:
-    dcim.site:
-      key: [name, slug]
-      fields:
-        name: { type: string, required: true }
-        slug: { type: slug, required: true }
-```
-
-this will get expanded during parsing and any later use of the
-schema will see the full and explicit type dictionary instead.
+all of these are schema-load errors, raised before any object is read. a `key` written as a map is one too: the key names fields, it does not declare them.
 
 ## relationships
 
-references are expressed by uid strings in `attrs` and validated when the schema declares a `ref` or `list_ref` target.
+a reference is the uid of the object it points at, written as a string in a field the schema declares as `ref` or `list_ref`. the target has to exist and be of the declared type.
 
 ```yaml
 objects:
   - uid: "00000000-0000-0000-0000-000000000001"
     type: dcim.site
-    key:
-      slug: "fra1"
-    attrs:
+    fields:
       name: "FRA1"
       slug: "fra1"
   - uid: "00000000-0000-0000-0000-000000000002"
     type: dcim.device
-    key:
-      name: "leaf01"
-    attrs:
+    fields:
       name: "leaf01"
       site: "00000000-0000-0000-0000-000000000001"
 ```
 
+## the tree
+
+loading joins every object with its type: each value is read once, by the type its field declares, into a tree of typed values. a `ref` field holds a reference, not a string that happens to be a uuid, an `int` field holds an integer whether the file wrote `1` or the backend answered `1.0`, and a field the schema does not declare is an error. each node also carries what the later stages need of its type: its name, the names of its key fields and the names of its required fields. everything after the load (`map`, planning, the plan file, what an adapter is handed) works on that tree and never looks a type up again. `import` and `map` answer a tree too, and an inventory file is how one is written down: each value in its plain form, so a float written `3` comes back as `3.0`.
+
+a backend read is joined the same way, with one difference: its references hold backend ids. the engine turns them into uids through the state store before anything is compared (see `docs/identity.md`).
+
+the tree is also what leaves the process. a plan file and the external adapter protocol write each value with its type, as `null` or a one-key map:
+
+| value | written as |
+| --- | --- |
+| bool | `{"bool": true}` |
+| int | `{"int": 42}` |
+| float | `{"float": 0.5}` |
+| any string-shaped type (string, slug, cidr, date, enum, ...) | `{"str": "fra1"}` |
+| json | `{"json": <any json>}` |
+| list, list_ref | `{"list": [<value>, ...]}` |
+| map | `{"map": {"<name>": <value>}}` |
+| ref | `{"ref": {"type": "dcim.site", "id": "<uid>"}}` |
+
+inventories stay untagged: an authored file never states a type the schema already holds.
+
 ## matching semantics
 
 - primary match: state store mapping (`uid` -> backend id)
-- fallback match: `key`
+- fallback match: the key, which is the object's key fields
 - keys are canonicalized as stable JSON (sorted map) for matching and sorting; any characters are safe in values

@@ -672,7 +672,8 @@ impl OpWithMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alembic_core::{Object, TypeName};
+    use crate::types::test_node;
+    use alembic_core::TypeName;
     use tempfile::tempdir;
 
     fn test_ops() -> Vec<Op> {
@@ -680,35 +681,17 @@ mod tests {
             Op::Create {
                 uid: Uid::from_u128(1),
                 type_name: TypeName::new("dcim.device"),
-                desired: Object {
-                    uid: Uid::from_u128(1),
-                    type_name: TypeName::new("dcim.device"),
-                    key: Default::default(),
-                    attrs: Default::default(),
-                    source: None,
-                },
+                desired: test_node(Uid::from_u128(1), "dcim.device"),
             },
             Op::Create {
                 uid: Uid::from_u128(2),
                 type_name: TypeName::new("dcim.device"),
-                desired: Object {
-                    uid: Uid::from_u128(2),
-                    type_name: TypeName::new("dcim.device"),
-                    key: Default::default(),
-                    attrs: Default::default(),
-                    source: None,
-                },
+                desired: test_node(Uid::from_u128(2), "dcim.device"),
             },
             Op::Update {
                 uid: Uid::from_u128(3),
                 type_name: TypeName::new("dcim.site"),
-                desired: Object {
-                    uid: Uid::from_u128(3),
-                    type_name: TypeName::new("dcim.site"),
-                    key: Default::default(),
-                    attrs: Default::default(),
-                    source: None,
-                },
+                desired: test_node(Uid::from_u128(3), "dcim.site"),
                 changes: vec![],
                 backend_id: None,
             },
@@ -805,10 +788,66 @@ mod tests {
         // to disk and compared on resume, so they must not depend on the rust or
         // dependency versions. if this test breaks, cross-version resume broke.
         let ops = test_ops();
-        assert_eq!(ops[0].hashed(), 2629757075790778505);
+        assert_eq!(ops[0].hashed(), 18148548786773253298);
         assert_eq!(
             Journal::stable_file_name(Path::new("/tmp"), "test", &ops),
-            PathBuf::from("/tmp/test_journal_5133211470659736648.yaml")
+            PathBuf::from("/tmp/test_journal_16283322189711563818.yaml")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_journal_resumes_ops_read_back_from_their_wire_form() {
+        // a resumed run reads its ops from the plan file again, and an external
+        // adapter from the request, so an op has to hash as it did before it
+        // was written out: a float that looks whole and an int past i64 are the
+        // two values a json round trip could change.
+        let uid = Uid::from_u128(7);
+        let fields: alembic_core::Fields = [
+            ("name".to_string(), alembic_core::Value::str("leaf1")),
+            (
+                "asn".to_string(),
+                alembic_core::Value::Int((i64::MAX as u64 + 1).into()),
+            ),
+            ("weight".to_string(), alembic_core::Value::Float(2.0)),
+        ]
+        .into();
+        let mut desired = test_node(uid, "dcim.device");
+        desired.fields = fields;
+        let ops = vec![Op::Update {
+            uid,
+            type_name: TypeName::new("dcim.device"),
+            desired,
+            changes: vec![crate::types::FieldChange {
+                field: "weight".to_string(),
+                from: alembic_core::Value::Float(1.5),
+                to: alembic_core::Value::Float(2.0),
+            }],
+            backend_id: Some(BackendId::Int(3)),
+        }];
+        let text = serde_json::to_string(&ops).unwrap();
+        assert!(text.contains(r#"{"int":9223372036854775808}"#), "{text}");
+        assert!(text.contains(r#"{"float":2.0}"#), "{text}");
+        let reread: Vec<Op> = serde_json::from_str(&text).unwrap();
+        assert_eq!(reread, ops);
+        assert_eq!(reread[0].hashed(), ops[0].hashed());
+
+        let dir = tempdir().unwrap();
+        {
+            let mut journal = Journal::load_or_create_with_file(dir.path(), "test", &ops)
+                .await
+                .unwrap();
+            journal
+                .mark_op_as_done(&ops[0], Some(&BackendId::Int(3)))
+                .await
+                .unwrap();
+        }
+        let journal = Journal::load_or_create_with_file(dir.path(), "test", &reread)
+            .await
+            .unwrap();
+        assert!(journal.is_completed());
+        assert_eq!(
+            journal.done_ops(),
+            [(uid, TypeName::new("dcim.device"), reread[0].hashed())]
         );
     }
 
@@ -824,13 +863,7 @@ mod tests {
         let other = vec![Op::Create {
             uid: Uid::from_u128(42),
             type_name: TypeName::new("dcim.device"),
-            desired: Object {
-                uid: Uid::from_u128(42),
-                type_name: TypeName::new("dcim.device"),
-                key: Default::default(),
-                attrs: Default::default(),
-                source: None,
-            },
+            desired: test_node(Uid::from_u128(42), "dcim.device"),
         }];
         let target = Journal::stable_file_name(dir.path(), "test", &expected);
         let journal = Journal::new_ephemeral(&other);
@@ -933,13 +966,7 @@ mod tests {
                 &Op::Create {
                     uid: Uid::from_u128(999),
                     type_name: TypeName::new("dcim.site"),
-                    desired: Object {
-                        uid: Uid::from_u128(999),
-                        type_name: TypeName::new("dcim.site"),
-                        key: Default::default(),
-                        attrs: Default::default(),
-                        source: None,
-                    },
+                    desired: test_node(Uid::from_u128(999), "dcim.site"),
                 },
                 None,
             )
@@ -1246,13 +1273,7 @@ mod tests {
         let make = |type_name: &str| Op::Create {
             uid: Uid::from_u128(9),
             type_name: TypeName::new(type_name),
-            desired: Object {
-                uid: Uid::from_u128(9),
-                type_name: TypeName::new(type_name),
-                key: Default::default(),
-                attrs: Default::default(),
-                source: None,
-            },
+            desired: test_node(Uid::from_u128(9), type_name),
         };
         let ops = vec![make("location.site"), make("net.zone")];
         let mut journal = Journal::load_or_create_with_file(dir.path(), "retype", &ops)

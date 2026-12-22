@@ -14,22 +14,19 @@ imports:
 schema:
   types:
     dcim.site:
-      key:
-        slug: { type: slug }
+      key: [slug]
       fields:
         name: { type: string }
         slug: { type: slug }
 objects:
   - uid: "..."
     type: dcim.site
-    key:
-      slug: "fra1"
-    attrs:
+    fields:
       name: "FRA1"
       slug: "fra1"
   - uid: { v5: { type: dcim.site, stable: ber1 } }
     type: dcim.site
-    key:
+    fields:
       slug: "ber1"
 ```
 
@@ -43,10 +40,10 @@ objects:
 a `uid` is a uuid string or `{ v5: { type, stable } }`, which loads as
 `uid_v5(type, stable)`: the uid a map spec's `v5:` mints for the same pair (see
 `docs/map.md`). the same expression works where the schema declares a ref (a
-ref key or attr, a `list_ref`, refs nested in `list`/`map` attrs), so an object
-and its references name one uid without writing the uuid out. both values are
-literal strings; a `json` attr holding a `v5` key stays json. quote a uuid of
-only digits: unquoted, yaml reads it as a number.
+`ref` field, in the key or not, a `list_ref`, refs nested in `list`/`map`
+fields), so an object and its references name one uid without writing the uuid
+out. both values are literal strings; a `json` field holding a `v5` key stays
+json. quote a uuid of only digits: unquoted, yaml reads it as a number.
 
 ## schema
 
@@ -56,9 +53,9 @@ inventory files must define schema metadata alongside objects.
 schema:
   types:
     services.vpn:
-      key:
-        vpn: { type: slug }
+      key: [vpn]
       fields:
+        vpn: { type: slug }
         name: { type: string, required: true }
         peers: { type: list, item: { type: json } }
 ```
@@ -111,9 +108,9 @@ json is supported when the file extension is `.json`.
 ## guidelines
 
 - `uid` is the object's identity, assigned once (see `docs/identity.md`).
-- keep `key` human-readable; renaming a key is an ordinary update, since
+- keep the key fields human-readable; changing one is an ordinary update, since
   identity lives in the uid. key *design* still matters: mirror how the
   backend scopes uniqueness (an interface is `(device, name)`, not `name`).
 - keys are canonicalized as JSON for matching and sorting.
-- never include backend ids in `attrs`.
-- `import` writes only schema-declared attrs; any field the schema does not declare, server-computed (e.g. `last_updated`) or not, is dropped with a warning per type.
+- never include backend ids in `fields`.
+- `import` writes only schema-declared fields; any field the schema does not declare, server-computed (e.g. `last_updated`) or not, is dropped with a warning per type.

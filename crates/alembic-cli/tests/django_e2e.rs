@@ -1,6 +1,7 @@
 mod support;
 
-use alembic_core::{FieldType, Inventory};
+use alembic_core::authored::Inventory;
+use alembic_core::{FieldType, Tree};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
@@ -294,15 +295,13 @@ fn member_corpus() -> String {
     for name in &list_fields {
         for member in &members {
             let mut object = template.clone();
-            object.attrs = BTreeMap::from([
-                ("name".to_string(), json!("eth1")),
+            object.fields = BTreeMap::from([
+                ("name".to_string(), json!("eth0")),
                 (name.clone(), json!([member])),
             ])
             .into();
             inventory.objects = vec![object];
-            let accepts = alembic_core::validate_inventory(&inventory)
-                .errors
-                .is_empty();
+            let accepts = Tree::join(inventory.clone()).is_ok();
             corpus.push(json!({"field": name, "member": member, "core": accepts}));
         }
     }

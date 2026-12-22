@@ -33,7 +33,7 @@ pub(crate) fn code_for(err: &anyhow::Error) -> u8 {
     }
     match err.downcast_ref::<InputError>() {
         Some(InputError::Usage(_)) => USAGE,
-        Some(InputError::Invalid(_)) => INVALID_INPUT,
+        Some(InputError::Invalid(_) | InputError::Refused(_)) => INVALID_INPUT,
         None => 1,
     }
 }

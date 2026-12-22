@@ -1,8 +1,6 @@
 use alembic_adapter_sdk::{ApplyReport, Op};
 use alembic_core::{TypeName, Uid};
-use alembic_engine::{
-    explain_parse_error, DocumentKind, DriftReport, InputError, ParsedPlan, Plan,
-};
+use alembic_engine::{explain_parse_error, DocumentKind, DriftReport, InputError, Plan};
 use anyhow::{anyhow, Context, Result};
 use serde::Serialize;
 use std::fs;
@@ -217,12 +215,12 @@ pub(super) fn write_drift_report(path: &Path, report: &DriftReport) -> Result<()
 
 pub(super) fn write_validation_report(
     path: &Path,
-    report: &alembic_core::LocatedReport,
+    report: &alembic_core::ValidationReport,
 ) -> Result<()> {
     write_output(path, "validation report", report)
 }
 
-pub(super) fn write_inventory(path: &Path, inventory: &alembic_core::Inventory) -> Result<()> {
+pub(super) fn write_inventory(path: &Path, inventory: &alembic_core::Tree) -> Result<()> {
     write_output(path, "ir", inventory)
 }
 
@@ -239,17 +237,13 @@ pub(super) fn read_plan(path: &Path) -> Result<Plan> {
             .with_context(|| InputError::Usage(format!("read plan: {}", path.display())))?;
         (raw, output_kind(path), path.display().to_string())
     };
-    let parsed: Result<ParsedPlan> = match kind {
+    let parsed: Result<Plan> = match kind {
         OutputKind::Yaml => alembic_engine::yaml::from_str(&raw).map_err(Into::into),
         OutputKind::Json => serde_json::from_str(&raw).map_err(Into::into),
     };
     parsed
         .map_err(|err| explain_parse_error(DocumentKind::Plan, &raw, err))
         .with_context(|| InputError::Invalid(format!("parse plan: {source}")))
-        .and_then(|pp| {
-            pp.expanded(Path::new(&source))
-                .context(InputError::Invalid(format!("parse plan: {source}")))
-        })
 }
 
 #[cfg(test)]
@@ -293,8 +287,8 @@ mod tests {
     fn read_plan_hints_when_given_an_inventory_instead_of_a_plan() {
         // the doc is a valid inventory (schema + objects), just not a plan; every
         // extension the reader takes must reject it with the same hint.
-        let json = r#"{"schema":{"types":{}},"objects":[{"uid":"00000000-0000-0000-0000-000000000000","type":"dcim.site","key":{"slug":"fra1"},"attrs":{"name":"FRA1"}}]}"#;
-        let yaml = "schema:\n  types: {}\nobjects:\n  - uid: 00000000-0000-0000-0000-000000000000\n    type: dcim.site\n    key:\n      slug: fra1\n    attrs:\n      name: FRA1\n";
+        let json = r#"{"schema":{"types":{}},"objects":[{"uid":"00000000-0000-0000-0000-000000000000","type":"dcim.site","fields":{"slug":"fra1","name":"FRA1"}}]}"#;
+        let yaml = "schema:\n  types: {}\nobjects:\n  - uid: 00000000-0000-0000-0000-000000000000\n    type: dcim.site\n    fields:\n      slug: fra1\n      name: FRA1\n";
         for (file, contents) in [("ir.json", json), ("ir.yaml", yaml), ("ir.yml", yaml)] {
             let dir = tempdir().unwrap();
             let path = dir.path().join(file);

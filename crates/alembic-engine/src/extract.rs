@@ -1,33 +1,21 @@
 //! import of canonical inventory from backend state.
 
-use crate::adapter_ops::{
-    build_key_from_schema, normalize_attrs_refs, settle_ref_keyed_uids, state_mappings_from_state,
-};
+use crate::lift::{lift, UnresolvedCause, UnresolvedRef};
 use crate::state::StateStore;
-use crate::types::{ObservedObject, Observer};
-use alembic_adapter_sdk::{BackendId, StateMappings};
-use alembic_core::{
-    key_string, uid_v5, Inventory, JsonMap, Key, Object, Schema, TypeName, TypeSchema, Uid,
-};
+use crate::types::{Observation, Observer};
+use crate::InputError;
+use alembic_core::{Node, Schema, Tree, TypeName};
 use anyhow::{anyhow, Result};
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
-
-#[derive(Debug)]
-pub struct ImportReport {
-    pub inventory: Inventory,
-}
 
 /// observe a backend into an inventory, in the identity space state defines.
 ///
 /// import assigns identity state-first: a backend object state already binds
 /// keeps its uid, whatever its key says now, and only an object state has never
-/// met is minted deterministically from its first-sight `(type, key)`. the read
-/// itself runs with the same state, so adapters resolve refs through the same
-/// rule (state authoritative, derivation fills the gaps) and objects and refs
-/// land in one uid space. an empty store is the stateless degraded mode: pure
-/// value identity, minted fresh each run.
+/// met is minted deterministically from its first-sight `(type, key)`. refs
+/// follow their targets by the same rule, so objects and refs land in one uid
+/// space. an empty store is the stateless degraded mode: pure value identity,
+/// minted fresh each run.
 ///
 /// the inventory is validated before it is returned, as `compile_map` validates
 /// what it builds: every consumer of an imported file validates on load, so one
@@ -37,175 +25,46 @@ pub async fn import_inventory(
     schema: &Schema,
     types: &[TypeName],
     state: &StateStore,
-) -> Result<ImportReport> {
-    let observed = adapter.read(schema, types, state).await?;
+) -> Result<Tree> {
+    let observation = adapter.read(schema, types, state).await?;
+    // validation could only call these unknown types, and import still holds
+    // the list it asked for.
+    undeclared_types_to_result(&observation, schema, types)?;
+    let lifted = lift(&observation, state)?;
 
     // an inventory cannot hold two objects under one (type, key), so a key
     // named by several backend objects has no representation here. every
     // ambiguous key is reported at once, with its holders.
-    ambiguities_to_result(&observed)?;
+    ambiguities_to_result(&lifted.observed)?;
+    unresolved_refs_to_result(&lifted.unresolved)?;
 
-    let objects: Vec<ObservedObject> = observed.into_objects();
-    let observed_ids = observed_backend_ids(&objects);
-    let mut mappings = state_mappings_from_state(state);
-    bootstrap_mappings(schema, &objects, &mut mappings)?;
-
-    let mut inventory_objects = Vec::new();
-    let mut dropped = DroppedAttrs::new();
-    for object in objects {
-        let (key, mut attrs) = materialize(schema, &object, &mappings);
-        project_attrs(schema, &object.type_name, &mut attrs, &mut dropped);
-        let uid = object
-            .backend_id
-            .as_ref()
-            .and_then(|id| mappings.uid_for(object.type_name.as_str(), id))
-            .unwrap_or_else(|| uid_v5(object.type_name.as_str(), &key_string(&key)));
-        inventory_objects.push(Object {
-            uid,
-            type_name: object.type_name,
-            key,
-            attrs,
-            source: None,
-        });
+    let mut dropped = DroppedFields::new();
+    let mut nodes: Vec<Node> = lifted
+        .observed
+        .into_objects()
+        .into_iter()
+        .map(|observed| observed.node)
+        .collect();
+    for node in &mut nodes {
+        project_fields(schema, node, &mut dropped);
     }
     // summarize the drops once, after every object has been projected.
     dropped.report();
-    // sort on the final key: normalizing a ref-typed key field moves it.
-    inventory_objects
-        .sort_by_cached_key(|o| (o.type_name.as_str().to_string(), key_string(&o.key)));
-
-    let inventory = Inventory {
-        schema: schema.clone(),
-        scope: None,
-        objects: inventory_objects,
-    };
-    // both name a cause validation can only report as a symptom, and import
-    // still holds the observation and the types it asked for. imported objects
-    // carry no source, so `..._with_sources` would add nothing.
-    undeclared_types_to_result(&inventory, schema, types)?;
-    unresolved_refs_to_result(unresolved_refs(&inventory, &mappings, &observed_ids))?;
-    crate::report_to_result(crate::validate(&inventory))?;
-
-    Ok(ImportReport { inventory })
-}
-
-/// the backend ids the observation carries, per type.
-fn observed_backend_ids(objects: &[ObservedObject]) -> BTreeMap<String, BTreeSet<BackendId>> {
-    let mut ids: BTreeMap<String, BTreeSet<BackendId>> = BTreeMap::new();
-    for object in objects {
-        if let Some(backend_id) = &object.backend_id {
-            ids.entry(object.type_name.as_str().to_string())
-                .or_default()
-                .insert(backend_id.clone());
-        }
-    }
-    ids
-}
-
-/// fill the `backend id -> uid` index out of the observation, so refs the
-/// adapter left as backend ids can be rewritten into the uid space the imported
-/// objects live in. the index arrives seeded from state and settles by the
-/// fixpoint adapter reads run (`resolve_ref_keyed_identity`), so a read and an
-/// import derive the same uids.
-fn bootstrap_mappings(
-    schema: &Schema,
-    objects: &[ObservedObject],
-    mappings: &mut StateMappings,
-) -> Result<()> {
-    settle_ref_keyed_uids(
-        objects,
-        schema,
-        mappings,
-        |object, type_schema, mappings| normalize_attrs_refs(&object.attrs, type_schema, mappings),
-        |object, type_schema, attrs| Ok(derive_key(type_schema, attrs, &object.key)),
-    )
-}
-
-/// materialize one observed object against the full index: refs normalized, key
-/// re-derived from the normalized attrs since a ref-typed key field may have
-/// moved. a type absent from the schema passes through untouched, matching
-/// `project_attrs`; import then refuses it as an undeclared type.
-fn materialize(
-    schema: &Schema,
-    object: &ObservedObject,
-    mappings: &StateMappings,
-) -> (Key, JsonMap) {
-    let Some(type_schema) = schema.types.get(object.type_name.as_str()) else {
-        return (object.key.clone(), object.attrs.clone());
-    };
-    let attrs = normalize_attrs_refs(&object.attrs, type_schema, mappings);
-    let key = derive_key(type_schema, &attrs, &object.key);
-    (key, attrs)
-}
-
-/// the key `attrs` implies, falling back to the key the adapter observed when
-/// the attrs do not carry every key field. every built-in adapter builds its key
-/// from attrs so the two agree, but the external protocol carries `key` and
-/// `attrs` independently and an adapter need not echo one into the other.
-fn derive_key(type_schema: &TypeSchema, attrs: &JsonMap, observed: &Key) -> Key {
-    build_key_from_schema(type_schema, attrs).unwrap_or_else(|_| observed.clone())
-}
-
-/// a ref that came out of normalization still holding a backend id, with why the
-/// id could not be rewritten. `field` is labelled as validation labels it
-/// (`<type>.<field>`, key fields under `key.`), so both name the same place.
-#[derive(Debug)]
-struct UnresolvedRef {
-    field: String,
-    target: String,
-    value: Value,
-    cause: UnresolvedCause,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum UnresolvedCause {
-    /// the target is not in the observation at all.
-    Unobserved,
-    /// the target was observed but never mapped to a uid. this tests absence
-    /// from the index, not a cycle; an undeclared type is the other way to be
-    /// absent and is refused first, which leaves key refs that never settle.
-    Unmapped,
-    /// the target has a uid and this copy of the ref kept the backend id anyway:
-    /// only `attrs` is normalized, so a key field `derive_key` fell back to the
-    /// observed key for is whatever the adapter sent.
-    NotRewritten(Uid),
-}
-
-impl fmt::Display for UnresolvedRef {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} -> {} {}: ", self.field, self.target, self.value)?;
-        match &self.cause {
-            UnresolvedCause::Unobserved => write!(
-                f,
-                "no {} with that backend id was observed, so there is no uid to point at; import reads only the types the schema in `-f` declares",
-                self.target
-            ),
-            UnresolvedCause::Unmapped => write!(
-                f,
-                "the {} it names was observed but never mapped to a uid: its own key refs never settle, so it is keyed on a reference cycle",
-                self.target
-            ),
-            UnresolvedCause::NotRewritten(uid) => write!(
-                f,
-                "the {} it names is {}, but the adapter reported this key field only in `key` and not in `attrs`, so it was left as read",
-                self.target, uid
-            ),
-        }
-    }
+    let tree = Tree::of(schema.clone(), nodes).map_err(InputError::Refused)?;
+    Ok(tree.sorted())
 }
 
 /// an observed type the schema does not declare. validation can only call it
 /// `unknown type`, which reads as a gap in the user's own `-f`; import knows the
 /// list it asked for, so it says the type came back from the adapter unasked.
-/// refusing it here is also what leaves `UnresolvedCause::Unmapped` a cycle.
 fn undeclared_types_to_result(
-    inventory: &Inventory,
+    observation: &Observation,
     schema: &Schema,
     types: &[TypeName],
 ) -> Result<()> {
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for object in &inventory.objects {
-        let name = object.type_name.as_str();
+    for object in observation.objects() {
+        let name = object.ty.name.as_str();
         if !schema.types.contains_key(name) {
             *counts.entry(name).or_default() += 1;
         }
@@ -270,7 +129,7 @@ fn ambiguities_to_result(observed: &crate::types::ObservedState) -> Result<()> {
     ))
 }
 
-fn unresolved_refs_to_result(unresolved: Vec<UnresolvedRef>) -> Result<()> {
+fn unresolved_refs_to_result(unresolved: &[UnresolvedRef]) -> Result<()> {
     if unresolved.is_empty() {
         return Ok(());
     }
@@ -281,115 +140,42 @@ fn unresolved_refs_to_result(unresolved: Vec<UnresolvedRef>) -> Result<()> {
     for entry in unresolved {
         message.push_str(&format!("- {entry}\n"));
     }
+    if unresolved
+        .iter()
+        .any(|entry| entry.cause == UnresolvedCause::Unobserved)
+    {
+        message.push_str("import reads only the types the schema in `-f` declares");
+    }
     Err(anyhow!(message))
 }
 
-/// every ref in the built inventory that is still a backend id. walks the same
-/// fields `normalize_attrs_refs` rewrote, so a leaf it reached and left behind is
-/// a leaf reported here.
-fn unresolved_refs(
-    inventory: &Inventory,
-    mappings: &StateMappings,
-    observed_ids: &BTreeMap<String, BTreeSet<BackendId>>,
-) -> Vec<UnresolvedRef> {
-    let mut found = Vec::new();
-    for object in &inventory.objects {
-        let Some(type_schema) = inventory.schema.types.get(object.type_name.as_str()) else {
-            continue;
-        };
-        crate::refs::visit_ref_leaves(
-            type_schema,
-            &object.key,
-            &object.attrs,
-            &mut |field, target, value| {
-                if let Some(entry) = classify_ref(
-                    &object.type_name,
-                    &field,
-                    target,
-                    value,
-                    mappings,
-                    observed_ids,
-                ) {
-                    found.push(entry);
-                }
-            },
-        );
-    }
-    found
-}
-
-fn classify_ref(
-    type_name: &TypeName,
-    field: &str,
-    target: &str,
-    value: &Value,
-    mappings: &StateMappings,
-    observed_ids: &BTreeMap<String, BTreeSet<BackendId>>,
-) -> Option<UnresolvedRef> {
-    // a resolved ref, or a value that is not a ref shape at all: nothing to say
-    // about the observation, and validation names the value.
-    let backend_id = crate::refs::unrewritten_backend_id(value)?;
-    let cause = match mappings.uid_for(target, &backend_id) {
-        Some(uid) => UnresolvedCause::NotRewritten(uid),
-        None if observed_ids
-            .get(target)
-            .is_some_and(|ids| ids.contains(&backend_id)) =>
-        {
-            UnresolvedCause::Unmapped
-        }
-        None => UnresolvedCause::Unobserved,
-    };
-    Some(UnresolvedRef {
-        field: format!("{type_name}.{field}"),
-        target: target.to_string(),
-        value: value.clone(),
-        cause,
-    })
-}
-
-/// project observed attrs onto the schema by dropping any attr key that is not
-/// declared in the type's `fields`.
-///
-/// a backend returns fields the import schema does not declare, whether the kind
-/// came back server-computed (`dcim.cable.last_updated`) or is an ordinary field
-/// the `-f` simply leaves out. left in place they make the imported inventory fail
-/// `validate_inventory` with `ExtraAttrField`, so we mirror that check here
-/// (validation.rs: `type_schema.fields.contains_key`) and drop the offending keys.
-/// types absent from the schema are left untouched, since import refuses the whole
-/// object as an undeclared type and projecting its attrs would say nothing more.
-/// key fields are never touched; they validate separately against `type_schema.key`.
-fn project_attrs(
-    schema: &Schema,
-    type_name: &TypeName,
-    attrs: &mut JsonMap,
-    dropped: &mut DroppedAttrs,
-) {
-    let Some(type_schema) = schema.types.get(type_name.as_str()) else {
+/// drop the fields of `node` its type does not declare, which a backend
+/// returns whether they are server-computed (`dcim.cable.last_updated`) or
+/// ones the `-f` leaves out, and which validation would refuse as extra.
+fn project_fields(schema: &Schema, node: &mut Node, dropped: &mut DroppedFields) {
+    let Some(type_schema) = schema.types.get(node.type_name().as_str()) else {
         return;
     };
-
-    // a field that is not declared here would fail validation as extra, so drop it
-    // and record where it came from.
-    attrs.retain(|field, _| {
+    let ty = node.ty.clone();
+    node.fields.retain(|field, _| {
         if type_schema.fields.contains_key(field) {
             true
         } else {
-            dropped.record(type_name.as_str(), field);
+            dropped.record(ty.name.as_str(), field);
             false
         }
     });
 }
 
-/// collects the attrs `project_attrs` drops across an import so each type warns
-/// once, naming its fields, instead of once per field. records each (type, field)
-/// once.
-struct DroppedAttrs {
+/// collects the fields `project_fields` drops across an import so each type
+/// warns once, naming its fields, instead of once per field.
+struct DroppedFields {
     by_type: BTreeMap<String, BTreeSet<String>>,
 }
 
-impl DroppedAttrs {
+impl DroppedFields {
     fn new() -> Self {
-        DroppedAttrs {
+        DroppedFields {
             by_type: BTreeMap::new(),
         }
     }
@@ -401,13 +187,13 @@ impl DroppedAttrs {
             .insert(field.to_string());
     }
 
-    /// one warn line per type naming every field dropped from it; nothing when no
-    /// attr was dropped.
+    /// one warn line per type naming every field dropped from it; nothing when
+    /// no field was dropped.
     fn report(&self) {
         for (type_name, fields) in &self.by_type {
             let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
             tracing::warn!(
-                "import: dropped undeclared attrs from {type_name}: {}",
+                "import: dropped undeclared fields from {type_name}: {}",
                 fields.join(", ")
             );
         }
@@ -417,24 +203,23 @@ impl DroppedAttrs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::ObservedState;
     use crate::Observer;
     use alembic_adapter_sdk::StateData;
+    use alembic_core::tree::Type;
     use alembic_core::{
-        key_string, FieldSchema, FieldType, JsonMap, Key, Schema, TypeName, TypeSchema,
+        uid_v5, BackendId, FieldSchema, FieldType, JsonMap, Observed, Ref, TypeSchema, Uid, Value,
     };
     use async_trait::async_trait;
     use futures::executor::block_on;
     use serde_json::json;
-    use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
 
     // callsite interest is global in tracing, and an import running with no
-    // subscriber caches `never` for project_attrs' warning. serialize the imports
+    // subscriber caches `never` for project_fields' warning. serialize the imports
     // so the log-capturing test can rebuild that cache under its own subscriber.
     static IMPORT_LOCK: Mutex<()> = Mutex::new(());
 
-    fn import_unlocked(adapter: &dyn Observer, schema: &Schema) -> ImportReport {
+    fn import_unlocked(adapter: &dyn Observer, schema: &Schema) -> Tree {
         let stateless = StateStore::new(None, StateData::default());
         block_on(import_inventory(adapter, schema, &[], &stateless)).unwrap()
     }
@@ -443,18 +228,13 @@ mod tests {
         adapter: &dyn Observer,
         schema: &Schema,
         state: &StateStore,
-    ) -> Result<ImportReport> {
+    ) -> Result<Tree> {
         let _guard = IMPORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         block_on(import_inventory(adapter, schema, &[], state))
     }
 
-    fn run_import(adapter: &dyn Observer, schema: &Schema) -> ImportReport {
-        let _guard = IMPORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        import_unlocked(adapter, schema)
-    }
-
     struct MockAdapter {
-        observed: ObservedState,
+        observation: Observation,
     }
 
     #[async_trait]
@@ -464,17 +244,16 @@ mod tests {
             _schema: &Schema,
             _types: &[TypeName],
             _state: &crate::state::StateStore,
-        ) -> anyhow::Result<ObservedState> {
-            Ok(self.observed.clone())
+        ) -> anyhow::Result<Observation> {
+            Ok(self.observation.clone())
         }
     }
 
-    type Mappings = BTreeMap<TypeName, BTreeMap<alembic_core::Uid, BackendId>>;
+    type Mappings = BTreeMap<TypeName, BTreeMap<Uid, BackendId>>;
 
-    /// records the state store it was read with, so a test can assert import
-    /// observes statelessly.
+    /// records the state store it was read with.
     struct RecordingAdapter {
-        observed: ObservedState,
+        observation: Observation,
         seen: Arc<Mutex<Option<Mappings>>>,
     }
 
@@ -485,92 +264,156 @@ mod tests {
             _schema: &Schema,
             _types: &[TypeName],
             state: &crate::state::StateStore,
-        ) -> anyhow::Result<ObservedState> {
+        ) -> anyhow::Result<Observation> {
             *self.seen.lock().unwrap() = Some(state.all_mappings().clone());
-            Ok(self.observed.clone())
+            Ok(self.observation.clone())
         }
     }
 
-    fn observed_state() -> Result<ObservedState> {
-        let mut state = ObservedState::default();
-        state.insert(crate::ObservedObject {
-            type_name: TypeName::new("dcim.site"),
-            key: key_str("site=fra1"),
-            attrs: attrs_map(json!({
-                "name": "FRA1",
-                "slug": "fra1",
-                "status": "active"
-            })),
-            backend_id: Some(BackendId::Int(1)),
-        })?;
-        Ok(state)
-    }
-
-    fn key_str(raw: &str) -> Key {
-        let mut map = BTreeMap::new();
-        for segment in raw.split('/') {
-            let (field, value) = segment
-                .split_once('=')
-                .unwrap_or_else(|| panic!("invalid key segment: {segment}"));
-            map.insert(
-                field.to_string(),
-                serde_json::Value::String(value.to_string()),
-            );
-        }
-        Key::from(map)
-    }
-
-    fn attrs_map(value: serde_json::Value) -> JsonMap {
+    fn fields_map(value: serde_json::Value) -> JsonMap {
         let serde_json::Value::Object(map) = value else {
-            panic!("attrs must be a json object");
+            panic!("fields must be a json object");
         };
         map.into_iter().collect::<BTreeMap<_, _>>().into()
     }
 
-    fn schema_for_observed(state: &ObservedState) -> Schema {
-        let mut types: BTreeMap<String, TypeSchema> = BTreeMap::new();
-        for object in state.objects() {
-            let entry = types
-                .entry(object.type_name.as_str().to_string())
-                .or_insert_with(|| TypeSchema {
-                    key: BTreeMap::new(),
-                    fields: BTreeMap::new(),
-                });
-            for field in object.key.keys() {
-                entry.key.entry(field.clone()).or_insert(FieldSchema {
-                    r#type: FieldType::Json,
-                    required: true,
-                    nullable: false,
-                    description: None,
-                    format: None,
-                    pattern: None,
-                });
+    fn field(field_type: FieldType, required: bool) -> FieldSchema {
+        FieldSchema {
+            r#type: field_type,
+            required,
+            nullable: !required,
+            description: None,
+            format: None,
+            pattern: None,
+        }
+    }
+
+    fn string_field() -> FieldSchema {
+        field(FieldType::String, true)
+    }
+
+    fn ref_field(target: &str) -> FieldSchema {
+        field(
+            FieldType::Ref {
+                target: target.to_string(),
+            },
+            true,
+        )
+    }
+
+    /// a type keyed on `key`, declaring exactly `fields`.
+    fn typed_type(key: &[&str], fields: &[(&str, FieldSchema)]) -> TypeSchema {
+        TypeSchema {
+            key: key.iter().map(|name| (*name).to_string()).collect(),
+            fields: fields
+                .iter()
+                .map(|(name, schema)| ((*name).to_string(), schema.clone()))
+                .collect(),
+        }
+    }
+
+    /// a schema of types keyed on string fields, each also declaring optional
+    /// json fields.
+    fn schema_of(entries: &[(&str, &[&str], &[&str])]) -> Schema {
+        let mut types = BTreeMap::new();
+        for (name, key_fields, other_fields) in entries {
+            let mut fields: Vec<(&str, FieldSchema)> = Vec::new();
+            for name in *key_fields {
+                fields.push((name, string_field()));
             }
-            for field in object.attrs.keys() {
-                entry.fields.entry(field.clone()).or_insert(FieldSchema {
-                    r#type: FieldType::Json,
-                    required: false,
-                    nullable: true,
-                    description: None,
-                    format: None,
-                    pattern: None,
-                });
+            for name in *other_fields {
+                fields.push((name, field(FieldType::Json, false)));
             }
+            types.insert((*name).to_string(), typed_type(key_fields, &fields));
         }
         Schema { types }
     }
 
+    /// one object as a read returns it. a type `schema` does not declare is
+    /// keyed on every field it holds.
+    fn observed(
+        schema: &Schema,
+        type_name: &str,
+        backend_id: u64,
+        fields: serde_json::Value,
+    ) -> Observed {
+        let raw = fields_map(fields);
+        let undeclared = TypeSchema {
+            key: raw.keys().cloned().collect(),
+            fields: BTreeMap::new(),
+        };
+        let type_schema = schema.types.get(type_name).unwrap_or(&undeclared);
+        Observed::read(
+            &Type::of(type_name, type_schema),
+            type_schema,
+            Some(BackendId::Int(backend_id)),
+            &raw,
+        )
+    }
+
+    /// an observation of `items`, with backend ids counted from 1.
+    fn observation_of(schema: &Schema, items: &[(&str, serde_json::Value)]) -> Observation {
+        Observation::from_objects(
+            items
+                .iter()
+                .enumerate()
+                .map(|(index, (type_name, fields))| {
+                    observed(schema, type_name, (index + 1) as u64, fields.clone())
+                }),
+        )
+        .unwrap()
+    }
+
+    /// an observation of `items`, each with the backend id it names.
+    fn observation_with_ids(
+        schema: &Schema,
+        items: &[(&str, u64, serde_json::Value)],
+    ) -> Observation {
+        Observation::from_objects(
+            items
+                .iter()
+                .map(|(type_name, id, fields)| observed(schema, type_name, *id, fields.clone())),
+        )
+        .unwrap()
+    }
+
+    fn import(observation: Observation, schema: &Schema) -> Tree {
+        let _guard = IMPORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        import_unlocked(&MockAdapter { observation }, schema)
+    }
+
+    fn import_err(observation: Observation, schema: &Schema) -> String {
+        let stateless = StateStore::new(None, StateData::default());
+        run_import_with_state(&MockAdapter { observation }, schema, &stateless)
+            .expect_err("import must refuse an inventory that does not validate")
+            .to_string()
+    }
+
+    fn object_of<'a>(report: &'a Tree, type_name: &str) -> &'a Node {
+        report
+            .nodes()
+            .iter()
+            .find(|object| object.type_name().as_str() == type_name)
+            .unwrap_or_else(|| panic!("no {type_name} in the imported inventory"))
+    }
+
+    /// the uid `node`'s key derives.
+    fn key_uid(node: &Node) -> Uid {
+        uid_v5(node.type_name().as_str(), &node.key().to_string())
+    }
+
     #[test]
     fn import_reads_with_the_state_it_assigns_identity_from() {
-        // the guard: objects and refs must land in one uid space, so the read
-        // sees the same state the identity assignment consults.
+        let schema = schema_of(&[("dcim.site", &["site"], &["name"])]);
         let seen = Arc::new(Mutex::new(None));
         let adapter = RecordingAdapter {
-            observed: observed_state().unwrap(),
+            observation: observation_of(
+                &schema,
+                &[("dcim.site", json!({ "site": "fra1", "name": "FRA1" }))],
+            ),
             seen: Arc::clone(&seen),
         };
-        let schema = schema_for_observed(&adapter.observed);
-        let authored = alembic_core::Uid::from_u128(42);
+        let authored = Uid::from_u128(42);
         let mut state = StateStore::new(None, StateData::default());
         state.set_backend_id(TypeName::new("dcim.site"), authored, BackendId::Int(1));
         run_import_with_state(&adapter, &schema, &state).unwrap();
@@ -588,469 +431,139 @@ mod tests {
         // the object state binds keeps its uid whatever its key says now, so a
         // backend-side rename round-trips as the same logical object; an object
         // state has never met is minted from its first-sight (type, key).
-        let authored = alembic_core::Uid::from_u128(42);
-        let mut observed = ObservedState::default();
-        observed
-            .insert(observed_object(
-                "dcim.site",
-                "site=renamed",
-                json!({ "name": "renamed" }),
-                1,
-            ))
-            .unwrap();
-        observed
-            .insert(observed_object(
-                "dcim.site",
-                "site=fresh",
-                json!({ "name": "fresh" }),
-                2,
-            ))
-            .unwrap();
-        let schema = schema_for_observed(&observed);
+        let schema = schema_of(&[("dcim.site", &["site"], &["name"])]);
+        let authored = Uid::from_u128(42);
+        let observation = observation_of(
+            &schema,
+            &[
+                ("dcim.site", json!({ "site": "renamed", "name": "renamed" })),
+                ("dcim.site", json!({ "site": "fresh", "name": "fresh" })),
+            ],
+        );
         let mut state = StateStore::new(None, StateData::default());
         state.set_backend_id(TypeName::new("dcim.site"), authored, BackendId::Int(1));
 
-        let adapter = MockAdapter {
-            observed: observed.clone(),
-        };
+        let adapter = MockAdapter { observation };
         let report = run_import_with_state(&adapter, &schema, &state).unwrap();
-        let uid_of = |name: &str| {
+        let named = |name: &str| {
             report
-                .inventory
-                .objects
+                .nodes()
                 .iter()
-                .find(|o| o.attrs.get("name") == Some(&json!(name)))
+                .find(|o| o.fields.get("name") == Some(&Value::Json(json!(name))))
                 .unwrap()
-                .uid
         };
-        assert_eq!(uid_of("renamed"), authored);
-        let fresh = report
-            .inventory
-            .objects
-            .iter()
-            .find(|o| o.attrs.get("name") == Some(&json!("fresh")))
-            .unwrap();
+        assert_eq!(named("renamed").uid, authored);
+        let fresh = named("fresh");
         assert_eq!(
             fresh.uid,
-            uid_v5("dcim.site", &key_string(&fresh.key)),
+            key_uid(fresh),
             "an object state never met is minted from its first-sight (type, key)"
         );
 
         // repeated stateful import converges: same state, same answer.
         let again = run_import_with_state(&adapter, &schema, &state).unwrap();
-        assert_eq!(report.inventory.objects, again.inventory.objects);
-    }
-
-    fn field_schema(required: bool, nullable: bool) -> FieldSchema {
-        FieldSchema {
-            r#type: FieldType::Json,
-            required,
-            nullable,
-            description: None,
-            format: None,
-            pattern: None,
-        }
-    }
-
-    fn type_schema(key_fields: &[&str], attr_fields: &[&str]) -> TypeSchema {
-        let mut key = BTreeMap::new();
-        for field in key_fields {
-            key.insert((*field).to_string(), field_schema(true, false));
-        }
-        let mut fields = BTreeMap::new();
-        for field in attr_fields {
-            fields.insert((*field).to_string(), field_schema(false, true));
-        }
-        TypeSchema { key, fields }
-    }
-
-    /// build a schema declaring exactly the given key/attr fields per type.
-    fn schema_of(entries: &[(&str, &[&str], &[&str])]) -> Schema {
-        let mut types = BTreeMap::new();
-        for (name, key_fields, attr_fields) in entries {
-            types.insert((*name).to_string(), type_schema(key_fields, attr_fields));
-        }
-        Schema { types }
-    }
-
-    fn observed_of(items: &[(&str, &str, serde_json::Value)]) -> ObservedState {
-        let mut state = ObservedState::default();
-        for (index, (type_name, key, attrs)) in items.iter().enumerate() {
-            state
-                .insert(crate::ObservedObject {
-                    type_name: TypeName::new(*type_name),
-                    key: key_str(key),
-                    attrs: attrs_map(attrs.clone()),
-                    backend_id: Some(BackendId::Int((index + 1) as u64)),
-                })
-                .unwrap();
-        }
-        state
-    }
-
-    fn import(observed: ObservedState, schema: &Schema) -> ImportReport {
-        run_import(&MockAdapter { observed }, schema)
-    }
-
-    fn import_err(observed: ObservedState, schema: &Schema) -> String {
-        let _guard = IMPORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let stateless = StateStore::new(None, StateData::default());
-        block_on(import_inventory(
-            &MockAdapter { observed },
-            schema,
-            &[],
-            &stateless,
-        ))
-        .expect_err("import must refuse an inventory that does not validate")
-        .to_string()
-    }
-
-    fn typed_field(field_type: FieldType) -> FieldSchema {
-        FieldSchema {
-            r#type: field_type,
-            required: true,
-            nullable: false,
-            description: None,
-            format: None,
-            pattern: None,
-        }
-    }
-
-    fn ref_field(target: &str) -> FieldSchema {
-        typed_field(FieldType::Ref {
-            target: target.to_string(),
-        })
-    }
-
-    /// a type declaring exactly the given key and attr field schemas.
-    fn typed_type(key: &[(&str, FieldSchema)], fields: &[(&str, FieldSchema)]) -> TypeSchema {
-        let owned = |entries: &[(&str, FieldSchema)]| {
-            entries
-                .iter()
-                .map(|(name, schema)| ((*name).to_string(), schema.clone()))
-                .collect()
-        };
-        TypeSchema {
-            key: owned(key),
-            fields: owned(fields),
-        }
-    }
-
-    fn observed_object(
-        type_name: &str,
-        key: &str,
-        attrs: serde_json::Value,
-        backend_id: u64,
-    ) -> crate::ObservedObject {
-        crate::ObservedObject {
-            type_name: TypeName::new(type_name),
-            key: key_str(key),
-            attrs: attrs_map(attrs),
-            backend_id: Some(BackendId::Int(backend_id)),
-        }
-    }
-
-    fn object_of<'a>(report: &'a ImportReport, type_name: &str) -> &'a Object {
-        report
-            .inventory
-            .objects
-            .iter()
-            .find(|object| object.type_name.as_str() == type_name)
-            .unwrap_or_else(|| panic!("no {type_name} in the imported inventory"))
+        assert_eq!(report.nodes(), again.nodes());
     }
 
     #[test]
     fn import_derives_a_key_ref_uid_from_the_resolved_target() {
-        // an interface keyed on (device, name) whose device arrives as a bare
-        // backend id: the interface uid must derive from the device's canonical
-        // uid, in whichever order the fixpoint meets the objects. the type names
-        // flip so the interface sorts before its target on the second pass. the
-        // cable refs the interface, so an index seeded from a key that still
-        // held a backend id shows up as a dangling ref.
-        let cases = [("a.device", "b.interface"), ("b.device", "a.interface")];
-        for (device_type, interface_type) in cases {
-            let string_field = typed_field(FieldType::String);
+        // an interface keyed on (device, name) whose device arrives as a
+        // backend id: the interface uid derives from the device's uid, whichever
+        // of the two the read returned first. the cable refs the interface, so
+        // a uid derived from a key that still held a backend id shows up as a
+        // dangling ref.
+        for device_first in [true, false] {
             let schema = Schema {
                 types: BTreeMap::from([
                     (
-                        device_type.to_string(),
-                        typed_type(&[("name", string_field.clone())], &[]),
+                        "a.device".to_string(),
+                        typed_type(&["name"], &[("name", string_field())]),
                     ),
                     (
-                        interface_type.to_string(),
+                        "b.interface".to_string(),
                         typed_type(
-                            &[
-                                ("device", ref_field(device_type)),
-                                ("name", string_field.clone()),
-                            ],
-                            &[],
+                            &["device", "name"],
+                            &[("device", ref_field("a.device")), ("name", string_field())],
                         ),
                     ),
                     (
                         "c.cable".to_string(),
                         typed_type(
-                            &[("name", string_field.clone())],
-                            &[("interface", ref_field(interface_type))],
+                            &["name"],
+                            &[
+                                ("name", string_field()),
+                                ("interface", ref_field("b.interface")),
+                            ],
                         ),
                     ),
                 ]),
             };
+            let mut items = vec![
+                ("a.device", 1, json!({ "name": "leaf01" })),
+                ("b.interface", 2, json!({ "device": 1, "name": "eth0" })),
+                ("c.cable", 3, json!({ "name": "c1", "interface": 2 })),
+            ];
+            if !device_first {
+                items.reverse();
+            }
 
-            let mut observed = ObservedState::default();
-            observed
-                .insert(observed_object(
-                    device_type,
-                    "name=leaf01",
-                    json!({ "name": "leaf01" }),
-                    1,
-                ))
-                .unwrap();
-            observed
-                .insert(observed_object(
-                    interface_type,
-                    "device=1/name=eth0",
-                    json!({ "device": 1, "name": "eth0" }),
-                    2,
-                ))
-                .unwrap();
-            observed
-                .insert(observed_object(
-                    "c.cable",
-                    "name=c1",
-                    json!({ "name": "c1", "interface": 2 }),
-                    3,
-                ))
-                .unwrap();
-
-            let report = import(observed, &schema);
-            let device = object_of(&report, device_type);
-            let interface = object_of(&report, interface_type);
+            let report = import(observation_with_ids(&schema, &items), &schema);
+            let device = object_of(&report, "a.device");
+            let interface = object_of(&report, "b.interface");
 
             assert_eq!(
-                interface.key.get("device").and_then(Value::as_str),
-                Some(device.uid.to_string().as_str()),
-                "{interface_type}.device resolves to the device uid"
+                interface.fields.get("device"),
+                Some(&Value::Ref(Ref::new("a.device", device.uid))),
+                "b.interface.device resolves to the device uid"
             );
             assert_eq!(
                 interface.uid,
-                uid_v5(interface_type, &key_string(&interface.key)),
-                "{interface_type} uid derives from the resolved key"
+                key_uid(interface),
+                "b.interface uid derives from the resolved key"
             );
             assert_eq!(
-                object_of(&report, "c.cable")
-                    .attrs
-                    .get("interface")
-                    .and_then(Value::as_str),
-                Some(interface.uid.to_string().as_str()),
-                "the index holds the interface's resolved uid, not one minted early"
-            );
-            let validation = alembic_core::validate_inventory(&report.inventory);
-            assert!(
-                validation.errors.is_empty(),
-                "imported inventory must validate: {:?}",
-                validation.errors
+                object_of(&report, "c.cable").fields.get("interface"),
+                Some(&Value::Ref(Ref::new("b.interface", interface.uid))),
+                "the cable names the uid the interface's resolved key derives"
             );
         }
     }
 
     #[test]
     fn import_refuses_a_key_ref_cycle_by_name() {
-        // two objects keyed on each other: neither uid can be derived, so the
-        // fixpoint settles nothing rather than looping forever, and both keep
-        // their backend ids. that inventory cannot validate, so import says which
-        // refs are stuck and why instead of writing it.
+        // two objects keyed on each other: neither uid can be derived first.
+        // that inventory cannot validate, so import says which ref is stuck
+        // and why instead of writing it.
         let schema = Schema {
             types: BTreeMap::from([
                 (
                     "a.node".to_string(),
-                    typed_type(&[("peer", ref_field("b.node"))], &[]),
+                    typed_type(&["peer"], &[("peer", ref_field("b.node"))]),
                 ),
                 (
                     "b.node".to_string(),
-                    typed_type(&[("peer", ref_field("a.node"))], &[]),
+                    typed_type(&["peer"], &[("peer", ref_field("a.node"))]),
                 ),
             ]),
         };
+        let observation = observation_with_ids(
+            &schema,
+            &[
+                ("a.node", 1, json!({ "peer": 2 })),
+                ("b.node", 2, json!({ "peer": 1 })),
+            ],
+        );
 
-        let mut observed = ObservedState::default();
-        observed
-            .insert(observed_object("a.node", "peer=2", json!({ "peer": 2 }), 1))
-            .unwrap();
-        observed
-            .insert(observed_object("b.node", "peer=1", json!({ "peer": 1 }), 2))
-            .unwrap();
-
-        let error = import_err(observed, &schema);
+        let error = import_err(observation, &schema);
         assert!(
-            error.contains("2 reference(s) could not be resolved"),
+            error.contains("1 reference(s) could not be resolved"),
             "{error}"
         );
-        for (field, target, id) in [
-            ("a.node.key.peer", "b.node", "2"),
-            ("b.node.key.peer", "a.node", "1"),
-        ] {
-            assert!(
-                error.contains(&format!(
-                    "{field} -> {target} {id}: the {target} it names was observed but never mapped to a uid"
-                )),
-                "{error}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_adapter_read_and_import_settle_the_same_uids() {
-        // the same rows through both callers: an adapter read resolving them,
-        // and import getting them from an adapter that left every ref a backend
-        // id. children come first so the fixpoint needs every round. net.a and
-        // net.b are keyed on each other, and device 6 on a site the read did not
-        // return.
-        let string_field = typed_field(FieldType::String);
-        let schema = Schema {
-            types: BTreeMap::from([
-                (
-                    "dcim.site".to_string(),
-                    typed_type(&[("slug", string_field.clone())], &[]),
-                ),
-                (
-                    "dcim.device".to_string(),
-                    typed_type(
-                        &[
-                            ("site", ref_field("dcim.site")),
-                            ("name", string_field.clone()),
-                        ],
-                        &[],
-                    ),
-                ),
-                (
-                    "dcim.interface".to_string(),
-                    typed_type(
-                        &[("device", ref_field("dcim.device")), ("name", string_field)],
-                        &[],
-                    ),
-                ),
-                (
-                    "net.a".to_string(),
-                    typed_type(&[("peer", ref_field("net.b"))], &[]),
-                ),
-                (
-                    "net.b".to_string(),
-                    typed_type(&[("peer", ref_field("net.a"))], &[]),
-                ),
-            ]),
-        };
-        let raw: Vec<crate::RawNode> = [
-            ("dcim.interface", 3, json!({ "device": 2, "name": "eth0" })),
-            ("dcim.device", 2, json!({ "site": 1, "name": "leaf01" })),
-            ("dcim.site", 1, json!({ "slug": "fra1" })),
-            ("net.a", 4, json!({ "peer": 5 })),
-            ("net.b", 5, json!({ "peer": 4 })),
-            ("dcim.interface", 7, json!({ "device": 6, "name": "eth0" })),
-            ("dcim.device", 6, json!({ "site": 9, "name": "leaf02" })),
-        ]
-        .into_iter()
-        .map(|(type_name, id, attrs)| crate::RawNode {
-            type_name: TypeName::new(type_name),
-            backend_id: BackendId::Int(id),
-            attrs: attrs_map(attrs),
-        })
-        .collect();
-
-        let mut read_index = StateMappings::default();
-        let read = crate::resolve_ref_keyed_identity(
-            &raw,
-            &schema,
-            &mut read_index,
-            |node, type_schema, mappings| normalize_attrs_refs(&node.attrs, type_schema, mappings),
-            |_, type_schema, attrs| build_key_from_schema(type_schema, attrs),
-        )
-        .unwrap();
-
-        let objects: Vec<ObservedObject> = raw
-            .iter()
-            .map(|node| ObservedObject {
-                type_name: node.type_name.clone(),
-                key: build_key_from_schema(&schema.types[node.type_name.as_str()], &node.attrs)
-                    .unwrap(),
-                attrs: node.attrs.clone(),
-                backend_id: Some(node.backend_id.clone()),
-            })
-            .collect();
-        let mut import_index = StateMappings::default();
-        bootstrap_mappings(&schema, &objects, &mut import_index).unwrap();
-
-        for (node, (object, observed)) in raw.iter().zip(objects.iter().zip(&read)) {
-            let label = format!("{} {}", node.type_name, node.backend_id);
-            assert_eq!(
-                import_index.uid_for(node.type_name.as_str(), &node.backend_id),
-                read_index.uid_for(node.type_name.as_str(), &node.backend_id),
-                "{label}: both callers learn the same uid"
-            );
-            let (key, attrs) = materialize(&schema, object, &import_index);
-            assert_eq!(
-                key, observed.key,
-                "{label}: both callers build the same key"
-            );
-            assert_eq!(
-                attrs, observed.attrs,
-                "{label}: both callers write the same refs"
-            );
-        }
-
-        let derived_uid = |type_name: &str, key: serde_json::Value| {
-            let attrs = attrs_map(key);
-            uid_v5(
-                type_name,
-                &key_string(&build_key_from_schema(&schema.types[type_name], &attrs).unwrap()),
-            )
-        };
-        let site = derived_uid("dcim.site", json!({ "slug": "fra1" }));
-        let device = derived_uid(
-            "dcim.device",
-            json!({ "site": site.to_string(), "name": "leaf01" }),
-        );
-        let interface = derived_uid(
-            "dcim.interface",
-            json!({ "device": device.to_string(), "name": "eth0" }),
-        );
-        for (type_name, id, uid) in [
-            ("dcim.site", 1, site),
-            ("dcim.device", 2, device),
-            ("dcim.interface", 3, interface),
-        ] {
-            assert_eq!(
-                read_index.uid_for(type_name, &BackendId::Int(id)),
-                Some(uid),
-                "{type_name} {id} derives from its resolved key"
-            );
-        }
-        let read_of = |id: u64| {
-            read.iter()
-                .find(|object| object.backend_id == Some(BackendId::Int(id)))
-                .unwrap()
-        };
-        for (id, peer) in [(4, 5), (5, 4)] {
-            let node = read_of(id);
-            assert_eq!(
-                read_index.uid_for(node.type_name.as_str(), &BackendId::Int(id)),
-                None,
-                "{} {id} is in a cycle and never settles",
-                node.type_name
-            );
-            assert_eq!(
-                node.key.get("peer"),
-                Some(&json!(peer)),
-                "{} {id} stays keyed on a backend id",
-                node.type_name
-            );
-        }
-        let leaf02 = read_index
-            .uid_for("dcim.device", &BackendId::Int(6))
-            .expect("no round can map site 9, so device 6 does not wait on it");
-        assert_eq!(
-            read_of(7).key.get("device"),
-            Some(&json!(leaf02.to_string())),
-            "the interface keyed on device 6 settles after it"
+        assert!(
+            error.contains(
+                "b.node.peer -> a.node 1: the a.node it names was read, but the two are keyed on each other, so neither derives a uid"
+            ),
+            "{error}"
         );
     }
 
@@ -1058,37 +571,16 @@ mod tests {
     fn import_reports_every_unresolved_ref_at_once() {
         // one message per import, not one failure per ref: a stale inventory
         // usually breaks in several places and the operator wants the whole list.
-        let string_field = typed_field(FieldType::String);
-        let schema = Schema {
-            types: BTreeMap::from([
-                (
-                    "b.interface".to_string(),
-                    typed_type(&[("name", string_field.clone())], &[]),
-                ),
-                (
-                    "c.cable".to_string(),
-                    typed_type(
-                        &[("name", string_field)],
-                        &[("interface", ref_field("b.interface"))],
-                    ),
-                ),
-            ]),
-        };
+        let schema = cable_schema(interface_ref());
+        let observation = observation_of(
+            &schema,
+            &[
+                ("c.cable", json!({ "name": "c1", "interface": 98 })),
+                ("c.cable", json!({ "name": "c2", "interface": 99 })),
+            ],
+        );
 
-        let observed = observed_of(&[
-            (
-                "c.cable",
-                "name=c1",
-                json!({ "name": "c1", "interface": 98 }),
-            ),
-            (
-                "c.cable",
-                "name=c2",
-                json!({ "name": "c2", "interface": 99 }),
-            ),
-        ]);
-
-        let error = import_err(observed, &schema);
+        let error = import_err(observation, &schema);
         assert!(
             error.contains("2 reference(s) could not be resolved"),
             "{error}"
@@ -1097,31 +589,38 @@ mod tests {
         assert!(error.contains("-> b.interface 99"), "{error}");
     }
 
-    /// import one `c.cable` whose `interface` field carries the given type and
-    /// value, against a schema declaring a `b.interface` nothing observes.
-    fn unresolved_in(field_type: FieldType, value: serde_json::Value) -> String {
-        let string_field = typed_field(FieldType::String);
-        let schema = Schema {
+    /// a `c.cable` whose `interface` field has the given type, beside a
+    /// `b.interface` type.
+    fn cable_schema(interface: FieldType) -> Schema {
+        Schema {
             types: BTreeMap::from([
                 (
                     "b.interface".to_string(),
-                    typed_type(&[("name", string_field.clone())], &[]),
+                    typed_type(&["name"], &[("name", string_field())]),
                 ),
                 (
                     "c.cable".to_string(),
                     typed_type(
-                        &[("name", string_field)],
-                        &[("interface", typed_field(field_type))],
+                        &["name"],
+                        &[
+                            ("name", string_field()),
+                            ("interface", field(interface, true)),
+                        ],
                     ),
                 ),
             ]),
-        };
-        let observed = observed_of(&[(
-            "c.cable",
-            "name=c1",
-            json!({ "name": "c1", "interface": value }),
-        )]);
-        import_err(observed, &schema)
+        }
+    }
+
+    /// import one `c.cable` whose `interface` field carries the given type and
+    /// value, with no `b.interface` read.
+    fn unresolved_in(field_type: FieldType, value: serde_json::Value) -> String {
+        let schema = cable_schema(field_type);
+        let observation = observation_of(
+            &schema,
+            &[("c.cable", json!({ "name": "c1", "interface": value }))],
+        );
+        import_err(observation, &schema)
     }
 
     fn interface_ref() -> FieldType {
@@ -1132,10 +631,10 @@ mod tests {
 
     #[test]
     fn import_refuses_a_ref_to_an_object_outside_the_observation() {
-        // an attr ref whose target the observation never returned keeps its
-        // backend id, which validation would report as `expected uuid, got
-        // number`; import knows it is a missing object. every ref-bearing field
-        // type reports every element, labelled with the field that holds it.
+        // a ref whose target the read never returned has no uid, which
+        // validation would report as `expected uuid, got number`; import knows
+        // it is a missing object. every ref-bearing field type reports every
+        // element, labelled with the field that holds it.
         let list_ref = FieldType::ListRef {
             target: "b.interface".to_string(),
         };
@@ -1149,7 +648,10 @@ mod tests {
             (
                 interface_ref(),
                 json!(99),
-                &["c.cable.interface -> b.interface 99: no b.interface with that backend id was observed"],
+                &[
+                    "c.cable.interface -> b.interface 99: state binds no b.interface to that backend id and the read did not return one, so there is no uid to point at",
+                    "import reads only the types the schema in `-f` declares",
+                ],
             ),
             (
                 list_ref,
@@ -1180,79 +682,28 @@ mod tests {
     }
 
     #[test]
-    fn import_refuses_a_key_ref_the_adapter_reported_only_in_the_key() {
-        // the external protocol carries `key` and `attrs` independently, and only
-        // `attrs` is normalized, so a ref-typed key field absent from `attrs`
-        // reaches the inventory as read even though its target has a uid.
-        let schema = Schema {
-            types: BTreeMap::from([
-                (
-                    "a.device".to_string(),
-                    typed_type(&[("name", typed_field(FieldType::String))], &[]),
-                ),
-                (
-                    "b.iface".to_string(),
-                    typed_type(
-                        &[
-                            ("device", ref_field("a.device")),
-                            ("name", typed_field(FieldType::String)),
-                        ],
-                        &[],
-                    ),
-                ),
-            ]),
-        };
-
-        let mut observed = ObservedState::default();
-        observed
-            .insert(observed_object(
-                "a.device",
-                "name=leaf01",
-                json!({ "name": "leaf01" }),
-                1,
-            ))
-            .unwrap();
-        observed
-            .insert(crate::ObservedObject {
-                type_name: TypeName::new("b.iface"),
-                key: Key::from(BTreeMap::from([
-                    ("device".to_string(), json!(1)),
-                    ("name".to_string(), json!("eth0")),
-                ])),
-                attrs: attrs_map(json!({ "name": "eth0" })),
-                backend_id: Some(BackendId::Int(2)),
-            })
-            .unwrap();
-
-        let device_uid = uid_v5("a.device", &key_string(&key_str("name=leaf01")));
-        let error = import_err(observed, &schema);
-        assert!(
-            error.contains(&format!(
-                "b.iface.key.device -> a.device 1: the a.device it names is {device_uid}"
-            )),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn import_drops_undeclared_attrs() {
+    fn import_drops_undeclared_fields() {
         // `last_updated` is server-computed and not in the schema; `label` is declared.
-        let observed = observed_of(&[(
-            "dcim.cable",
-            "cable=c1",
-            json!({ "label": "uplink", "last_updated": "2026-06-09T00:00:00Z" }),
-        )]);
         let schema = schema_of(&[("dcim.cable", &["cable"], &["label"])]);
-        let report = import(observed, &schema);
-
-        let object = &report.inventory.objects[0];
-        assert!(object.attrs.contains_key("label"), "declared attr is kept");
-        assert!(
-            !object.attrs.contains_key("last_updated"),
-            "undeclared attr is dropped"
+        let observation = observation_of(
+            &schema,
+            &[(
+                "dcim.cable",
+                json!({ "cable": "c1", "label": "uplink", "last_updated": "2026-06-09T00:00:00Z" }),
+            )],
         );
-        // key fields are never projected away.
-        assert_eq!(object.key, key_str("cable=c1"));
+        let report = import(observation, &schema);
+
+        let object = &report.nodes()[0];
+        assert!(
+            object.fields.contains_key("label"),
+            "declared field is kept"
+        );
+        assert!(
+            !object.fields.contains_key("last_updated"),
+            "undeclared field is dropped"
+        );
+        assert_eq!(object.fields.get("cable"), Some(&Value::str("c1")));
     }
 
     #[test]
@@ -1261,14 +712,13 @@ mod tests {
         // `validate` can only call it `unknown type`, which reads as the schema
         // in `-f` missing an entry. import asks for the schema's types and
         // nothing else, so it names the list it asked for instead.
-        let observed = observed_of(&[(
-            "custom.thing",
-            "id=x1",
-            json!({ "anything": "goes", "count": 7 }),
-        )]);
         let schema = schema_of(&[("dcim.cable", &["cable"], &["label"])]);
+        let observation = observation_of(
+            &schema,
+            &[("custom.thing", json!({ "anything": "goes", "count": 7 }))],
+        );
 
-        let error = import_err(observed, &schema);
+        let error = import_err(observation, &schema);
         assert!(error.contains("- custom.thing: 1 object(s)"), "{error}");
         assert!(error.contains("import asked for dcim.cable"), "{error}");
     }
@@ -1278,10 +728,11 @@ mod tests {
         // the cli asks for `schema.types.keys()`, so an empty schema empties both
         // branches of the request. naming the list would render as nothing and
         // point away from the `-f`, which is the cause in this one case.
-        let observed = observed_of(&[("custom.thing", "id=x1", json!({ "anything": "goes" }))]);
         let schema = schema_of(&[]);
+        let observation =
+            observation_of(&schema, &[("custom.thing", json!({ "anything": "goes" }))]);
 
-        let error = import_err(observed, &schema);
+        let error = import_err(observation, &schema);
         assert!(error.contains("- custom.thing: 1 object(s)"), "{error}");
         assert!(
             error.contains("the schema in `-f` declares no types, so import asked for nothing"),
@@ -1291,91 +742,115 @@ mod tests {
     }
 
     #[test]
-    fn import_refuses_a_ref_to_an_undeclared_type_as_undeclared_not_as_a_cycle() {
-        // red-green for the classifier: a ref to an object whose type the schema
-        // omits looks observed-but-unmapped, and used to be reported as a cycle
-        // that does not exist. the undeclared type is the real cause.
-        let string_field = typed_field(FieldType::String);
+    fn import_refuses_a_ref_to_an_undeclared_type_as_undeclared() {
+        // a ref to an object whose type the schema omits resolves, since the
+        // read returned its target; the undeclared type is what is refused.
         let schema = Schema {
             types: BTreeMap::from([(
                 "c.cable".to_string(),
                 typed_type(
-                    &[("name", string_field)],
-                    &[("interface", ref_field("b.interface"))],
+                    &["name"],
+                    &[
+                        ("name", string_field()),
+                        ("interface", ref_field("b.interface")),
+                    ],
                 ),
             )]),
         };
+        let observation = observation_of(
+            &schema,
+            &[
+                ("c.cable", json!({ "name": "c1", "interface": 2 })),
+                ("b.interface", json!({ "name": "eth0" })),
+            ],
+        );
 
-        let observed = observed_of(&[
-            (
-                "c.cable",
-                "name=c1",
-                json!({ "name": "c1", "interface": 2 }),
-            ),
-            ("b.interface", "name=eth0", json!({ "name": "eth0" })),
-        ]);
-
-        let error = import_err(observed, &schema);
+        let error = import_err(observation, &schema);
         assert!(error.contains("- b.interface: 1 object(s)"), "{error}");
-        assert!(!error.contains("reference cycle"), "{error}");
+        assert!(!error.contains("could not be resolved"), "{error}");
     }
 
     #[test]
-    fn import_warns_once_per_type_naming_its_dropped_attrs() {
-        let observed = observed_of(&[
-            (
-                "dcim.cable",
-                "cable=c1",
-                json!({ "label": "uplink", "last_updated": "t" }),
-            ),
-            (
-                "dcim.cable",
-                "cable=c2",
-                json!({ "label": "downlink", "last_updated": "t", "created": "t" }),
-            ),
-            (
-                "dcim.site",
-                "site=s1",
-                json!({ "name": "hq", "last_updated": "t" }),
-            ),
-        ]);
+    fn import_refuses_a_key_two_backend_objects_hold() {
+        let schema = schema_of(&[("dcim.site", &["slug"], &[])]);
+        let observation = observation_of(
+            &schema,
+            &[
+                ("dcim.site", json!({ "slug": "fra1" })),
+                ("dcim.site", json!({ "slug": "fra1" })),
+            ],
+        );
+
+        let error = import_err(observation, &schema);
+        assert!(
+            error.contains("1 key(s) name more than one backend object"),
+            "{error}"
+        );
+        assert!(
+            error.contains(r#"- dcim.site {"slug":"fra1"}: backend ids 1, 2"#),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn import_warns_once_per_type_naming_its_dropped_fields() {
         let schema = schema_of(&[
             ("dcim.cable", &["cable"], &["label"]),
             ("dcim.site", &["site"], &["name"]),
         ]);
+        let observation = observation_of(
+            &schema,
+            &[
+                (
+                    "dcim.cable",
+                    json!({ "cable": "c1", "label": "uplink", "last_updated": "t" }),
+                ),
+                (
+                    "dcim.cable",
+                    json!({ "cable": "c2", "label": "downlink", "last_updated": "t", "created": "t" }),
+                ),
+                (
+                    "dcim.site",
+                    json!({ "site": "s1", "name": "hq", "last_updated": "t" }),
+                ),
+            ],
+        );
 
         let _guard = IMPORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (report, logged) =
-            crate::test_log::capture(|| import_unlocked(&MockAdapter { observed }, &schema));
+            crate::test_log::capture(|| import_unlocked(&MockAdapter { observation }, &schema));
 
-        assert_eq!(report.inventory.objects.len(), 3);
+        assert_eq!(report.nodes().len(), 3);
         // one line per type, each field named once however many objects carry it.
         assert_eq!(
-            logged.matches("dropped undeclared attrs from").count(),
+            logged.matches("dropped undeclared fields from").count(),
             2,
             "{logged}"
         );
         assert!(
             logged.contains(
-                "import: dropped undeclared attrs from dcim.cable: created, last_updated\n"
+                "import: dropped undeclared fields from dcim.cable: created, last_updated\n"
             ),
             "{logged}"
         );
         assert!(
-            logged.contains("import: dropped undeclared attrs from dcim.site: last_updated\n"),
+            logged.contains("import: dropped undeclared fields from dcim.site: last_updated\n"),
             "{logged}"
         );
     }
 
     #[test]
-    fn import_warns_nothing_when_all_attrs_are_declared() {
-        let observed = observed_of(&[("dcim.cable", "cable=c1", json!({ "label": "uplink" }))]);
+    fn import_warns_nothing_when_all_fields_are_declared() {
         let schema = schema_of(&[("dcim.cable", &["cable"], &["label"])]);
+        let observation = observation_of(
+            &schema,
+            &[("dcim.cable", json!({ "cable": "c1", "label": "uplink" }))],
+        );
 
         let _guard = IMPORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_report, logged) =
-            crate::test_log::capture(|| import_unlocked(&MockAdapter { observed }, &schema));
+            crate::test_log::capture(|| import_unlocked(&MockAdapter { observation }, &schema));
 
-        assert!(!logged.contains("undeclared attr"), "{logged}");
+        assert!(!logged.contains("undeclared field"), "{logged}");
     }
 }

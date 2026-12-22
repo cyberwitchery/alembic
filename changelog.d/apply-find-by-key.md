@@ -1,0 +1,1 @@
+- apply: on netbox and nautobot a delete of an object with no backend id whose key finds nothing is done with a warning instead of failing the apply; on a generic backend an update with no backend id finds its object by key instead of failing

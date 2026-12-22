@@ -1,0 +1,1 @@
+- **breaking** `alembic-adapter-sdk`: the new `lift` brings a read into uid space by the rule `plan` uses, for an adapter that lays ops over what it read, and `StateData::by_backend_id` indexes state for it; `StateMappings` is gone

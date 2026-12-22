@@ -31,11 +31,12 @@ give: `plan` and `import` name every schema-declared type explicitly, so a schem
 declaring one of peeringdb's other object types fails there rather than observing it as
 absent.
 
-## attrs and keys
+## fields and keys
 
-- the upstream record is serialized whole into attrs, so a field peeringdb returns is
-  an attr whether the schema declares it or not.
-- the key is built from the schema's declared key fields, so the schema you write
+- the upstream record is serialized whole into the object's fields, so a field peeringdb
+  returns is read whether the schema declares it or not. `plan` ignores an undeclared
+  one and `import` drops it with a warning.
+- the key is the schema's declared key fields, so the schema you write
   decides object identity. a key field missing from the record is an error.
 - `backend_id` is peeringdb's own integer id.
 

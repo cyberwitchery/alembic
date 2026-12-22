@@ -9,7 +9,7 @@ use std::process::Command;
 use support::bin_path;
 use tempfile::tempdir;
 
-/// an inventory declaring `dcim.site`, with `attrs` extended by `extra`.
+/// an inventory declaring `dcim.site`, with `fields` extended by `extra`.
 fn fixture(dir: &Path, extra: &str) -> std::path::PathBuf {
     let path = dir.join("inventory.yaml");
     std::fs::write(
@@ -18,18 +18,17 @@ fn fixture(dir: &Path, extra: &str) -> std::path::PathBuf {
             r#"schema:
   types:
     dcim.site:
-      key:
+      key: [site]
+      fields:
         site:
           type: slug
-      fields:
         name:
           type: string
 objects:
   - uid: "00000000-0000-0000-0000-000000000001"
     type: dcim.site
-    key:
+    fields:
       site: "fra1"
-    attrs:
       name: "FRA1"
 {extra}"#
         ),
@@ -67,7 +66,7 @@ fn validate_output_leaves_the_human_report_untouched() {
         "a failing inventory must exit non-zero"
     );
     assert!(
-        bare_stderr.contains("extra attr field dcim.site.bogus"),
+        bare_stderr.contains("extra field dcim.site.bogus"),
         "stderr:\n{bare_stderr}"
     );
     assert_eq!(

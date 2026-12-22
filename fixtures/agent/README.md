@@ -19,7 +19,7 @@ what the skill claims and why these check it.
   | --- | --- |
   | `renamed.yaml` | the site's key renamed, its uid carried |
   | `recomputed-uid.yaml` | the same rename with the uid recomputed |
-  | `description-absent.yaml` | `description` removed from `attrs` |
+  | `description-absent.yaml` | `description` removed from `fields` |
   | `description-null.yaml` | `description` set to `null` |
   | `device-removed.yaml` | the device no longer declared |
   | `ref-by-backend-id.yaml` | the device's ref holding a backend id |

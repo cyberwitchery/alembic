@@ -12,9 +12,9 @@ use tempfile::tempdir;
 
 /// two unmanaged ghosts sharing a key, plus the managed fra1.
 const OBSERVED_WITH_GHOSTS: &str = r#"[
- {"type_name":"dcim.site","key":{"slug":"fra1"},"attrs":{"name":"Frankfurt","slug":"fra1"},"backend_id":7},
- {"type_name":"dcim.site","key":{"slug":"dup"},"attrs":{"name":"Ghost A","slug":"dup"},"backend_id":8},
- {"type_name":"dcim.site","key":{"slug":"dup"},"attrs":{"name":"Ghost B","slug":"dup"},"backend_id":9}
+ {"type":"dcim.site","backend_id":7,"fields":{"name":{"str":"Frankfurt"},"slug":{"str":"fra1"}}},
+ {"type":"dcim.site","backend_id":8,"fields":{"name":{"str":"Ghost A"},"slug":{"str":"dup"}}},
+ {"type":"dcim.site","backend_id":9,"fields":{"name":{"str":"Ghost B"},"slug":{"str":"dup"}}}
 ]"#;
 
 fn setup(dir: &Path, observed: &str) -> std::path::PathBuf {

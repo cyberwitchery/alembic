@@ -3,7 +3,7 @@
 use crate::state::StateStore;
 use crate::types::{Backend, Plan};
 use alembic_adapter_sdk::{FieldChange, Op, StateData};
-use alembic_core::{key_string, Inventory, Object, TypeName, Uid};
+use alembic_core::{Node, TypeName, Uid};
 use anyhow::Result;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -42,12 +42,7 @@ pub async fn guard_stale_plan(backend: &Backend, plan: &Plan, state: &StateStore
     if planned.is_empty() {
         return Ok(());
     }
-    let objects: Vec<Object> = planned.values().map(|&object| object.clone()).collect();
-    let inventory = Inventory {
-        schema: plan.schema.clone(),
-        scope: None,
-        objects,
-    };
+    let desired: Vec<Node> = planned.values().map(|&node| node.clone()).collect();
     let mut scratch = StateStore::new(
         None,
         StateData {
@@ -57,14 +52,20 @@ pub async fn guard_stale_plan(backend: &Backend, plan: &Plan, state: &StateStore
     // adopt by key only if the plan did. bound objects re-diff either way.
     // a plan without the field predates it and adopted.
     let adopt_by_key = plan.adopt_by_key.unwrap_or(true);
-    let (observed, bootstrap) =
-        crate::pipeline::observe_validated(observer, &inventory, &mut scratch, false, adopt_by_key)
-            .await?;
+    let (observed, bootstrap) = crate::pipeline::observe(
+        observer,
+        &plan.schema,
+        &desired,
+        &mut scratch,
+        false,
+        adopt_by_key,
+    )
+    .await?;
     let now = crate::planner::plan_with_bootstrap(
-        &inventory.objects,
+        &desired,
         &observed,
         &scratch,
-        &inventory.schema,
+        &plan.schema,
         None,
         false,
         adopt_by_key,
@@ -85,7 +86,7 @@ pub async fn guard_stale_plan(backend: &Backend, plan: &Plan, state: &StateStore
 
 /// the object each create or update writes, by uid and type. a uid created and
 /// then updated (a deferred ref) writes the update's, which carries every field.
-fn planned_objects(ops: &[Op]) -> BTreeMap<(Uid, TypeName), &Object> {
+fn planned_objects(ops: &[Op]) -> BTreeMap<(Uid, TypeName), &Node> {
     let mut objects = BTreeMap::new();
     for op in ops {
         match op {
@@ -132,7 +133,7 @@ fn moved(needed: &Op, planned: &[Op]) -> Option<String> {
             Some(_) => None,
             None => Some(format!(
                 "{type_name} {} no longer exists on the backend",
-                key_string(&desired.key)
+                desired.key()
             )),
         },
         Op::Update {
@@ -142,7 +143,7 @@ fn moved(needed: &Op, planned: &[Op]) -> Option<String> {
             backend_id,
             ..
         } => {
-            let object = format!("{type_name} {}", key_string(&desired.key));
+            let object = format!("{type_name} {}", desired.key());
             let Some((planned_changes, planned_id)) = update else {
                 return Some(match create {
                     Some(_) => format!("{object} did not exist when planned and now does"),

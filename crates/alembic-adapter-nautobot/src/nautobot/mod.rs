@@ -4,7 +4,6 @@ mod client;
 mod mapping;
 mod ops;
 mod registry;
-mod state;
 
 use anyhow::Result;
 use std::sync::Arc;
@@ -28,10 +27,12 @@ impl NautobotAdapter {
 mod tests {
     use super::NautobotAdapter;
     use alembic_adapter_sdk::{BackendId, FieldChange, Op};
+    use alembic_core::authored::{Inventory, Object};
     use alembic_core::{
-        FieldSchema, FieldType, JsonMap, Key, Object, Schema, TypeName, TypeSchema, Uid,
+        FieldSchema, FieldType, Fields, JsonMap, Key, Node, Ref, Schema, Tree, TypeName,
+        TypeSchema, Uid, Value,
     };
-    use alembic_engine::{Emitter, Observer, StateStore};
+    use alembic_engine::{lift, Emitter, Observer, StateStore};
     use httpmock::Method::{DELETE, GET, PATCH, POST};
     use httpmock::MockServer;
     use serde_json::json;
@@ -43,7 +44,7 @@ mod tests {
         Uuid::from_u128(value)
     }
 
-    // an optional string field; key fields reuse this shape.
+    // an optional field.
     fn field(field_type: FieldType) -> FieldSchema {
         FieldSchema {
             r#type: field_type,
@@ -55,6 +56,15 @@ mod tests {
         }
     }
 
+    // the `name` every type here is keyed on.
+    fn name_field() -> FieldSchema {
+        FieldSchema {
+            required: true,
+            nullable: false,
+            ..field(FieldType::String)
+        }
+    }
+
     fn attrs(value: serde_json::Value) -> JsonMap {
         let serde_json::Value::Object(map) = value else {
             panic!("attrs must be a json object");
@@ -62,8 +72,22 @@ mod tests {
         map.into_iter().collect::<BTreeMap<_, _>>().into()
     }
 
-    fn key(field: &str, value: serde_json::Value) -> Key {
-        Key::from(BTreeMap::from([(field.to_string(), value)]))
+    fn key(field: &str, value: &str) -> Key {
+        Key::from(Fields::from([(field.to_string(), Value::str(value))]))
+    }
+
+    // the `dcim.site` node `schema` makes of `fields`.
+    fn site(schema: &Schema, fields: serde_json::Value) -> Node {
+        let inventory = Inventory {
+            schema: schema.clone(),
+            scope: None,
+            objects: vec![Object::new(
+                uid(1),
+                TypeName::new("dcim.site"),
+                attrs(fields),
+            )],
+        };
+        Tree::join(inventory).unwrap().nodes()[0].clone()
     }
 
     fn page(results: serde_json::Value) -> serde_json::Value {
@@ -81,9 +105,9 @@ mod tests {
             types: BTreeMap::from([(
                 "dcim.site".to_string(),
                 TypeSchema {
-                    key: BTreeMap::from([("name".to_string(), field(FieldType::String))]),
+                    key: vec!["name".to_string()],
                     fields: BTreeMap::from([
-                        ("name".to_string(), field(FieldType::String)),
+                        ("name".to_string(), name_field()),
                         ("slug".to_string(), field(FieldType::String)),
                     ]),
                 },
@@ -233,8 +257,11 @@ mod tests {
             pattern: Some(pattern.to_string()),
         };
         let type_schema = |pattern: &str| TypeSchema {
-            key: BTreeMap::from([("name".to_string(), field(FieldType::String))]),
-            fields: BTreeMap::from([("asset_tag".to_string(), asset_tag(pattern))]),
+            key: vec!["name".to_string()],
+            fields: BTreeMap::from([
+                ("name".to_string(), name_field()),
+                ("asset_tag".to_string(), asset_tag(pattern)),
+            ]),
         };
         Schema {
             types: BTreeMap::from([
@@ -871,18 +898,21 @@ mod tests {
             types: BTreeMap::from([(
                 "dcim.site".to_string(),
                 TypeSchema {
-                    key: BTreeMap::from([("name".to_string(), field(FieldType::String))]),
-                    fields: BTreeMap::from([(
-                        "asset_tag".to_string(),
-                        FieldSchema {
-                            r#type: FieldType::String,
-                            required,
-                            nullable: !required,
-                            description: description.map(str::to_string),
-                            format: None,
-                            pattern: pattern.map(str::to_string),
-                        },
-                    )]),
+                    key: vec!["name".to_string()],
+                    fields: BTreeMap::from([
+                        ("name".to_string(), name_field()),
+                        (
+                            "asset_tag".to_string(),
+                            FieldSchema {
+                                r#type: FieldType::String,
+                                required,
+                                nullable: !required,
+                                description: description.map(str::to_string),
+                                format: None,
+                                pattern: pattern.map(str::to_string),
+                            },
+                        ),
+                    ]),
                 },
             )]),
         }
@@ -915,13 +945,10 @@ mod tests {
         vec![Op::Create {
             uid: uid(1),
             type_name: TypeName::new("dcim.site"),
-            desired: Object::new(
-                uid(1),
-                TypeName::new("dcim.site"),
-                key("name", json!("FRA1")),
-                attrs(json!({ "name": "FRA1", "slug": "fra1", "tags": tags })),
-            )
-            .unwrap(),
+            desired: site(
+                &tagged_site_schema(),
+                json!({ "name": "FRA1", "slug": "fra1", "tags": tags }),
+            ),
         }]
     }
 
@@ -1060,22 +1087,148 @@ mod tests {
         });
 
         let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
+        let state = state(dir.path());
+        let observed = adapter
+            .read(&site_schema(), &[TypeName::new("dcim.site")], &state)
+            .await
+            .unwrap();
+
+        assert_eq!(observed.len(), 1);
+        let lifted = lift(&observed, &state).unwrap().identified().unwrap();
+        let object = lifted.objects().next().unwrap();
+        assert_eq!(object.node.type_name().as_str(), "dcim.site");
+        assert_eq!(object.node.key(), key("name", "FRA1"));
+        assert_eq!(object.node.fields.get("slug"), Some(&Value::str("fra1")));
+        // nautobot backend ids are uuid strings, not ints.
+        assert_eq!(
+            object.backend_id,
+            Some(BackendId::String(site_id.to_string()))
+        );
+    }
+
+    const ROUTER_01: &str = "aaaaaaaa-0000-0000-0000-000000000001";
+    const ROUTER_02: &str = "aaaaaaaa-0000-0000-0000-000000000002";
+
+    // `dcim.device` keyed on name, and `dcim.interface` keyed on its device and
+    // name.
+    fn interface_schema() -> Schema {
+        let device = FieldSchema {
+            r#type: FieldType::Ref {
+                target: "dcim.device".to_string(),
+            },
+            ..name_field()
+        };
+        Schema {
+            types: BTreeMap::from([
+                (
+                    "dcim.device".to_string(),
+                    TypeSchema {
+                        key: vec!["name".to_string()],
+                        fields: BTreeMap::from([("name".to_string(), name_field())]),
+                    },
+                ),
+                (
+                    "dcim.interface".to_string(),
+                    TypeSchema {
+                        key: vec!["device".to_string(), "name".to_string()],
+                        fields: BTreeMap::from([
+                            ("device".to_string(), device),
+                            ("name".to_string(), name_field()),
+                        ]),
+                    },
+                ),
+            ]),
+        }
+    }
+
+    // the brief nautobot nests where an object references `device`.
+    fn device_brief(server: &MockServer, device: &str) -> serde_json::Value {
+        json!({
+            "id": device,
+            "object_type": "dcim.device",
+            "url": format!("{}/api/dcim/devices/{device}/", server.base_url()),
+        })
+    }
+
+    // a nautobot serving both routers, and `interfaces` on them.
+    fn mock_devices_and_interfaces(server: &MockServer, interfaces: serde_json::Value) {
+        mock_routes(
+            server,
+            &[
+                ("dcim/devices/", "Device"),
+                ("dcim/interfaces/", "Interface"),
+            ],
+        );
+        let _content_types = server.mock(|when, then| {
+            when.method(GET).path("/api/extras/content-types/");
+            then.status(200).json_body(page(json!([
+                { "app_label": "dcim", "model": "device" },
+                { "app_label": "dcim", "model": "interface" }
+            ])));
+        });
+        let _devices = server.mock(|when, then| {
+            when.method(GET).path("/api/dcim/devices/");
+            then.status(200).json_body(page(json!([
+                { "id": ROUTER_01, "name": "router-01" },
+                { "id": ROUTER_02, "name": "router-02" }
+            ])));
+        });
+        let _interfaces = server.mock(|when, then| {
+            when.method(GET).path("/api/dcim/interfaces/");
+            then.status(200).json_body(page(interfaces));
+        });
+    }
+
+    // a brief's url names the type it is an object of, which wins over the
+    // target the schema declares; a url no route serves leaves the schema's.
+    #[tokio::test]
+    async fn a_brief_takes_its_target_from_its_url_ahead_of_the_schema() {
+        let server = MockServer::start();
+        let dir = tempdir().unwrap();
+        let foreign_id = "cccccccc-0000-0000-0000-000000000001";
+        let interfaces = json!([{
+            "id": "bbbbbbbb-0000-0000-0000-000000000003",
+            "device": device_brief(&server, ROUTER_01),
+            "name": "eth2",
+            "parent": device_brief(&server, ROUTER_02),
+            "bridge": {
+                "id": foreign_id,
+                "url": format!("{}/api/plugins/other/things/{foreign_id}/", server.base_url()),
+            },
+        }]);
+        mock_devices_and_interfaces(&server, interfaces);
+        let mut schema = interface_schema();
+        let fields = &mut schema.types.get_mut("dcim.interface").unwrap().fields;
+        for name in ["parent", "bridge"] {
+            fields.insert(
+                name.to_string(),
+                field(FieldType::Ref {
+                    target: "dcim.interface".to_string(),
+                }),
+            );
+        }
+
+        let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
         let observed = adapter
             .read(
-                &site_schema(),
-                &[TypeName::new("dcim.site")],
+                &schema,
+                &[TypeName::new("dcim.interface")],
                 &state(dir.path()),
             )
             .await
             .unwrap();
 
-        assert_eq!(observed.len(), 1);
-        let object = observed.objects().next().unwrap();
-        assert_eq!(object.attrs.get("name"), Some(&json!("FRA1")));
-        // nautobot backend ids are uuid strings, not ints.
+        let object = &observed.objects()[0];
+        let backend_ref = |target: &str, id: &str| {
+            Value::Ref(Ref::new(target, BackendId::String(id.to_string())))
+        };
         assert_eq!(
-            object.backend_id,
-            Some(BackendId::String(site_id.to_string()))
+            object.fields.get("parent"),
+            Some(&backend_ref("dcim.device", ROUTER_02))
+        );
+        assert_eq!(
+            object.fields.get("bridge"),
+            Some(&backend_ref("dcim.interface", foreign_id))
         );
     }
 
@@ -1128,6 +1281,7 @@ mod tests {
 
         let ids: std::collections::BTreeSet<BackendId> = observed
             .objects()
+            .iter()
             .filter_map(|object| object.backend_id.clone())
             .collect();
         assert_eq!(ids, (1..=5).map(|n| BackendId::String(id(n))).collect());
@@ -1157,8 +1311,8 @@ mod tests {
             types: BTreeMap::from([(
                 "dcim.locationtype".to_string(),
                 TypeSchema {
-                    key: BTreeMap::from([("name".to_string(), field(FieldType::String))]),
-                    fields: BTreeMap::from([("name".to_string(), field(FieldType::String))]),
+                    key: vec!["name".to_string()],
+                    fields: BTreeMap::from([("name".to_string(), name_field())]),
                 },
             )]),
         };
@@ -1173,8 +1327,9 @@ mod tests {
             .unwrap();
 
         assert_eq!(observed.len(), 1);
-        let object = observed.objects().next().unwrap();
-        assert_eq!(object.attrs.get("name"), Some(&json!("campus")));
+        let object = &observed.objects()[0];
+        assert_eq!(object.type_name().as_str(), "dcim.locationtype");
+        assert_eq!(object.fields.get("name"), Some(&Value::str("campus")));
     }
 
     /// without the schema there is no route to read from, and nothing to guess one.
@@ -1250,13 +1405,7 @@ mod tests {
         let ops = vec![Op::Create {
             uid: uid(1),
             type_name: TypeName::new("dcim.site"),
-            desired: Object::new(
-                uid(1),
-                TypeName::new("dcim.site"),
-                key("name", json!("FRA1")),
-                attrs(json!({ "name": "FRA1", "slug": "fra1" })),
-            )
-            .unwrap(),
+            desired: site(&site_schema(), json!({ "name": "FRA1", "slug": "fra1" })),
         }];
 
         let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
@@ -1275,8 +1424,8 @@ mod tests {
     #[tokio::test]
     async fn create_conflict_surfaces_lookup_failure() {
         // a create conflict whose recovery lookup itself fails (here the list
-        // returns 500) must surface the lookup failure, not mask it as the
-        // conflict, so the operator chases the real blocker.
+        // returns 500) fails with the lookup failure as its cause, beside the
+        // conflict it followed, so the operator chases the real blocker.
         let server = MockServer::start();
         let dir = tempdir().unwrap();
         mock_content_types(&server);
@@ -1294,13 +1443,7 @@ mod tests {
         let ops = vec![Op::Create {
             uid: uid(1),
             type_name: TypeName::new("dcim.site"),
-            desired: Object::new(
-                uid(1),
-                TypeName::new("dcim.site"),
-                key("name", json!("FRA1")),
-                attrs(json!({ "name": "FRA1", "slug": "fra1" })),
-            )
-            .unwrap(),
+            desired: site(&site_schema(), json!({ "name": "FRA1", "slug": "fra1" })),
         }];
 
         let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
@@ -1310,12 +1453,13 @@ mod tests {
             .unwrap_err();
         let chain = format!("{err:#}");
         assert!(
-            chain.contains("500"),
-            "expected the lookup (list) failure to surface, got: {chain}"
+            err.root_cause().to_string().contains("500"),
+            "expected the lookup (list) failure as the cause, got: {chain}"
         );
         assert!(
-            !chain.contains("already exists"),
-            "the conflict must not mask the lookup failure, got: {chain}"
+            err.to_string()
+                .starts_with("look up the existing dcim.site after its create failed: "),
+            "the failure is the lookup's, got: {chain}"
         );
     }
 
@@ -1341,13 +1485,7 @@ mod tests {
         let ops = vec![Op::Create {
             uid: uid(1),
             type_name: TypeName::new("dcim.site"),
-            desired: Object::new(
-                uid(1),
-                TypeName::new("dcim.site"),
-                key("name", json!("FRA1")),
-                attrs(json!({ "name": "FRA1", "slug": "fra1" })),
-            )
-            .unwrap(),
+            desired: site(&site_schema(), json!({ "name": "FRA1", "slug": "fra1" })),
         }];
 
         let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
@@ -1394,13 +1532,7 @@ mod tests {
         let ops = vec![Op::Create {
             uid: uid(1),
             type_name: TypeName::new("dcim.site"),
-            desired: Object::new(
-                uid(1),
-                TypeName::new("dcim.site"),
-                key("name", json!("FRA1")),
-                attrs(json!({ "name": "FRA1", "slug": "fra1" })),
-            )
-            .unwrap(),
+            desired: site(&site_schema(), json!({ "name": "FRA1", "slug": "fra1" })),
         }];
 
         let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
@@ -1435,17 +1567,11 @@ mod tests {
             uid: uid(1),
             type_name: TypeName::new("dcim.site"),
             backend_id: Some(BackendId::String(site_id.to_string())),
-            desired: Object::new(
-                uid(1),
-                TypeName::new("dcim.site"),
-                key("name", json!("FRA1-Updated")),
-                attrs(json!({ "name": "FRA1-Updated" })),
-            )
-            .unwrap(),
+            desired: site(&site_schema(), json!({ "name": "FRA1-Updated" })),
             changes: vec![FieldChange {
                 field: "name".to_string(),
-                from: json!("FRA1"),
-                to: json!("FRA1-Updated"),
+                from: Value::str("FRA1"),
+                to: Value::str("FRA1-Updated"),
             }],
         }];
 
@@ -1475,7 +1601,7 @@ mod tests {
         let ops = vec![Op::Delete {
             uid: uid(1),
             type_name: TypeName::new("dcim.site"),
-            key: key("name", json!("FRA1")),
+            key: key("name", "FRA1"),
             backend_id: Some(BackendId::String(site_id.to_string())),
             refs: Default::default(),
         }];
@@ -1509,7 +1635,7 @@ mod tests {
         let ops = vec![Op::Delete {
             uid: uid(1),
             type_name: TypeName::new("dcim.site"),
-            key: key("name", json!("FRA1")),
+            key: key("name", "FRA1"),
             backend_id: Some(BackendId::String(site_id.to_string())),
             refs: Default::default(),
         }];
@@ -1547,7 +1673,7 @@ mod tests {
         let ops = vec![Op::Delete {
             uid: uid(1),
             type_name: TypeName::new("dcim.site"),
-            key: key("name", json!("FRA1")),
+            key: key("name", "FRA1"),
             backend_id: None,
             refs: Default::default(),
         }];
@@ -1587,13 +1713,7 @@ mod tests {
                 .json_body(json!({ "id": site_id, "name": "FRA1" }));
         });
 
-        let desired = Object::new(
-            uid(1),
-            TypeName::new("dcim.site"),
-            key("name", json!("FRA1")),
-            attrs(json!({ "name": "FRA1", "slug": "fra1" })),
-        )
-        .unwrap();
+        let desired = site(&site_schema(), json!({ "name": "FRA1", "slug": "fra1" }));
         let ops = vec![
             Op::Create {
                 uid: uid(1),
@@ -1661,8 +1781,11 @@ mod tests {
             types: BTreeMap::from([(
                 "dcim.site".to_string(),
                 TypeSchema {
-                    key: BTreeMap::from([("name".to_string(), field(FieldType::String))]),
-                    fields: BTreeMap::from([("assetTag".to_string(), field(FieldType::String))]),
+                    key: vec!["name".to_string()],
+                    fields: BTreeMap::from([
+                        ("name".to_string(), name_field()),
+                        ("assetTag".to_string(), field(FieldType::String)),
+                    ]),
                 },
             )]),
         };
@@ -1757,16 +1880,7 @@ mod tests {
 
         let values = vec!["core".to_string(), "agg".to_string(), "edge".to_string()];
         let mut schema = site_schema();
-        let site = schema.types.get_mut("dcim.site").unwrap();
-        // the shared `field()` helper is nullable; a key field may not be, and
-        // its `fields:` twin must carry the same schema.
-        let name_key = site.key.get_mut("name").unwrap();
-        name_key.nullable = false;
-        name_key.required = true;
-        let name_field = site.fields.get_mut("name").unwrap();
-        name_field.nullable = false;
-        name_field.required = true;
-        let fields = &mut site.fields;
+        let fields = &mut schema.types.get_mut("dcim.site").unwrap().fields;
         fields.insert(
             "tier".to_string(),
             field(FieldType::Enum {
@@ -1781,29 +1895,23 @@ mod tests {
         );
 
         let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
+        let state = state(dir.path());
         let observed = adapter
-            .read(&schema, &[TypeName::new("dcim.site")], &state(dir.path()))
+            .read(&schema, &[TypeName::new("dcim.site")], &state)
             .await
             .unwrap();
 
-        let object = observed.objects().next().unwrap();
-        assert_eq!(object.attrs.get("tier"), Some(&json!("core")));
-        assert_eq!(object.attrs.get("roles"), Some(&json!(["core", "edge"])));
+        let lifted = lift(&observed, &state).unwrap().identified().unwrap();
+        let object = lifted.objects().next().unwrap();
+        let fields = &object.node.fields;
+        assert_eq!(fields.get("tier"), Some(&Value::str("core")));
+        assert_eq!(
+            fields.get("roles"),
+            Some(&Value::List(vec![Value::str("core"), Value::str("edge")]))
+        );
 
         // and core accepts what came back against the schema that declared it.
-        let inventory = alembic_core::Inventory {
-            scope: None,
-            schema,
-            objects: vec![Object::new(
-                uid(1),
-                object.type_name.clone(),
-                object.key.clone(),
-                object.attrs.clone(),
-            )
-            .unwrap()],
-        };
-        let report = alembic_core::validate_inventory(&inventory);
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        Tree::of(schema, vec![object.node.clone()]).unwrap();
     }
 
     #[tokio::test]
@@ -1827,8 +1935,11 @@ mod tests {
             types: BTreeMap::from([(
                 "dcim.site".to_string(),
                 TypeSchema {
-                    key: BTreeMap::from([("name".to_string(), field(FieldType::String))]),
-                    fields: BTreeMap::from([("asset_tag".to_string(), field(FieldType::String))]),
+                    key: vec!["name".to_string()],
+                    fields: BTreeMap::from([
+                        ("name".to_string(), name_field()),
+                        ("asset_tag".to_string(), field(FieldType::String)),
+                    ]),
                 },
             )]),
         };
@@ -2129,8 +2240,8 @@ mod tests {
             .await
             .unwrap();
 
-        let object = observed.objects().next().unwrap();
-        assert_eq!(object.attrs.get("tags"), Some(&json!(["fabric"])));
+        let tags_read = observed.objects()[0].fields.get("tags");
+        assert_eq!(tags_read.map(Value::to_json), Some(json!(["fabric"])));
         tags.assert_calls(1);
     }
 

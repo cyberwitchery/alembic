@@ -1,47 +1,34 @@
+use crate::lift::{lift, UnresolvedRef};
 use crate::pretty_printing::bullet_list;
 use crate::sort_ops_for_apply;
-use crate::types::{Backend, Effects, ObservedState, Observer, Plan, CANNOT_OBSERVE};
+use crate::types::{Backend, Effects, Observation, ObservedState, Observer, Plan, CANNOT_OBSERVE};
 use crate::StateStore;
 use alembic_adapter_sdk::{ApplyReport, Op, ProvisionReport, Tense};
-use alembic_core::{Inventory, TypeName, Uid};
+use alembic_core::{Node, Schema, TypeName, Uid};
 use anyhow::{anyhow, Result};
 use std::collections::BTreeSet;
 
 /// whether state has a backend binding for every declared object.
-fn every_declared_object_is_bound(inventory: &Inventory, state: &StateStore) -> bool {
-    inventory.objects.iter().all(|object| {
+fn every_declared_object_is_bound(desired: &[Node], state: &StateStore) -> bool {
+    desired.iter().all(|node| {
         state
-            .backend_id(object.type_name.clone(), object.uid)
+            .backend_id(node.type_name().clone(), node.uid)
             .is_some()
     })
 }
 
+/// read the backend and bring what it returned into uid space, adopting
+/// declared objects by key on the way when `adopt_by_key` is set.
 pub(crate) async fn observe(
     adapter: &(dyn Observer + '_),
-    inventory: &Inventory,
+    schema: &Schema,
+    desired: &[Node],
     state: &mut StateStore,
     detect_deletes: bool,
     adopt_by_key: bool,
 ) -> Result<(ObservedState, crate::types::BootstrapReport)> {
-    crate::report_to_result(crate::validate(inventory))?;
-    observe_validated(adapter, inventory, state, detect_deletes, adopt_by_key).await
-}
-
-/// [`observe`] for objects validated earlier, such as a plan's, whose refs may
-/// point at objects the plan does not carry.
-pub(crate) async fn observe_validated(
-    adapter: &(dyn Observer + '_),
-    inventory: &Inventory,
-    state: &mut StateStore,
-    detect_deletes: bool,
-    adopt_by_key: bool,
-) -> Result<(ObservedState, crate::types::BootstrapReport)> {
-    let mut types: BTreeSet<TypeName> = inventory
-        .objects
-        .iter()
-        .map(|o| o.type_name.clone())
-        .collect();
-    for type_name in inventory.schema.types.keys() {
+    let mut types: BTreeSet<TypeName> = desired.iter().map(|o| o.type_name().clone()).collect();
+    for type_name in schema.types.keys() {
         types.insert(TypeName::new(type_name));
     }
     let types_vec: Vec<_> = types.into_iter().collect();
@@ -49,53 +36,50 @@ pub(crate) async fn observe_validated(
     // Delete detection needs the full listing. Key adoption does too while any
     // declared object is unbound. Otherwise only bound objects affect the plan.
     let bound_is_enough =
-        !detect_deletes && (!adopt_by_key || every_declared_object_is_bound(inventory, state));
-    let observed = if bound_is_enough {
-        adapter
-            .read_bound(&inventory.schema, &types_vec, state)
-            .await?
+        !detect_deletes && (!adopt_by_key || every_declared_object_is_bound(desired, state));
+    let observation = if bound_is_enough {
+        adapter.read_bound(schema, &types_vec, state).await?
     } else {
-        adapter.read(&inventory.schema, &types_vec, state).await?
+        adapter.read(schema, &types_vec, state).await?
     };
-    guard_observation(&observed, &inventory.schema)?;
 
-    // refs to an object unbound at read time carry the uid its key derives.
-    // adoption binds declared uids, so point those refs at them, and adopt again
-    // while that re-keys objects: a ref-keyed child only matches its declared key
-    // once its parent's ref does.
-    let read_uids = crate::refs::read_uids(&observed, state);
-    let mut observed = observed;
+    // an object unbound at read time answers to the uid its key derives, and so
+    // does every ref to it. adoption binds declared uids, so lift again after
+    // each round that adopted: a ref-keyed child only matches its declared key
+    // once its parent's ref names the declared parent.
+    let (mut observed, mut unresolved) = identified(&observation, state)?;
     let mut bootstrap =
-        crate::bootstrap_state_from_observed(state, &inventory.objects, &observed, adopt_by_key)?;
-    loop {
-        let (rebound, keys_changed) =
-            crate::refs::rebind_adopted_refs(observed, &read_uids, &inventory.schema, state)?;
-        observed = rebound;
-        if !keys_changed {
-            break;
-        }
-        let more = crate::bootstrap_state_from_observed(
-            state,
-            &inventory.objects,
-            &observed,
-            adopt_by_key,
-        )?;
-        if more.adoptions.is_empty() {
-            break;
-        }
+        crate::bootstrap_state_from_observed(state, desired, &observed, adopt_by_key)?;
+    let mut adopted = !bootstrap.adoptions.is_empty();
+    let mut rebound = !bootstrap.is_empty();
+    while adopted {
+        (observed, unresolved) = identified(&observation, state)?;
+        let more = crate::bootstrap_state_from_observed(state, desired, &observed, adopt_by_key)?;
+        adopted = !more.adoptions.is_empty();
+        rebound = !more.is_empty();
         bootstrap.adoptions.extend(more.adoptions);
         bootstrap.superseded.extend(more.superseded);
+    }
+    // the last round adopted nothing, but settling a backend id two uids were
+    // bound to moves the uid it answers to.
+    if rebound {
+        (observed, unresolved) = identified(&observation, state)?;
+    }
+    // such a field equals no declared value, and the plan alone does not say why.
+    for entry in &unresolved {
+        tracing::warn!("plan: a reference the read returned has no uid, so its field differs from any declared value: {entry}");
     }
     Ok((observed, bootstrap))
 }
 
-/// refuse a read plan and apply cannot take: a ref-typed field holding a backend
-/// id. an [`ObservedState`] holds one object per type and backend id by
-/// construction; key ambiguity, refs to objects the read left out, and types or
-/// fields the schema does not declare are data. the conformance runner holds
-/// adapter reads to this too.
-pub fn guard_observation(observed: &ObservedState, schema: &alembic_core::Schema) -> Result<()> {
-    crate::refs::refuse_backend_id_refs(observed, schema)
+/// `observation` in uid space, with the refs outside a key that have no uid.
+fn identified(
+    observation: &Observation,
+    state: &StateStore,
+) -> Result<(ObservedState, Vec<UnresolvedRef>)> {
+    let lifted = lift(observation, state)?;
+    let unresolved = lifted.unresolved.clone();
+    Ok((lifted.identified()?, unresolved))
 }
 
 /// gate provisioning on the adapter's schema preview, for `apply`. `None` is the adapter reporting
@@ -243,7 +227,7 @@ fn guard_report_ops(report: &ApplyReport, ops: &[Op]) -> Result<()> {
 
 /// refuse a write that bound a create to an existing object of the same key when
 /// the plan does not adopt by key. the built-in writers are refused at that create
-/// (`AdoptionGate`); an external adapter runs its whole write first, so its report
+/// (`apply_journaled`); an external adapter runs its whole write first, so its report
 /// is checked here, before anything in it is bound.
 fn guard_key_adoption(report: &ApplyReport, ops: &[Op], adopt_by_key: bool) -> Result<()> {
     if adopt_by_key {
@@ -259,7 +243,7 @@ fn guard_key_adoption(report: &ApplyReport, ops: &[Op], adopt_by_key: bool) -> R
                 .iter()
                 .find_map(|op| match op {
                     Op::Create { uid, desired, .. } if *uid == applied.uid => {
-                        Some(alembic_core::key_string(&desired.key))
+                        Some(desired.key().to_string())
                     }
                     _ => None,
                 })
@@ -323,7 +307,7 @@ pub(crate) async fn apply(
         None
     };
 
-    let ordered = sort_ops_for_apply(&plan.ops, &plan.schema);
+    let ordered = sort_ops_for_apply(&plan.ops);
     // a plan without the field predates it and adopted.
     let adopt_by_key = plan.adopt_by_key.unwrap_or(true);
     state.set_adopt_by_key(adopt_by_key);

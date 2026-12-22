@@ -5,36 +5,35 @@
 schema:
   types:
     extras.status:
-      key:
+      key: [name]
+      fields:
         name: { type: string }
     dcim.location:
-      key:
-        name: { type: string }
+      key: [name]
       fields:
+        name: { type: string }
         status: { type: ref, target: extras.status }
     dcim.device:
-      key:
-        name: { type: slug }
+      key: [name]
       fields:
+        name: { type: slug }
         status: { type: ref, target: extras.status }
         role: { type: string }
         location: { type: ref, target: dcim.location }
 objects:
   - uid: 99999999-9999-9999-9999-999999999999
     type: extras.status
-    key:
+    fields:
       name: Active
   - uid: aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa
     type: dcim.location
-    key:
+    fields:
       name: "Frankfurt DC1"
-    attrs:
       status: 99999999-9999-9999-9999-999999999999
   - uid: bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb
     type: dcim.device
-    key:
+    fields:
       name: leaf01
-    attrs:
       status: 99999999-9999-9999-9999-999999999999
       role: leaf
       location: aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa

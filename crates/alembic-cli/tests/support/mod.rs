@@ -169,20 +169,19 @@ pub fn write_site_inventory(dir: &Path, type_name: &str, slug: &str) -> PathBuf 
             r#"schema:
   types:
     dcim.site:
-      key: {{slug: {{type: slug}}}}
+      key: [slug]
       fields:
         name: {{type: string}}
         slug: {{type: slug}}
     location.site:
-      key: {{slug: {{type: slug}}}}
+      key: [slug]
       fields:
         name: {{type: string}}
         slug: {{type: slug}}
 objects:
   - uid: "{SITE_UID}"
     type: {type_name}
-    key: {{slug: {slug}}}
-    attrs: {{name: Frankfurt, slug: {slug}}}
+    fields: {{name: Frankfurt, slug: {slug}}}
 "#
         ),
     )

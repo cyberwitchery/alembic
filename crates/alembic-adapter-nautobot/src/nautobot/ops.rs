@@ -3,18 +3,14 @@ use super::mapping::{
     describe_custom_field_update, merge_shared_field_properties, tags_from_value,
     validation_regex_for_schema, ExistingCustomField,
 };
-use super::registry::ObjectTypeRegistry;
-use super::state::{resolved_from_state, state_mappings};
+use super::registry::{ObjectTypeInfo, ObjectTypeRegistry};
 use super::NautobotAdapter;
-use alembic_adapter_sdk::apply_retry::{is_missing_ref_error, RetryApplyDriver};
-use alembic_adapter_sdk::{AppliedOp, ApplyReport, BackendId, Op, ProvisionReport};
+use alembic_adapter_sdk::{ApplyReport, BackendId, Created, Op, ProvisionReport, Writer};
 use alembic_core::{
-    key_string, FieldSchema, FieldType, JsonMap, Key, Schema, TypeName, TypeSchema, Uid,
+    FieldSchema, FieldType, Fields, JsonMap, Key, Observed, Ref, Schema, Type, TypeName, TypeSchema,
 };
 use alembic_engine::{
-    apply_journaled, build_key_from_schema, describe_missing_refs, query_filters_from_key,
-    resolve_nested_ref_uid, resolve_ref_keyed_identity, Adapter, ApplyDriver, Emitter,
-    ObservedState, Observer, RawNode, ResolvedIds,
+    apply_journaled, query_filters_from_key, Adapter, Emitter, Observation, Observer,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -30,7 +26,7 @@ impl Observer for NautobotAdapter {
         schema: &Schema,
         types: &[TypeName],
         state_store: &alembic_engine::StateStore,
-    ) -> Result<ObservedState> {
+    ) -> Result<Observation> {
         self.read_listing(schema, types, state_store, false).await
     }
 
@@ -39,7 +35,7 @@ impl Observer for NautobotAdapter {
         schema: &Schema,
         types: &[TypeName],
         state_store: &alembic_engine::StateStore,
-    ) -> Result<ObservedState> {
+    ) -> Result<Observation> {
         self.read_listing(schema, types, state_store, true).await
     }
 }
@@ -76,9 +72,8 @@ impl NautobotAdapter {
         types: &[TypeName],
         state_store: &alembic_engine::StateStore,
         bound_only: bool,
-    ) -> Result<ObservedState> {
+    ) -> Result<Observation> {
         let registry: ObjectTypeRegistry = self.client.fetch_object_types().await?;
-        let mut mappings = state_mappings(state_store);
 
         let requested: BTreeSet<TypeName> = if types.is_empty() {
             // empty means every schema-declared type; skip backend types the schema omits.
@@ -152,39 +147,29 @@ impl NautobotAdapter {
             BTreeMap::new()
         };
 
-        let mut raw = Vec::new();
+        let mut observed = Vec::new();
         for (type_name, objects) in listed {
+            let type_schema = schema
+                .types
+                .get(type_name.as_str())
+                .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
+            let ty = Type::of(type_name.as_str(), type_schema);
             for object in objects {
-                let (backend_id, attrs) = extract_attrs(object, &tag_names)?;
-                raw.push(RawNode {
-                    type_name: type_name.clone(),
-                    backend_id: BackendId::String(backend_id),
-                    attrs,
-                });
+                let (backend_id, mut raw) = extract_attrs(object, &tag_names)?;
+                for value in raw.values_mut() {
+                    flatten_choices(value);
+                }
+                observed.push(Observed::read_with(
+                    &ty,
+                    type_schema,
+                    Some(BackendId::String(backend_id)),
+                    &raw,
+                    &|target, raw| read_ref(target, raw, &registry),
+                ));
             }
         }
 
-        let observed = resolve_ref_keyed_identity(
-            &raw,
-            schema,
-            &mut mappings,
-            |node, type_schema, mappings| {
-                let mut attrs = node.attrs.clone();
-                normalize_attrs(&mut attrs, type_schema, schema, &registry, mappings);
-                attrs
-            },
-            |node, type_schema, attrs| {
-                build_key_from_schema(type_schema, attrs)
-                    .with_context(|| format!("build key for {}", node.type_name))
-            },
-        )?;
-
-        let mut state = ObservedState::default();
-        for object in observed {
-            state.insert(object)?;
-        }
-
-        Ok(state)
+        Observation::from_objects(observed)
     }
 }
 
@@ -192,19 +177,12 @@ impl NautobotAdapter {
 impl Emitter for NautobotAdapter {
     async fn write(
         &self,
-        schema: &Schema,
+        _schema: &Schema,
         ops: &[Op],
         state: &alembic_engine::StateStore,
     ) -> Result<ApplyReport> {
         let registry: ObjectTypeRegistry = self.client.fetch_object_types().await?;
         let custom_fields_by_type = self.client.fetch_custom_fields().await?;
-        let mut resolved = resolved_from_state(state);
-
-        for op in ops {
-            if let Op::Create { uid, type_name, .. } = op {
-                resolved.remove(type_name.as_str(), uid);
-            }
-        }
 
         let mut created_tags = Vec::new();
         let mut missing_tags = tag_content_types(ops, &registry)?;
@@ -216,138 +194,12 @@ impl Emitter for NautobotAdapter {
             }
         }
 
-        struct Driver<'a> {
-            adapter: &'a NautobotAdapter,
-            resolved: ResolvedIds<String>,
-            registry: &'a ObjectTypeRegistry,
-            schema: &'a Schema,
-            custom_fields_by_type: &'a BTreeMap<String, BTreeSet<String>>,
-        }
-
-        #[async_trait]
-        impl RetryApplyDriver for Driver<'_> {
-            type Error = anyhow::Error;
-
-            async fn apply_non_delete(&mut self, op: &Op) -> Result<AppliedOp> {
-                match op {
-                    Op::Create { .. } => self
-                        .adapter
-                        .apply_create(
-                            op,
-                            &mut self.resolved,
-                            self.registry,
-                            self.schema,
-                            self.custom_fields_by_type,
-                        )
-                        .await
-                        .map(|(backend_id, adopted)| AppliedOp {
-                            uid: op.uid(),
-                            type_name: op.type_name().clone(),
-                            backend_id: Some(BackendId::String(backend_id)),
-                            adopted,
-                        }),
-                    Op::Update { .. } => self
-                        .adapter
-                        .apply_update(
-                            op,
-                            &self.resolved,
-                            self.registry,
-                            self.schema,
-                            self.custom_fields_by_type,
-                        )
-                        .await
-                        .map(|backend_id| AppliedOp {
-                            uid: op.uid(),
-                            type_name: op.type_name().clone(),
-                            backend_id: Some(BackendId::String(backend_id)),
-                            adopted: false,
-                        }),
-                    Op::Delete { .. } => unreachable!("delete ops filtered before retry"),
-                }
-            }
-
-            fn is_retryable(&self, err: &anyhow::Error) -> bool {
-                is_missing_ref_error(err.as_ref())
-            }
-        }
-
-        #[async_trait]
-        impl ApplyDriver for Driver<'_> {
-            fn record_applied(&mut self, applied: &[AppliedOp]) {
-                for op in applied {
-                    if let Some(BackendId::String(id)) = &op.backend_id {
-                        self.resolved
-                            .insert(op.type_name.as_str(), op.uid, id.clone());
-                    }
-                }
-            }
-
-            fn missing_refs(&self, pending: &[Op]) -> String {
-                describe_missing_refs(pending, self.schema, &self.resolved)
-            }
-
-            async fn apply_delete(&mut self, op: &Op) -> Result<AppliedOp> {
-                let Op::Delete {
-                    uid,
-                    type_name,
-                    key,
-                    backend_id,
-                    ..
-                } = op
-                else {
-                    return Err(anyhow!("expected delete op"));
-                };
-                let info = self
-                    .registry
-                    .info_for(type_name)
-                    .ok_or_else(|| anyhow!("unsupported type {}", type_name))?;
-                let id = if let Some(BackendId::String(id)) = backend_id {
-                    id.clone()
-                } else if let Some(id) = self.resolved.get(type_name.as_str(), uid) {
-                    id.clone()
-                } else {
-                    let type_schema = self
-                        .schema
-                        .types
-                        .get(type_name.as_str())
-                        .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
-                    self.adapter
-                        .lookup_backend_id(type_name, &info, type_schema, key, &self.resolved)
-                        .await
-                        .and_then(|found| {
-                            found.ok_or_else(|| {
-                                anyhow!("{} not found for key {}", type_name, key_string(key))
-                            })
-                        })
-                        .with_context(|| {
-                            format!("resolve backend id for delete: {}", key_string(key))
-                        })?
-                };
-                let resource: Resource<Value> = self.adapter.client.resource(info.endpoint.clone());
-                match resource.delete(&id).await {
-                    Ok(_) => {}
-                    Err(err) if is_404_error(&err) => {
-                        tracing::warn!(type_name = %type_name, "object already deleted");
-                    }
-                    Err(err) => return Err(err.into()),
-                }
-                Ok(AppliedOp {
-                    uid: *uid,
-                    type_name: type_name.clone(),
-                    backend_id: None,
-                    adopted: false,
-                })
-            }
-        }
-
-        let mut driver = Driver {
+        let mut writer = NautobotWriter {
             adapter: self,
-            resolved,
             registry: &registry,
-            schema,
             custom_fields_by_type: &custom_fields_by_type,
         };
-        let mut report = apply_journaled(state, "nautobot", ops, &mut driver).await?;
+        let mut report = apply_journaled(state, "nautobot", ops, &mut writer).await?;
         report.provision.created_tags = created_tags;
         Ok(report)
     }
@@ -408,6 +260,120 @@ impl Emitter for NautobotAdapter {
 }
 
 impl Adapter for NautobotAdapter {}
+
+/// one apply's writes: each object encoded for its endpoint and sent.
+struct NautobotWriter<'a> {
+    adapter: &'a NautobotAdapter,
+    registry: &'a ObjectTypeRegistry,
+    custom_fields_by_type: &'a BTreeMap<String, BTreeSet<String>>,
+}
+
+impl NautobotWriter<'_> {
+    fn info(&self, type_name: &TypeName) -> Result<ObjectTypeInfo> {
+        self.registry
+            .info_for(type_name)
+            .ok_or_else(|| anyhow!("unsupported type {}", type_name))
+    }
+
+    fn body(&self, info: &ObjectTypeInfo, fields: &Fields<BackendId>) -> Result<Value> {
+        let no_custom_fields = BTreeSet::new();
+        let custom_fields = self
+            .custom_fields_by_type
+            .get(info.type_name.as_str())
+            .unwrap_or(&no_custom_fields);
+        build_request_body(fields, custom_fields)
+    }
+}
+
+#[async_trait]
+impl Writer for NautobotWriter<'_> {
+    type Error = anyhow::Error;
+
+    async fn create(
+        &mut self,
+        type_name: &TypeName,
+        fields: &Fields<BackendId>,
+    ) -> Result<Created<anyhow::Error>> {
+        let info = self.info(type_name)?;
+        let body = self.body(&info, fields)?;
+        let resource: Resource<Value> = self.adapter.client.resource(info.endpoint.clone());
+        let response = match resource.create(&body).await {
+            Ok(response) => response,
+            Err(err) if is_conflict_error(&err) => return Ok(Created::Conflict(err.into())),
+            Err(err) => return Err(err.into()),
+        };
+        let id = response
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("create {} returned no id", type_name))?;
+        Ok(Created::New(BackendId::String(id.to_string())))
+    }
+
+    async fn update(
+        &mut self,
+        type_name: &TypeName,
+        id: &BackendId,
+        fields: &Fields<BackendId>,
+    ) -> Result<()> {
+        let info = self.info(type_name)?;
+        let id = string_id(id)?;
+        let body = self.body(&info, fields)?;
+        let resource: Resource<Value> = self.adapter.client.resource(info.endpoint.clone());
+        resource.patch(id, &body).await?;
+        Ok(())
+    }
+
+    async fn delete(&mut self, type_name: &TypeName, id: &BackendId) -> Result<()> {
+        let info = self.info(type_name)?;
+        let resource: Resource<Value> = self.adapter.client.resource(info.endpoint.clone());
+        match resource.delete(string_id(id)?).await {
+            Ok(_) => Ok(()),
+            Err(err) if is_404_error(&err) => {
+                tracing::warn!(type_name = %type_name, "object already deleted");
+                Ok(())
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// lists the endpoint filtered by `key`. a key matching several backend objects
+    /// is an error naming the count.
+    async fn find(
+        &mut self,
+        type_name: &TypeName,
+        key: &Key<BackendId>,
+    ) -> Result<Option<BackendId>> {
+        let info = self.info(type_name)?;
+        let query = query_from_key(key)?;
+        let resource: Resource<Value> = self.adapter.client.resource(info.endpoint.clone());
+        let page = resource.list(Some(query)).await?;
+        if page.count > 1 {
+            return Err(anyhow!(
+                "{} backend objects match the {} key {}; alembic cannot pick one, so \
+                 resolve the collision or key the type the way the backend scopes uniqueness",
+                page.count,
+                type_name,
+                key
+            ));
+        }
+        let Some(item) = page.results.into_iter().next() else {
+            return Ok(None);
+        };
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("{} lookup missing id", type_name))?;
+        Ok(Some(BackendId::String(id.to_string())))
+    }
+}
+
+/// nautobot names every object by a uuid string.
+fn string_id(id: &BackendId) -> Result<&str> {
+    match id {
+        BackendId::String(id) => Ok(id),
+        BackendId::Int(_) => Err(anyhow!("nautobot requires string backend id")),
+    }
+}
 
 /// what a provision has to do to the declared custom fields: create the ones the
 /// backend lacks, converge the ones it has.
@@ -619,153 +585,6 @@ impl NautobotAdapter {
         Ok(CustomFieldPlan { missing, updates })
     }
 
-    async fn apply_create(
-        &self,
-        op: &Op,
-        resolved: &mut ResolvedIds<String>,
-        registry: &ObjectTypeRegistry,
-        schema: &Schema,
-        custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
-    ) -> Result<(String, bool)> {
-        let (uid, type_name, desired) = match op {
-            Op::Create {
-                uid,
-                type_name,
-                desired,
-            } => (*uid, type_name, desired),
-            _ => return Err(anyhow!("expected create operation")),
-        };
-        let info = registry
-            .info_for(type_name)
-            .ok_or_else(|| anyhow!("unsupported type {}", type_name))?;
-        let type_schema = schema
-            .types
-            .get(type_name.as_str())
-            .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
-        let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
-        let custom_fields = custom_fields_by_type
-            .get(info.type_name.as_str())
-            .cloned()
-            .unwrap_or_default();
-        let body = build_request_body(type_schema, &desired.attrs, resolved, &custom_fields)?;
-        let response: Value = match resource.create(&body).await {
-            Ok(response) => response,
-            Err(err) if is_conflict_error(&err) => {
-                if let Some(existing) = self
-                    .lookup_backend_id(type_name, &info, type_schema, &desired.key, resolved)
-                    .await?
-                {
-                    resolved.insert(type_name.as_str(), uid, existing.clone());
-                    return Ok((existing, true));
-                }
-                return Err(err.into());
-            }
-            Err(err) => return Err(err.into()),
-        };
-        let backend_id = response
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("create {} returned no id", type_name))?
-            .to_string();
-        resolved.insert(type_name.as_str(), uid, backend_id.clone());
-        Ok((backend_id, false))
-    }
-
-    async fn apply_update(
-        &self,
-        op: &Op,
-        resolved: &ResolvedIds<String>,
-        registry: &ObjectTypeRegistry,
-        schema: &Schema,
-        custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
-    ) -> Result<String> {
-        let (uid, type_name, desired, backend_id) = match op {
-            Op::Update {
-                uid,
-                type_name,
-                desired,
-                backend_id,
-                ..
-            } => {
-                let id = match backend_id {
-                    Some(BackendId::String(id)) => Some(id.clone()),
-                    Some(_) => return Err(anyhow!("nautobot requires string backend id")),
-                    None => None,
-                };
-                (*uid, type_name, desired, id)
-            }
-            _ => return Err(anyhow!("expected update operation")),
-        };
-        let info = registry
-            .info_for(type_name)
-            .ok_or_else(|| anyhow!("unsupported type {}", type_name))?;
-        let type_schema = schema
-            .types
-            .get(type_name.as_str())
-            .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
-        let id = if let Some(id) = backend_id {
-            id
-        } else if let Some(id) = resolved.get(type_name.as_str(), &uid).cloned() {
-            id
-        } else {
-            self.lookup_backend_id(type_name, &info, type_schema, &desired.key, resolved)
-                .await
-                .and_then(|found| {
-                    found.ok_or_else(|| {
-                        anyhow!(
-                            "{} not found for key {}",
-                            type_name,
-                            key_string(&desired.key)
-                        )
-                    })
-                })
-                .with_context(|| format!("resolve backend id for {}", type_name))?
-        };
-        let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
-        let custom_fields = custom_fields_by_type
-            .get(info.type_name.as_str())
-            .cloned()
-            .unwrap_or_default();
-        let body = build_request_body(type_schema, &desired.attrs, resolved, &custom_fields)?;
-        let _response = resource.patch(&id, &body).await?;
-        Ok(id)
-    }
-
-    /// list the endpoint and return the backend id of the object whose key matches,
-    /// or `None` when no such object exists. used to recover from a create conflict.
-    /// a key matching several backend objects is an error naming the count:
-    /// alembic never picks among same-key objects.
-    async fn lookup_backend_id(
-        &self,
-        type_name: &TypeName,
-        info: &super::registry::ObjectTypeInfo,
-        type_schema: &TypeSchema,
-        key: &Key,
-        resolved: &ResolvedIds<String>,
-    ) -> Result<Option<String>> {
-        let query = query_from_key(type_schema, key, resolved)?;
-        let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
-        let page = resource.list(Some(query)).await?;
-        if page.count > 1 {
-            return Err(anyhow!(
-                "{} backend objects match the {} key {}; alembic cannot pick one, so \
-                 resolve the collision or key the type the way the backend scopes uniqueness",
-                page.count,
-                type_name,
-                alembic_core::key_string(key)
-            ));
-        }
-        let Some(item) = page.results.into_iter().next() else {
-            return Ok(None);
-        };
-        let id = item
-            .get("id")
-            .and_then(Value::as_str)
-            .map(|s| s.to_string())
-            .ok_or_else(|| anyhow!("{} lookup missing id", type_name))?;
-        Ok(Some(id))
-    }
-
     /// creates each tag for the content types it is given, and returns the tags
     /// this call created. a tag that lost the race and already existed is not one
     /// of them.
@@ -972,13 +791,13 @@ fn tag_content_types(
             } => (type_name, desired),
             Op::Delete { .. } => continue,
         };
-        let Some(tags) = desired.attrs.get("tags") else {
+        let Some(tags) = desired.fields.get("tags") else {
             continue;
         };
         if registry.info_for(type_name).is_none() {
             return Err(anyhow!("unsupported type {}", type_name));
         }
-        for tag in tags_from_value(tags)? {
+        for tag in tags_from_value(&tags.to_json())? {
             by_tag
                 .entry(tag)
                 .or_default()
@@ -1047,136 +866,58 @@ fn extract_attrs(value: Value, tag_names: &BTreeMap<String, String>) -> Result<(
     Ok((backend_id, attrs))
 }
 
-fn normalize_attrs(
-    attrs: &mut JsonMap,
-    type_schema: &TypeSchema,
-    schema: &Schema,
-    registry: &ObjectTypeRegistry,
-    mappings: &super::state::StateMappings,
-) {
-    let keys: Vec<String> = attrs.keys().cloned().collect();
-    for key in keys {
-        if let Some(value) = attrs.get(&key).cloned() {
-            // ref-typed key fields resolve to their canonical uid on read too, so
-            // consult `.key` alongside `.fields` (the adapter-side counterpart of
-            // the engine's `normalize_attrs_refs`, which walks `key.chain(fields)`).
-            // a field in both resolves from `.fields`.
-            let target_hint = type_schema
-                .fields
-                .get(&key)
-                .or_else(|| type_schema.key.get(&key))
-                .map(|fs| &fs.r#type)
-                .and_then(|ft| match ft {
-                    FieldType::Ref { target } => Some(target.as_str()),
-                    FieldType::ListRef { target } => Some(target.as_str()),
-                    _ => None,
-                });
-            let normalized = normalize_value(value, target_hint, schema, registry, mappings);
-            attrs.insert(key, normalized);
-        }
-    }
-}
-
-fn normalize_value(
-    value: Value,
-    target_hint: Option<&str>,
-    schema: &Schema,
-    registry: &ObjectTypeRegistry,
-    mappings: &super::state::StateMappings,
-) -> Value {
+/// a choice arrives as `{ value, label }`; the value is what the field holds.
+fn flatten_choices(value: &mut Value) {
     match value {
-        Value::Array(items) => Value::Array(
-            items
-                .into_iter()
-                .map(|item| normalize_value(item, target_hint, schema, registry, mappings))
-                .collect(),
-        ),
+        Value::Array(items) => items.iter_mut().for_each(flatten_choices),
         Value::Object(map) => {
-            if let Some(id) = map.get("id").and_then(Value::as_str) {
-                // resolve the nested brief back to its canonical uid via recorded
-                // mappings or the target's key fields.
-                if let Some(uid) = resolve_ref_uid(&map, target_hint, schema, registry, mappings) {
-                    return Value::String(uid.to_string());
-                }
-                // if it looks like a resource summary but isn't managed by us,
-                // fall back to the ID string to match desired state UUIDs.
-                if map.contains_key("url") || map.contains_key("object_type") {
-                    return Value::String(id.to_string());
-                }
+            let label_only = map.keys().all(|key| key == "value" || key == "label");
+            match map.get("value") {
+                Some(Value::String(choice)) if label_only => *value = Value::String(choice.clone()),
+                _ => map.values_mut().for_each(flatten_choices),
             }
-            if let Some(value) = map.get("value").and_then(Value::as_str) {
-                let label_only = map.keys().all(|key| key == "value" || key == "label");
-                if label_only {
-                    return Value::String(value.to_string());
-                }
-            }
-            // recurse into nested objects without a target hint
-            let mut normalized = Map::new();
-            for (key, value) in map {
-                normalized.insert(
-                    key,
-                    normalize_value(value, None, schema, registry, mappings),
-                );
-            }
-            Value::Object(normalized)
         }
-        // a bare id: the id half of a generic fk (`termination_a_id`) is not a brief
-        Value::String(id) => match target_hint.and_then(|target| mappings.uid_for(target, &id)) {
-            Some(uid) => Value::String(uid.to_string()),
-            None => Value::String(id),
-        },
-        other => other,
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
     }
 }
 
-/// resolve a nested reference brief to its canonical uid, binding nautobot's
-/// uuid-string id-space to the shared engine resolver.
-fn resolve_ref_uid(
-    map: &Map<String, Value>,
-    target_hint: Option<&str>,
-    schema: &Schema,
-    registry: &ObjectTypeRegistry,
-    mappings: &super::state::StateMappings,
-) -> Option<Uid> {
-    resolve_nested_ref_uid(
-        map,
-        target_hint,
-        schema,
-        |type_name, backend_id| match backend_id {
-            BackendId::String(id) => mappings.uid_for(type_name, id),
-            BackendId::Int(_) => None,
-        },
-        |url| registry.type_name_for_endpoint(url).map(str::to_string),
-    )
+/// the ref a raw value names: a bare id (the id half of a generic fk), or a
+/// nested brief, whose `url` names the type it is an object of ahead of the
+/// target the schema declares.
+fn read_ref(target: &str, raw: &Value, registry: &ObjectTypeRegistry) -> Option<Ref<BackendId>> {
+    let (id, url) = match raw {
+        Value::Object(brief) => (
+            brief.get("id")?.as_str()?,
+            brief.get("url").and_then(Value::as_str),
+        ),
+        Value::String(id) => (id.as_str(), None),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => return None,
+    };
+    let target = url
+        .and_then(|url| registry.type_name_for_endpoint(url))
+        .unwrap_or(target);
+    Some(Ref::new(target, BackendId::String(id.to_string())))
 }
 
+/// the body of a create or update: each field as nautobot takes it, a ref as the
+/// id of its target, a custom field under `custom_fields`.
 fn build_request_body(
-    type_schema: &TypeSchema,
-    attrs: &JsonMap,
-    resolved: &ResolvedIds<String>,
+    fields: &Fields<BackendId>,
     custom_fields: &BTreeSet<String>,
 ) -> Result<Value> {
     let mut body = Map::new();
     let mut custom = Map::new();
 
-    for (key, value) in attrs.iter() {
+    for (key, value) in fields {
         if key == "tags" {
-            let tags = tags_from_value(value)?;
+            let tags = tags_from_value(&value.to_json())?;
             let tag_inputs = build_tag_inputs(&tags);
             body.insert(key.clone(), Value::Array(tag_inputs));
             continue;
         }
 
-        let field_schema = type_schema
-            .fields
-            .get(key)
-            .ok_or_else(|| anyhow!("missing schema for field {key}"))?;
         // a null clears the field
-        let encoded = if value.is_null() {
-            Value::Null
-        } else {
-            resolve_value_for_type(&field_schema.r#type, value.clone(), resolved)?
-        };
+        let encoded = value.to_json();
 
         if custom_fields.contains(key) {
             custom.insert(key.clone(), encoded);
@@ -1192,23 +933,9 @@ fn build_request_body(
     Ok(Value::Object(body))
 }
 
-fn resolve_value_for_type(
-    field_type: &alembic_core::FieldType,
-    value: Value,
-    resolved: &ResolvedIds<String>,
-) -> Result<Value> {
-    alembic_engine::resolve_value_for_type(field_type, value, resolved, |id| {
-        Value::String(id.clone())
-    })
-}
-
-fn query_from_key(
-    type_schema: &TypeSchema,
-    key: &Key,
-    resolved: &ResolvedIds<String>,
-) -> Result<QueryBuilder> {
+fn query_from_key(key: &Key<BackendId>) -> Result<QueryBuilder> {
     let mut query = QueryBuilder::new();
-    for (field, value) in query_filters_from_key(type_schema, key, resolved)? {
+    for (field, value) in query_filters_from_key(key)? {
         query = query.filter(field, value);
     }
     Ok(query)
@@ -1226,7 +953,7 @@ async fn native_fields_for_type(
     info: &super::registry::ObjectTypeInfo,
     type_schema: &TypeSchema,
 ) -> Result<NativeFields> {
-    let mut native: BTreeSet<String> = type_schema.key.keys().cloned().collect();
+    let mut native: BTreeSet<String> = type_schema.key.iter().cloned().collect();
 
     // what a create accepts, from the endpoint's own metadata: this holds on
     // an endpoint with no objects yet, where a sample below has nothing to show.
@@ -1362,350 +1089,173 @@ fn is_conflict_error(err: &nautobot::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alembic_core::{format_regex, FieldFormat, FieldSchema};
+    use alembic_core::{format_regex, FieldFormat, FieldSchema, Value as Typed};
+
     use serde_json::json;
 
-    #[test]
-    fn test_normalize_value_nautobot() {
-        let registry = ObjectTypeRegistry::default();
-        let mappings = super::super::state::StateMappings::default();
-        let schema = Schema {
-            types: BTreeMap::new(),
-        };
-
-        // test summary object to UUID string normalization
-        let summary = json!({
-            "id": "6f7f1c2c-2b9a-4f5b-a187-2d757fe48abd",
-            "url": "http://localhost/api/extras/statuses/6f7f1c2c-2b9a-4f5b-a187-2d757fe48abd/",
-            "display": "Active"
-        });
-        let normalized = normalize_value(summary, None, &schema, &registry, &mappings);
-        assert_eq!(normalized, json!("6f7f1c2c-2b9a-4f5b-a187-2d757fe48abd"));
-
-        // test simple value map normalization
-        let choice = json!({
-            "value": "active",
-            "label": "Active"
-        });
-        let normalized = normalize_value(choice, None, &schema, &registry, &mappings);
-        assert_eq!(normalized, json!("active"));
-    }
-
-    #[test]
-    fn a_bare_backend_id_in_a_ref_field_reads_back_as_its_uid() {
-        // a generic fk's id half (`termination_a_id`) arrives as a bare uuid, not a
-        // nested brief; declared as a ref it must resolve like any other ref.
-        let registry = ObjectTypeRegistry::default();
-        let interface = Uid::from_u128(11);
-        let mut mappings = super::super::state::StateMappings::default();
-        mappings.by_type.insert(
-            "dcim.interface".to_string(),
-            BTreeMap::from([(
-                "3240a061-1422-4d1c-a78b-f78db1d1cfd8".to_string(),
-                interface,
-            )]),
-        );
-        let ref_field = FieldSchema {
-            r#type: FieldType::Ref {
-                target: "dcim.interface".to_string(),
-            },
-            required: false,
-            nullable: true,
+    // a required string, the shape of a key field.
+    fn name_field() -> FieldSchema {
+        FieldSchema {
+            r#type: FieldType::String,
+            required: true,
+            nullable: false,
+            description: None,
             format: None,
             pattern: None,
-            description: None,
-        };
-        let type_schema = TypeSchema {
-            key: BTreeMap::new(),
-            fields: BTreeMap::from([
-                ("termination_a_id".to_string(), ref_field.clone()),
-                ("termination_b_id".to_string(), ref_field),
-            ]),
-        };
-        let schema = Schema {
-            types: BTreeMap::new(),
-        };
-        let mut attrs = JsonMap::default();
-        attrs.insert(
-            "termination_a_id".to_string(),
-            json!("3240a061-1422-4d1c-a78b-f78db1d1cfd8"),
-        );
-        // an id state does not know stays as nautobot reported it.
-        attrs.insert(
-            "termination_b_id".to_string(),
-            json!("36592b0f-303f-439a-885b-14772174e720"),
-        );
+        }
+    }
 
-        normalize_attrs(&mut attrs, &type_schema, &schema, &registry, &mappings);
-        assert_eq!(
-            attrs.get("termination_a_id").unwrap(),
-            &json!(interface.to_string())
-        );
-        assert_eq!(
-            attrs.get("termination_b_id").unwrap(),
-            &json!("36592b0f-303f-439a-885b-14772174e720")
-        );
+    // a type keyed on `key`, declaring `fields`.
+    fn type_schema<const N: usize>(key: &[&str], fields: [(&str, FieldSchema); N]) -> TypeSchema {
+        TypeSchema {
+            key: key.iter().map(|name| name.to_string()).collect(),
+            fields: fields
+                .into_iter()
+                .map(|(name, field)| (name.to_string(), field))
+                .collect(),
+        }
+    }
+
+    // one listed object, read the way `read_listing` reads each.
+    fn read_object(type_name: &str, type_schema: &TypeSchema, listed: Value) -> Observed {
+        let registry = ObjectTypeRegistry::default();
+        let (backend_id, mut raw) = extract_attrs(listed, &BTreeMap::new()).unwrap();
+        raw.values_mut().for_each(flatten_choices);
+        Observed::read_with(
+            &Type::of(type_name, type_schema),
+            type_schema,
+            Some(BackendId::String(backend_id)),
+            &raw,
+            &|target, raw| read_ref(target, raw, &registry),
+        )
+    }
+
+    fn backend_ref(target: &str, id: &str) -> Typed<BackendId> {
+        Typed::Ref(Ref::new(target, BackendId::String(id.to_string())))
     }
 
     #[test]
-    fn test_uid_from_key_fields_resolves_ref_key() {
-        let registry = ObjectTypeRegistry::default();
-        let mappings = super::super::state::StateMappings::default();
+    fn flatten_choices_reads_a_choice_as_its_value() {
+        let mut choice = json!({ "value": "active", "label": "Active" });
+        flatten_choices(&mut choice);
+        assert_eq!(choice, json!("active"));
 
-        // dcim.device is keyed by `name`; dcim.interface is keyed by both
-        // `device` (a ref to dcim.device) and `name`.
-        let mut schema = Schema {
-            types: BTreeMap::new(),
-        };
-
-        let mut device_schema = TypeSchema {
-            key: BTreeMap::new(),
-            fields: BTreeMap::new(),
-        };
-        device_schema.key.insert(
-            "name".to_string(),
-            FieldSchema {
-                r#type: FieldType::String,
-                required: true,
-                nullable: false,
-                description: None,
-                format: None,
-                pattern: None,
-            },
-        );
-        schema
-            .types
-            .insert("dcim.device".to_string(), device_schema);
-
-        let mut interface_schema = TypeSchema {
-            key: BTreeMap::new(),
-            fields: BTreeMap::new(),
-        };
-        interface_schema.key.insert(
-            "device".to_string(),
-            FieldSchema {
-                r#type: FieldType::Ref {
-                    target: "dcim.device".to_string(),
-                },
-                required: true,
-                nullable: false,
-                description: None,
-                format: None,
-                pattern: None,
-            },
-        );
-        interface_schema.key.insert(
-            "name".to_string(),
-            FieldSchema {
-                r#type: FieldType::String,
-                required: true,
-                nullable: false,
-                description: None,
-                format: None,
-                pattern: None,
-            },
-        );
-        schema
-            .types
-            .insert("dcim.interface".to_string(), interface_schema);
-
-        // expected: the interface's identity (type dcim.interface, key device =
-        // router-01's identity, name = eth1), pinned.
-        let expected = Some(Uid::parse_str("9bda7c81-ac3b-58b9-b458-e86d5435e968").unwrap());
-
-        // actual: interface uid with the device key as a nested brief
-        let actual_map = serde_json::Map::from_iter([
-            ("device".to_string(), json!({ "name": "router-01" })),
-            ("name".to_string(), json!("eth1")),
+        // each of a list is flattened, and a map that only resembles a choice
+        // is left as it is.
+        let mut list = json!([
+            { "value": "a", "label": "A" },
+            { "value": "b", "unit": "m" }
         ]);
-        let actual = resolve_ref_uid(
-            &actual_map,
-            Some("dcim.interface"),
-            &schema,
-            &registry,
-            &mappings,
-        );
-
-        // the nested device brief got resolved to the device uid
-        assert_eq!(actual, expected);
-
-        // eth1 under a different device must not collide with eth1 here
-        let other_map = serde_json::Map::from_iter([
-            ("device".to_string(), json!({ "name": "router-02" })),
-            ("name".to_string(), json!("eth1")),
-        ]);
-        let other = resolve_ref_uid(
-            &other_map,
-            Some("dcim.interface"),
-            &schema,
-            &registry,
-            &mappings,
-        );
-        assert_ne!(actual, other);
+        flatten_choices(&mut list);
+        assert_eq!(list, json!(["a", { "value": "b", "unit": "m" }]));
     }
 
     #[test]
-    fn test_normalize_attrs_resolves_ref_typed_key_field() {
-        // a ref-typed field declared only in `.key` (not `.fields`) must resolve
-        // to its target's canonical uid on read, exactly like a ref-typed `.fields`
-        // field. this exercises the production `normalize_attrs` hint computation,
-        // which `test_uid_from_key_fields_resolves_ref_key` bypasses by passing the
-        // hint directly.
+    fn read_ref_reads_a_brief_and_a_bare_id() {
         let registry = ObjectTypeRegistry::default();
-        let mappings = super::super::state::StateMappings::default();
+        let id = "6f7f1c2c-2b9a-4f5b-a187-2d757fe48abd";
+        let status = Some(Ref::new("extras.status", BackendId::String(id.to_string())));
 
-        // target: dcim.device, keyed by `name`.
-        let mut device_schema = TypeSchema {
-            key: BTreeMap::new(),
-            fields: BTreeMap::new(),
-        };
-        device_schema.key.insert(
-            "name".to_string(),
-            FieldSchema {
-                r#type: FieldType::String,
-                required: true,
-                nullable: false,
-                description: None,
-                format: None,
-                pattern: None,
-            },
+        // a url no route serves leaves the target the schema declares.
+        let brief = json!({
+            "id": id,
+            "url": format!("http://localhost/api/extras/statuses/{id}/"),
+            "display": "Active"
+        });
+        assert_eq!(read_ref("extras.status", &brief, &registry), status);
+        assert_eq!(read_ref("extras.status", &json!(id), &registry), status);
+
+        // nothing else names an object.
+        for raw in [
+            json!(7),
+            json!(true),
+            json!([id]),
+            json!({ "name": "Active" }),
+            json!({ "id": 7 }),
+        ] {
+            assert_eq!(read_ref("extras.status", &raw, &registry), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_list_of_briefs_reads_as_a_list_of_refs() {
+        let device = type_schema(
+            &["name"],
+            [
+                ("name", name_field()),
+                (
+                    "interfaces",
+                    field_schema(
+                        FieldType::ListRef {
+                            target: "dcim.interface".to_string(),
+                        },
+                        None,
+                    ),
+                ),
+            ],
         );
-        let mut schema = Schema {
-            types: BTreeMap::new(),
-        };
-        schema
-            .types
-            .insert("dcim.device".to_string(), device_schema);
-
-        // parent object: a ref-typed key field `device` -> dcim.device, not
-        // duplicated into `.fields`.
-        let mut parent_schema = TypeSchema {
-            key: BTreeMap::new(),
-            fields: BTreeMap::new(),
-        };
-        parent_schema.key.insert(
-            "device".to_string(),
-            FieldSchema {
-                r#type: FieldType::Ref {
-                    target: "dcim.device".to_string(),
-                },
-                required: true,
-                nullable: false,
-                description: None,
-                format: None,
-                pattern: None,
-            },
+        let observed = read_object(
+            "dcim.device",
+            &device,
+            json!({
+                "id": "d0000000-0000-0000-0000-000000000001",
+                "name": "leaf01",
+                "interfaces": [
+                    {"id": "uuid-1", "url": "/api/t/1/", "display": "D1"},
+                    {"id": "uuid-2", "url": "/api/t/2/", "display": "D2"}
+                ],
+            }),
         );
-
-        // unmanaged brief: a resource summary (uuid id + object_type) carrying the
-        // target's key, but no recognized url, so the mappings lookup misses and
-        // only the key-derivation stage can resolve it.
-        let raw_id = "11111111-1111-1111-1111-111111111111";
-        let brief = json!({ "id": raw_id, "object_type": "dcim.device", "name": "router-01" });
-        let mut attrs = JsonMap::default();
-        attrs.insert("device".to_string(), brief.clone());
-
-        normalize_attrs(&mut attrs, &parent_schema, &schema, &registry, &mappings);
-
-        // the target's identity: the uid dcim.device keyed name=router-01 mints, pinned.
-        let expected = "7a51777d-8570-58e8-9a41-ba0da285f7b6";
-        assert_eq!(attrs.get("device").unwrap(), &json!(expected));
+        assert_eq!(
+            observed.fields["interfaces"],
+            Typed::List(vec![
+                backend_ref("dcim.interface", "uuid-1"),
+                backend_ref("dcim.interface", "uuid-2"),
+            ])
+        );
     }
 
     #[test]
     fn test_build_request_body() {
-        let mut fields = BTreeMap::new();
-        fields.insert(
-            "site".to_string(),
-            FieldSchema {
-                r#type: alembic_core::FieldType::Ref {
-                    target: "dcim.site".to_string(),
-                },
-                required: true,
-                nullable: false,
-                description: None,
-                format: None,
-                pattern: None,
-            },
-        );
-        let type_schema = TypeSchema {
-            key: BTreeMap::new(),
-            fields,
-        };
-        let mut attrs = JsonMap::default();
-        let site_uid = Uid::from_u128(1);
-        attrs.insert("site".to_string(), json!(site_uid.to_string()));
+        let fields = Fields::from([("site".to_string(), backend_ref("dcim.site", "site-uuid"))]);
 
-        let mut resolved = ResolvedIds::default();
-        resolved.insert("dcim.site", site_uid, "site-uuid".to_string());
-
-        let body = build_request_body(&type_schema, &attrs, &resolved, &BTreeSet::new()).unwrap();
+        let body = build_request_body(&fields, &BTreeSet::new()).unwrap();
         assert_eq!(body.get("site").unwrap(), &json!("site-uuid"));
+    }
+
+    // the key is fields like any other, so a body carries it, a ref in it as
+    // the backend id.
+    #[test]
+    fn test_build_request_body_carries_the_key_fields() {
+        let fields = Fields::from([
+            (
+                "device".to_string(),
+                backend_ref("dcim.device", "device-uuid"),
+            ),
+            ("name".to_string(), Typed::str("eth1")),
+            ("mtu".to_string(), Typed::int(9000)),
+        ]);
+
+        let body = build_request_body(&fields, &BTreeSet::new()).unwrap();
+        assert_eq!(
+            body,
+            json!({ "device": "device-uuid", "name": "eth1", "mtu": 9000 })
+        );
     }
 
     #[test]
     fn test_build_request_body_passes_null_ref_through_to_clear_it() {
-        let mut fields = BTreeMap::new();
-        fields.insert(
-            "rack".to_string(),
-            FieldSchema {
-                r#type: alembic_core::FieldType::Ref {
-                    target: "dcim.rack".to_string(),
-                },
-                required: false,
-                nullable: true,
-                description: None,
-                format: None,
-                pattern: None,
-            },
-        );
-        let type_schema = TypeSchema {
-            key: BTreeMap::new(),
-            fields,
-        };
-        let mut attrs = JsonMap::default();
-        attrs.insert("rack".to_string(), json!(null));
+        let fields = Fields::from([("rack".to_string(), Typed::Null)]);
 
-        let body = build_request_body(
-            &type_schema,
-            &attrs,
-            &ResolvedIds::default(),
-            &BTreeSet::new(),
-        )
-        .unwrap();
+        let body = build_request_body(&fields, &BTreeSet::new()).unwrap();
         assert_eq!(body.get("rack").unwrap(), &json!(null));
     }
 
     #[test]
     fn test_build_request_body_null_custom_field_clears_via_custom_fields() {
-        let mut fields = BTreeMap::new();
-        fields.insert(
-            "owner".to_string(),
-            FieldSchema {
-                r#type: alembic_core::FieldType::Ref {
-                    target: "dcim.device".to_string(),
-                },
-                required: false,
-                nullable: true,
-                description: None,
-                format: None,
-                pattern: None,
-            },
-        );
-        let type_schema = TypeSchema {
-            key: BTreeMap::new(),
-            fields,
-        };
-        let mut attrs = JsonMap::default();
-        attrs.insert("owner".to_string(), json!(null));
+        let fields = Fields::from([("owner".to_string(), Typed::Null)]);
 
-        let body = build_request_body(
-            &type_schema,
-            &attrs,
-            &ResolvedIds::default(),
-            &BTreeSet::from(["owner".to_string()]),
-        )
-        .unwrap();
+        let body = build_request_body(&fields, &BTreeSet::from(["owner".to_string()])).unwrap();
         let custom = body
             .get("custom_fields")
             .and_then(Value::as_object)
@@ -1716,111 +1266,47 @@ mod tests {
 
     #[test]
     fn test_interface_type_round_trips_literally() {
-        let registry = ObjectTypeRegistry::default();
-        let mappings = super::super::state::StateMappings::default();
-        let mut fields = BTreeMap::new();
-        fields.insert(
-            "type".to_string(),
-            FieldSchema {
-                r#type: alembic_core::FieldType::String,
-                required: false,
-                nullable: false,
-                description: None,
-                format: None,
-                pattern: None,
-            },
+        let interface = type_schema(
+            &["name"],
+            [
+                ("name", name_field()),
+                ("type", field_schema(FieldType::String, None)),
+            ],
         );
-        let type_schema = TypeSchema {
-            key: BTreeMap::new(),
-            fields,
-        };
-        let schema = Schema {
-            types: BTreeMap::new(),
-        };
-        let mut attrs = JsonMap::default();
-        attrs.insert("type".to_string(), json!("1000base-t"));
 
         // read: a `dcim.interface` `type` stays `type`.
-        normalize_attrs(&mut attrs, &type_schema, &schema, &registry, &mappings);
-        assert_eq!(attrs.get("type").unwrap(), &json!("1000base-t"));
-        assert!(!attrs.contains_key("if_type"));
+        let observed = read_object(
+            "dcim.interface",
+            &interface,
+            json!({
+                "id": "e0000000-0000-0000-0000-000000000001",
+                "name": "eth1",
+                "type": { "value": "1000base-t", "label": "1000BASE-T (1GE)" },
+            }),
+        );
+        assert_eq!(observed.fields["type"], Typed::str("1000base-t"));
+        assert!(!observed.fields.contains_key("if_type"));
 
         // write: it goes back out under its own name, with no `if_type` remap.
-        let body = build_request_body(
-            &type_schema,
-            &attrs,
-            &ResolvedIds::default(),
-            &BTreeSet::new(),
-        )
-        .unwrap();
+        let fields = Fields::from([("type".to_string(), Typed::str("1000base-t"))]);
+        let body = build_request_body(&fields, &BTreeSet::new()).unwrap();
         assert_eq!(body.get("type").unwrap(), &json!("1000base-t"));
         assert!(body.get("if_type").is_none());
     }
 
     #[test]
     fn test_query_from_key() {
-        let mut key_fields = BTreeMap::new();
-        key_fields.insert(
-            "name".to_string(),
-            FieldSchema {
-                r#type: alembic_core::FieldType::String,
-                required: true,
-                nullable: false,
-                description: None,
-                format: None,
-                pattern: None,
-            },
-        );
-        key_fields.insert(
-            "site".to_string(),
-            FieldSchema {
-                r#type: alembic_core::FieldType::Ref {
-                    target: "dcim.site".to_string(),
-                },
-                required: true,
-                nullable: false,
-                description: None,
-                format: None,
-                pattern: None,
-            },
-        );
-        let type_schema = TypeSchema {
-            key: key_fields,
-            fields: BTreeMap::new(),
-        };
+        let key = Key(Fields::from([
+            ("name".to_string(), Typed::str("leaf01")),
+            ("site".to_string(), backend_ref("dcim.site", "site-uuid")),
+        ]));
 
-        let site_uid = Uid::from_u128(1);
-        let mut key_map = BTreeMap::new();
-        key_map.insert("name".to_string(), json!("leaf01"));
-        key_map.insert("site".to_string(), json!(site_uid.to_string()));
-        let key = Key::from(key_map);
-
-        let mut resolved = ResolvedIds::default();
-        resolved.insert("dcim.site", site_uid, "site-uuid".to_string());
-
-        let query = query_from_key(&type_schema, &key, &resolved).unwrap();
+        let query = query_from_key(&key).unwrap();
         let json = serde_json::to_value(&query).unwrap();
         let pairs = json.as_array().unwrap();
         assert_eq!(pairs.len(), 2);
         assert!(pairs.iter().any(|p| p == &json!(["name", "leaf01"])));
         assert!(pairs.iter().any(|p| p == &json!(["site", "site-uuid"])));
-    }
-
-    #[test]
-    fn test_normalize_value_complex() {
-        let registry = ObjectTypeRegistry::default();
-        let mappings = super::super::state::StateMappings::default();
-        let schema = Schema {
-            types: BTreeMap::new(),
-        };
-
-        // test array of summary objects
-        let input = json!([
-            {"id": "uuid-1", "url": "/api/t/1/", "display": "D1"},
-            {"id": "uuid-2", "url": "/api/t/2/", "display": "D2"}
-        ]);
-        let normalized = normalize_value(input, None, &schema, &registry, &mappings);
-        assert_eq!(normalized, json!(["uuid-1", "uuid-2"]));
     }
 
     #[test]
@@ -2031,10 +1517,7 @@ mod tests {
             type_name: TypeName::new("dcim.locationtype"),
             endpoint: "dcim/location-types/".to_string(),
         };
-        let type_schema = TypeSchema {
-            key: BTreeMap::new(),
-            fields: BTreeMap::new(),
-        };
+        let type_schema = type_schema(&["name"], [("name", name_field())]);
         let native = native_fields_for_type(&adapter, &info, &type_schema)
             .await
             .unwrap()
@@ -2058,17 +1541,10 @@ mod tests {
             type_name: TypeName::new("dcim.platform"),
             endpoint: "dcim/platforms/".to_string(),
         };
-        let string = FieldSchema {
-            r#type: FieldType::String,
-            ..ref_field(TypeName::new("dcim.platform"))
-        };
-        let type_schema = TypeSchema {
-            key: BTreeMap::from([("name".to_string(), string.clone())]),
-            fields: BTreeMap::from([
-                ("name".to_string(), string.clone()),
-                ("status".to_string(), string),
-            ]),
-        };
+        let type_schema = type_schema(
+            &["name"],
+            [("name", name_field()), ("status", name_field())],
+        );
         (info, type_schema)
     }
 
@@ -2127,10 +1603,13 @@ mod tests {
             type_name: TypeName::new(type_name),
             endpoint: endpoint.to_string(),
         };
-        let type_schema = TypeSchema {
-            key: BTreeMap::new(),
-            fields: BTreeMap::from([(field.to_string(), ref_field(TypeName::new(type_name)))]),
-        };
+        let type_schema = type_schema(
+            &["name"],
+            [
+                ("name", name_field()),
+                (field, ref_field(TypeName::new(type_name))),
+            ],
+        );
         (info, type_schema)
     }
 

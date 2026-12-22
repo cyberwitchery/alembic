@@ -1,22 +1,22 @@
 {
-  "description": "write with a delete: the key, the backend id, and refs naming the uids the object references outside its key",
+  "description": "write with a delete: the key fields with their tagged values, the backend id, and refs naming the uids the object references outside its key",
   "request": {
-    "version": 1,
+    "version": 2,
     "setup": {},
     "method": "write",
     "schema": {
       "types": {
         "dcim.site": {
-          "key": {
-            "site": { "type": "slug", "required": false, "nullable": false }
-          },
-          "fields": {}
+          "key": ["slug"],
+          "fields": {
+            "name": { "type": "string", "required": false, "nullable": false },
+            "slug": { "type": "slug", "required": false, "nullable": false }
+          }
         },
         "dcim.device": {
-          "key": {
-            "name": { "type": "string", "required": false, "nullable": false }
-          },
+          "key": ["name"],
           "fields": {
+            "name": { "type": "string", "required": false, "nullable": false },
             "site": {
               "type": { "type": "ref", "target": "dcim.site" },
               "required": false,
@@ -31,7 +31,7 @@
         "op": "delete",
         "uid": "22222222-2222-2222-2222-222222222222",
         "type_name": "dcim.device",
-        "key": { "name": "fra1-leaf1" },
+        "key": { "name": { "str": "fra1-leaf1" } },
         "backend_id": 7,
         "refs": ["11111111-1111-1111-1111-111111111111"]
       }
@@ -47,10 +47,7 @@
     "ok": true,
     "result": {
       "applied": [
-        {
-          "uid": "22222222-2222-2222-2222-222222222222",
-          "type_name": "dcim.device"
-        }
+        { "uid": "22222222-2222-2222-2222-222222222222", "type_name": "dcim.device" }
       ]
     }
   }

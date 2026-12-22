@@ -1,6 +1,7 @@
 //! failures caused by what a run was given rather than by a backend, typed so
 //! the cli can exit with a code a caller branches on.
 
+use alembic_core::ValidationReport;
 use thiserror::Error;
 
 /// context on an error the caller's arguments or files caused; displays as the
@@ -14,4 +15,7 @@ pub enum InputError {
     /// a file was read but is not a valid document of its kind.
     #[error("{0}")]
     Invalid(String),
+    /// an inventory was read but does not hold up against its schema.
+    #[error("{0}")]
+    Refused(ValidationReport),
 }

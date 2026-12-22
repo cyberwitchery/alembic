@@ -44,12 +44,14 @@ typo'd `delete_strategy` would refuse the plan those delete ops came from.
 - observe GETs `path` per type, takes the array at `results_path` (or the response root),
   and reads each object's id from `id_path`. with `next_path` set it then follows the page
   chain (see below) and observes every page; without it, exactly one request is issued.
-- create POSTs to `path` with the object's attrs as the json body, the key not merged in
-  (see keys and matching), and reads the new id from the response via `id_path`. on a
+- create POSTs to `path` with the object's fields as the json body, key fields among
+  them, and reads the new id from the response via `id_path`. on a
   create conflict (409) the adapter re-lists the endpoint, following pagination the same
   way observe does, and reuses the existing object whose key matches; if none matches, the
   conflict is returned.
-- update sends `update_method` (patch or put) to `path`/`id` with the attrs as the json body.
+- update sends `update_method` (patch or put) to `path`/`id` with the fields as the json body.
+  an update whose op carries no backend id finds its object by key, the way a create
+  conflict does, and fails when none matches.
 - delete with `delete_strategy: standard` sends DELETE to `path`/`id` (a 404 is treated as
   already gone). a delete this config cannot perform, whether its type has no `types:` entry,
   its strategy is the default `none`, or the op carries no backend id, refuses the whole plan
@@ -81,25 +83,25 @@ leave `next_path` unset for an api that returns everything in one response; the 
 then fetched exactly once, and an endpoint that paginates silently loses every object past
 the first page.
 
-## attrs mapping
+## field mapping
 
 - nested references should be provided as alembic uids (string UUIDs). the adapter resolves
   those to backend ids (number or string) before sending requests, including refs nested in
   list and map fields.
 - if a referenced uid cannot be resolved (not in state or created earlier in the same apply),
   apply fails with a missing reference error.
-- on observe, ref-typed fields are normalized back to alembic uids, from state and from the
-  identity the read resolves for the objects it holds.
+- on observe, each field is read by the type the schema declares, and a ref-typed field
+  holds the backend id the api returned. the engine turns those into alembic uids, from
+  state and from the objects the read holds (`docs/engine.md`).
 
 ## keys and matching
 
-- keys are derived from the schema key fields when observing objects.
-- a create sends an object's `attrs` alone, and the key is rebuilt from what the api
-  returns, so a key field must also be declared in `fields:` and carried in `attrs:`
-  unless the backend derives it and returns it. one that is neither is never sent, does
-  not come back on list, and every later observe of that type errors naming it.
+- an observed object's key is its key fields as the api returned them, so the api has to
+  return every key field. an object returned without one fails the read, naming the type,
+  the backend id and the field.
 - key matching uses the canonical form of the key map; it reconciles an existing object
-  during create-conflict recovery.
+  during create-conflict recovery, where a ref in the key is compared as the backend id
+  of its target.
 
 ## schema
 

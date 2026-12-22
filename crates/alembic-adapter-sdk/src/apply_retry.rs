@@ -3,7 +3,6 @@ use crate::journal::{Journal, JournalError, JournalSpec, JournalStorageLocation}
 use crate::types::{AppliedOp, BackendId, Op};
 use alembic_core::{TypeName, Uid};
 use async_trait::async_trait;
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error as StdError;
 use thiserror::Error;
@@ -324,8 +323,8 @@ fn stopped_after(applied: usize, total: usize, journal: &str) -> String {
 #[must_use = "the deletes still have to run: `finish` the journal once they are through, or the file stays behind"]
 pub struct JournalGuard<'a>(Option<JournalRef<'a>>);
 
-/// `apply_non_delete_journaled` builds the journal itself and hands it back owned; a
-/// caller driving the retry loop with its own journal gets a guard over the borrow, so
+/// [`apply_non_delete_with_journal`] builds the journal itself and hands it back owned;
+/// a caller driving the retry loop with its own journal gets a guard over the borrow, so
 /// there is one rule for both.
 #[derive(Debug)]
 enum JournalRef<'a> {
@@ -418,12 +417,12 @@ pub fn describe_missing_refs<V>(ops: &[Op], resolved: &BTreeMap<Uid, V>) -> Stri
     let mut missing = BTreeSet::new();
     for op in ops {
         if let Op::Create { desired, .. } | Op::Update { desired, .. } = op {
-            for value in desired.attrs.values() {
-                collect_missing_refs(value, resolved, &mut missing);
-            }
-            for value in desired.key.values() {
-                collect_missing_refs(value, resolved, &mut missing);
-            }
+            missing.extend(
+                desired
+                    .refs()
+                    .map(|reference| reference.id)
+                    .filter(|uid| !resolved.contains_key(uid)),
+            );
         }
     }
     missing
@@ -431,31 +430,4 @@ pub fn describe_missing_refs<V>(ops: &[Op], resolved: &BTreeMap<Uid, V>) -> Stri
         .map(|uid| uid.to_string())
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-fn collect_missing_refs<V>(
-    value: &Value,
-    resolved: &BTreeMap<Uid, V>,
-    missing: &mut BTreeSet<Uid>,
-) {
-    match value {
-        Value::String(raw) => {
-            if let Ok(uid) = Uid::parse_str(raw) {
-                if !resolved.contains_key(&uid) {
-                    missing.insert(uid);
-                }
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                collect_missing_refs(item, resolved, missing);
-            }
-        }
-        Value::Object(map) => {
-            for value in map.values() {
-                collect_missing_refs(value, resolved, missing);
-            }
-        }
-        _ => {}
-    }
 }

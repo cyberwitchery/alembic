@@ -4,22 +4,19 @@
 schema:
   types:
     dcim.site:
-      key:
+      key: [site]
+      fields:
         site:
           type: slug
-      fields:
         name:
           type: string
         slug:
           type: slug
     dcim.device:
-      key:
-        site:
-          type: ref
-          target: dcim.site
+      key: [site, device]
+      fields:
         device:
           type: slug
-      fields:
         name:
           type: string
         site:
@@ -30,46 +27,38 @@ schema:
 objects:
   - uid: "aaaaaaaa-0000-0000-0000-000000000001"
     type: dcim.site
-    key:
+    fields:
       site: "ams1"
-    attrs:
       name: "AMS1"
       slug: "ams1"
 
   - uid: "aaaaaaaa-0000-0000-0000-000000000002"
     type: dcim.site
-    key:
+    fields:
       site: "fra1"
-    attrs:
       name: "FRA1"
       slug: "fra1"
 
   - uid: "bbbbbbbb-0000-0000-0000-000000000001"
     type: dcim.device
-    key:
-      site: "aaaaaaaa-0000-0000-0000-000000000001"
+    fields:
       device: "spine01"
-    attrs:
       name: "spine01"
       site: "aaaaaaaa-0000-0000-0000-000000000001"
       role: "spine"
 
   - uid: "bbbbbbbb-0000-0000-0000-000000000002"
     type: dcim.device
-    key:
-      site: "aaaaaaaa-0000-0000-0000-000000000001"
+    fields:
       device: "leaf01"
-    attrs:
       name: "leaf01"
       site: "aaaaaaaa-0000-0000-0000-000000000001"
       role: "leaf"
 
   - uid: "bbbbbbbb-0000-0000-0000-000000000003"
     type: dcim.device
-    key:
-      site: "aaaaaaaa-0000-0000-0000-000000000002"
+    fields:
       device: "leaf02"
-    attrs:
       name: "leaf02"
       site: "aaaaaaaa-0000-0000-0000-000000000002"
       role: "leaf"

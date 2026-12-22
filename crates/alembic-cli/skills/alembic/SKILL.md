@@ -53,17 +53,17 @@ the run may load identity memory but cannot persist changes to it. `validate` an
 
 these hold whatever the task is.
 
-1. **relationships hold uids.** a `ref` or `list_ref` attr names the target
+1. **relationships hold uids.** a `ref` or `list_ref` field names the target
    object's alembic uid, never the backend's own id. a backend id in a ref fails
-   validation, and an observation that reports one is refused at plan time. never
-   put a backend id in an inventory, in a key or in `attrs`.
+   validation. backend ids only appear in what an adapter reads, and alembic
+   turns those into uids itself. never put a backend id in an inventory.
 2. **a uid is assigned once.** editing an object, renaming its key, or moving it
    between vocabularies carries the existing uid unchanged. recomputing a uid
    from the new key produces a *different logical object*: alembic plans a create
    beside a delete, not a rename. when you edit an object, copy its uid across
    verbatim; when a map spec emits it, let the emit inherit the source uid.
-3. **removing an attr is not clearing it.** diffing is additive-only: only fields
-   the inventory declares are compared, and a field you delete from `attrs` is
+3. **removing a field is not clearing it.** diffing is additive-only: only fields
+   the inventory declares are compared, and a field you delete from `fields` is
    simply no longer managed, leaving the backend's value in place. to clear a
    field, declare it `nullable: true` in the schema and set it to `null`. "absent"
    and "null" are different instructions; never swap one for the other.

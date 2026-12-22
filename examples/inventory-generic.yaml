@@ -1,12 +1,10 @@
 # inventory for the generic rest adapter (see examples/generic.yaml, docs/generic.md).
-# the adapter sends an object's attrs and rebuilds its key from what the api returns, so
-# each key field is declared in `fields:` and carried in `attrs:` as well.
+# the adapter sends an object's fields and reads its key from what the api returns, so
+# each key field is one the api returns under the same name.
 schema:
   types:
     services.vpn:
-      key:
-        vpn:
-          type: slug
+      key: [vpn]
       fields:
         vpn:
           type: slug
@@ -15,9 +13,7 @@ schema:
         pre_shared_key:
           type: string
     dcim.site:
-      key:
-        slug:
-          type: slug
+      key: [slug]
       fields:
         name:
           type: string
@@ -26,9 +22,7 @@ schema:
 objects:
   - uid: "00000000-0000-0000-0000-000000000001"
     type: services.vpn
-    key:
-      vpn: "corp"
-    attrs:
+    fields:
       vpn: "corp"
       peers:
         - name: site1
@@ -38,8 +32,6 @@ objects:
       pre_shared_key: "secret"
   - uid: "00000000-0000-0000-0000-000000000002"
     type: dcim.site
-    key:
-      slug: "fra1"
-    attrs:
+    fields:
       name: "FRA1"
       slug: "fra1"

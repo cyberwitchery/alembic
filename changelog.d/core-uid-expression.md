@@ -1,0 +1,1 @@
+- **breaking** `alembic-core`: `ValidationError` gains `InvalidUidExpression`; the new `Tree::join_with` reads a ref through an alias of its target

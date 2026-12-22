@@ -1,0 +1,1 @@
+- **breaking** external adapters: a `read` that answers a declared field under another tag than its type gives it is refused (`the read returned an invalid value for dcim.device.units: expected int, got {"str":"2"}`), and a value the type cannot read at all goes under `json`; `alembic-core` gains `validation::check_observed`

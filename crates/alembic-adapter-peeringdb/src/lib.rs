@@ -4,17 +4,16 @@
 //! set the `PEERINGDB_API_KEY` environment variable to authenticate.
 
 use alembic_adapter_sdk::BackendId;
-use alembic_core::{JsonMap, Schema, TypeName};
-use alembic_engine::{build_key_from_schema, ObservedObject, ObservedState, Observer};
-use anyhow::{anyhow, Context, Result};
+use alembic_core::{JsonMap, Observed, Schema, Type, TypeName};
+use alembic_engine::{Observation, Observer};
+use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// blocking fetch plus conversion for one supported type.
 /// `Some(ids)` narrows the fetch, `None` reads the whole table.
-type Loader =
-    fn(&TypeName, &alembic_core::TypeSchema, Option<&[u64]>) -> Result<Vec<ObservedObject>>;
+type Loader = fn(&TypeName, &alembic_core::TypeSchema, Option<&[u64]>) -> Result<Vec<Observed>>;
 
 /// a peeringdb-rs `load_peeringdb_*_filtered` function.
 type FilteredLoad<T> = fn(&[(&str, &str)]) -> Result<Vec<T>>;
@@ -71,7 +70,7 @@ fn fetch<T: Serialize + HasId>(
     type_name: &TypeName,
     type_schema: &alembic_core::TypeSchema,
     ids: Option<&[u64]>,
-) -> Result<Vec<ObservedObject>> {
+) -> Result<Vec<Observed>> {
     let short = type_name.as_str().trim_start_matches("peeringdb.");
     let data = match ids {
         Some(ids) => load_by_ids(load, ids),
@@ -140,7 +139,7 @@ impl Observer for PeeringDBAdapter {
         schema: &Schema,
         types: &[TypeName],
         state_store: &alembic_engine::StateStore,
-    ) -> Result<ObservedState> {
+    ) -> Result<Observation> {
         self.read_listing(schema, types, state_store, false).await
     }
 
@@ -149,7 +148,7 @@ impl Observer for PeeringDBAdapter {
         schema: &Schema,
         types: &[TypeName],
         state_store: &alembic_engine::StateStore,
-    ) -> Result<ObservedState> {
+    ) -> Result<Observation> {
         self.read_listing(schema, types, state_store, true).await
     }
 }
@@ -161,7 +160,7 @@ impl PeeringDBAdapter {
         types: &[TypeName],
         state_store: &alembic_engine::StateStore,
         bound_only: bool,
-    ) -> Result<ObservedState> {
+    ) -> Result<Observation> {
         let requested: BTreeSet<TypeName> = if types.is_empty() {
             // empty means every schema-declared supported type; skip types the schema omits.
             LOADERS
@@ -173,7 +172,7 @@ impl PeeringDBAdapter {
             types.iter().cloned().collect()
         };
 
-        let mut state = ObservedState::default();
+        let mut observed = Vec::new();
 
         for type_name in requested {
             let load =
@@ -195,12 +194,10 @@ impl PeeringDBAdapter {
                 tokio::task::spawn_blocking(move || load(&tn, &type_schema, bound.as_deref()))
                     .await??;
 
-            for object in objects {
-                state.insert(object)?;
-            }
+            observed.extend(objects);
         }
 
-        Ok(state)
+        Observation::from_objects(observed)
     }
 }
 
@@ -237,9 +234,10 @@ fn to_observed_objects<T: Serialize + HasId>(
     type_name: &TypeName,
     type_schema: &alembic_core::TypeSchema,
     items: Vec<T>,
-) -> Result<Vec<ObservedObject>> {
+) -> Result<Vec<Observed>> {
     let mut objects = Vec::new();
     let witnesses = witness_fields(type_name);
+    let ty = Type::of(type_name.as_str(), type_schema);
 
     for item in items {
         let id = item.id();
@@ -261,15 +259,12 @@ fn to_observed_objects<T: Serialize + HasId>(
             ));
         }
 
-        let key = build_key_from_schema(type_schema, &attrs)
-            .with_context(|| format!("build key for {type_name}"))?;
-
-        objects.push(ObservedObject {
-            type_name: type_name.clone(),
-            key,
-            attrs,
-            backend_id: Some(BackendId::Int(id as u64)),
-        });
+        objects.push(Observed::read(
+            &ty,
+            type_schema,
+            Some(BackendId::Int(id as u64)),
+            &attrs,
+        ));
     }
 
     Ok(objects)
@@ -279,23 +274,20 @@ fn to_observed_objects<T: Serialize + HasId>(
 mod tests {
     use super::*;
     use alembic_adapter_sdk::StateData;
-    use alembic_core::{FieldSchema, FieldType, TypeSchema, Uid};
+    use alembic_core::{Ref, TypeSchema, Uid, Value};
 
+    use serde_json::json;
+
+    /// a type keyed on `name`, with a ref to its org.
     fn ix_schema() -> TypeSchema {
-        TypeSchema {
-            key: BTreeMap::from([(
-                "name".to_string(),
-                FieldSchema {
-                    r#type: FieldType::String,
-                    required: true,
-                    nullable: false,
-                    description: None,
-                    format: None,
-                    pattern: None,
-                },
-            )]),
-            fields: BTreeMap::new(),
-        }
+        serde_json::from_value(json!({
+            "key": ["name"],
+            "fields": {
+                "name": { "type": "string", "required": true },
+                "org_id_id": { "type": "ref", "target": "peeringdb.org" },
+            },
+        }))
+        .unwrap()
     }
 
     fn sample_ix(id: u32, name: &str) -> peeringdb_rs::PeeringdbIx {
@@ -337,7 +329,7 @@ mod tests {
     }
 
     #[test]
-    fn to_observed_objects_maps_id_key_and_attrs() {
+    fn to_observed_objects_maps_id_key_and_fields() {
         let type_name = TypeName::new("peeringdb.ix");
         let schema = ix_schema();
         let objects =
@@ -346,16 +338,40 @@ mod tests {
 
         assert_eq!(objects.len(), 1);
         let object = &objects[0];
-        assert_eq!(object.type_name, type_name);
+        assert_eq!(object.type_name(), &type_name);
+        assert_eq!(object.ty.key, ["name"]);
         assert_eq!(object.backend_id, Some(BackendId::Int(42)));
         assert_eq!(
-            object.key.get("name"),
-            Some(&serde_json::json!("DE-CIX Frankfurt"))
+            object.key().get("name"),
+            Some(&Value::str("DE-CIX Frankfurt"))
         );
         assert_eq!(
-            object.attrs.get("name"),
-            Some(&serde_json::json!("DE-CIX Frankfurt"))
+            object.fields.get("name"),
+            Some(&Value::str("DE-CIX Frankfurt"))
         );
+    }
+
+    #[test]
+    fn a_numeric_id_in_a_ref_field_reads_as_a_ref_to_the_schema_target() {
+        let mut ix = sample_ix(42, "DE-CIX Frankfurt");
+        ix.org_id_id = Some(7);
+        let objects =
+            to_observed_objects(&TypeName::new("peeringdb.ix"), &ix_schema(), vec![ix]).unwrap();
+        assert_eq!(
+            objects[0].fields.get("org_id_id"),
+            Some(&Value::Ref(Ref::new("peeringdb.org", BackendId::Int(7))))
+        );
+    }
+
+    #[test]
+    fn an_unset_ref_reads_as_null() {
+        let objects = to_observed_objects(
+            &TypeName::new("peeringdb.ix"),
+            &ix_schema(),
+            vec![sample_ix(42, "DE-CIX Frankfurt")],
+        )
+        .unwrap();
+        assert_eq!(objects[0].fields.get("org_id_id"), Some(&Value::Null));
     }
 
     #[tokio::test]

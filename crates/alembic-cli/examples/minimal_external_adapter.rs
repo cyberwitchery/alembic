@@ -1,6 +1,6 @@
 use alembic_adapter_sdk::alembic_external_main;
-use alembic_adapter_sdk::{ApplyReport, ExternalAdapter, ExternalObject, Op, StateData};
-use alembic_core::{Schema, TypeName};
+use alembic_adapter_sdk::{ApplyReport, ExternalAdapter, Op, StateData};
+use alembic_core::{Observed, Schema, TypeName};
 use anyhow::Result;
 
 alembic_external_main!(MinimalAdapter::default());
@@ -24,7 +24,7 @@ impl ExternalAdapter for MinimalAdapter {
         _schema: &Schema,
         _types: &[TypeName],
         _state: &StateData,
-    ) -> Result<Vec<ExternalObject>> {
+    ) -> Result<Vec<Observed>> {
         Ok(vec![])
     }
 

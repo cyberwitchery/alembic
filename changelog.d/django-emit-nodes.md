@@ -1,0 +1,1 @@
+- **breaking** `alembic-adapter-django`: `emit_django_app` and `emit::run_emit` take the schema and the nodes to emit in place of an `Inventory`

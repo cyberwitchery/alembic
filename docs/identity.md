@@ -66,7 +66,7 @@ aggregates grouped by a bare value, and stateless import.
   list included, so reshaping `emit:` into a list cannot silently change
   identity. `uid: "${uid}"` marks the continuing object of a split; siblings
   anchor on the source (`stable: "${uid}#mgmt"`) or their own defining value.
-- **passthrough** is genuinely unchanged: key, attrs, and uid.
+- **passthrough** is genuinely unchanged: fields and uid.
 - **`group_by`** emits keep value identity: the aggregate is its group value,
   membership changes move nothing, and renaming the group value is a
   re-creation. grouping by a *ref* anchors the aggregate on the referenced
@@ -117,13 +117,14 @@ built-in writers each detect the conflict their own way (netbox and nautobot a
 failed create) and then look up the one object with the declared key; the
 engine makes the decision.
 
-adoption also settles the refs that point at what it binds. a ref to an object
-state did not know reads as the uid its key derives; once adoption binds the
-declared uid to that object, the observation's refs, in keys as in attrs, are
-rewritten to it. a ref-keyed object (an interface keyed by its device) only
-matches its declared key once its parent's ref has moved, so adoption repeats
-until nothing more binds. first contact with a backend that already holds the
-whole inventory therefore plans nothing.
+adoption also settles the refs that point at what it binds. a read holds each
+ref as the backend id it points at, and the engine turns it into the uid of
+that backend object: the one state binds, else the one its key derives. once
+adoption binds the declared uid to an object, every ref to it, in a key field
+as in any other, names the declared uid. a ref-keyed object (an interface keyed
+by its device) only matches its declared key once its parent is bound, so
+adoption repeats until nothing more binds. first contact with a backend that
+already holds the whole inventory therefore plans nothing.
 
 ## key ambiguity
 
@@ -164,11 +165,12 @@ as soon as a second device appears; the identity-relevant locator is
 
 ```yaml
 dcim.interface:
-  key:
+  key: [device, name]
+  fields:
     device: {type: ref, target: dcim.device}
     name: {type: string}
 ```
 
-a ref-typed key field holds the target's uid, and the engine resolves
-ref-keyed identity within a single read. renaming the parent changes no uid
-and cascades nothing.
+a ref-typed key field holds the target's uid, and the engine derives a
+ref-keyed object's uid after its target's, whatever order a read returns them
+in. renaming the parent changes no uid and cascades nothing.

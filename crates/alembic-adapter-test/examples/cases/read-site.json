@@ -1,13 +1,13 @@
 {
   "name": "read one site",
   "request": {
-    "version": 1,
+    "version": 2,
     "setup": {},
     "method": "read",
     "schema": {
       "types": {
         "dcim.site": {
-          "key": { "site": { "type": "slug", "required": false, "nullable": false } },
+          "key": ["slug"],
           "fields": {
             "name": { "type": "string", "required": false, "nullable": false },
             "slug": { "type": "slug", "required": false, "nullable": false }
@@ -22,10 +22,9 @@
     "ok": true,
     "result": [
       {
-        "type_name": "dcim.site",
-        "key": { "site": "fra1" },
-        "attrs": { "name": "FRA1", "slug": "fra1" },
-        "backend_id": 1
+        "type": "dcim.site",
+        "backend_id": 1,
+        "fields": { "name": { "str": "FRA1" }, "slug": { "str": "fra1" } }
       }
     ]
   }

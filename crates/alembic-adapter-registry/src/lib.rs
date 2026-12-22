@@ -3,10 +3,10 @@
 use alembic_adapter_sdk::external::{
     ExternalEnvelopeRef, ExternalRequestRef, ExternalResponse, EXTERNAL_PROTOCOL_VERSION,
 };
-use alembic_adapter_sdk::{ExternalCapabilities, ExternalObject, ExternalRole};
+use alembic_adapter_sdk::{ExternalCapabilities, ExternalRole};
+use alembic_core::Observed;
 use alembic_engine::{
-    Adapter, Backend, BackendIdentity, Emitter, InputError, ObservedObject, ObservedState,
-    Observer, StateStore,
+    Adapter, Backend, BackendIdentity, Emitter, InputError, Observation, Observer, StateStore,
 };
 use anyhow::{anyhow, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize};
@@ -590,25 +590,16 @@ impl Observer for ProcessAdapter {
         schema: &alembic_core::Schema,
         types: &[alembic_core::TypeName],
         state: &StateStore,
-    ) -> Result<ObservedState> {
+    ) -> Result<Observation> {
         let state = StateData::from(state);
-        let objects: Vec<ExternalObject> = self
+        let objects: Vec<Observed> = self
             .call(ExternalRequestRef::Read {
                 schema,
                 types,
                 state,
             })
             .await?;
-        let mut observed = ObservedState::default();
-        for object in objects {
-            observed.insert(ObservedObject {
-                type_name: object.type_name,
-                key: object.key,
-                attrs: object.attrs,
-                backend_id: object.backend_id,
-            })?;
-        }
-        Ok(observed)
+        Observation::keyed(schema, objects)
     }
 }
 
@@ -784,7 +775,7 @@ mod tests {
     #[cfg(unix)]
     use super::ProcessAdapter;
     use alembic_adapter_sdk::{BackendId, Op, ProvisionReport, StateData};
-    use alembic_core::{JsonMap, Key, Object, Schema, TypeName, Uid};
+    use alembic_core::{Node, Observed, Schema, Type, TypeName, Uid, Value};
     use alembic_engine::{Backend, StateStore};
     use serde_json::json;
     use std::collections::BTreeMap;
@@ -1042,7 +1033,7 @@ set -euo pipefail
 input="$(cat)"
 if [[ "$input" == *"\"method\":\"read\""* ]]; then
   cat <<'JSON'
-{"ok":true,"result":[{"type_name":"dcim.site","key":{"name":"site-a"},"attrs":{"name":"Site A"},"backend_id":"site-1"}]}
+{"ok":true,"result":[{"type":"dcim.site","backend_id":"site-1","fields":{"name":{"str":"site-a"},"label":{"str":"Site A"}}}]}
 JSON
 elif [[ "$input" == *"\"method\":\"write\""* ]]; then
   cat <<'JSON'
@@ -1068,9 +1059,8 @@ fi
             instance: None,
         });
         let (backend, _) = config.build().unwrap();
-        let schema = Schema {
-            types: BTreeMap::new(),
-        };
+        let schema = site_schema();
+        let site_type = Type::of("dcim.site", &schema.types["dcim.site"]);
         let state = StateStore::new(None, StateData::default());
 
         let observed = backend
@@ -1079,35 +1069,31 @@ fi
             .read(&schema, &[], &state)
             .await
             .unwrap();
-        assert_eq!(observed.len(), 1);
-        let site = observed.objects().next().unwrap();
-        assert_eq!(site.type_name, TypeName::new("dcim.site"));
+        // the adapter left `key` out, so the schema keyed the object.
         assert_eq!(
-            site.key,
-            Key::from(BTreeMap::from([("name".to_string(), json!("site-a"))]))
-        );
-        assert_eq!(
-            site.attrs,
-            JsonMap::from(BTreeMap::from([("name".to_string(), json!("Site A"))]))
-        );
-        assert_eq!(
-            site.backend_id,
-            Some(BackendId::String("site-1".to_string()))
+            observed.objects(),
+            [Observed {
+                ty: site_type.clone(),
+                backend_id: Some(BackendId::String("site-1".to_string())),
+                fields: BTreeMap::from([
+                    ("name".to_string(), Value::str("site-a")),
+                    ("label".to_string(), Value::str("Site A")),
+                ]),
+            }]
         );
 
         let uid = Uid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
-        let key = Key::from(BTreeMap::from([("name".to_string(), json!("site-a"))]));
-        let obj = Object {
-            uid,
-            type_name: TypeName::new("dcim.site"),
-            key,
-            attrs: JsonMap::from(BTreeMap::from([("name".to_string(), json!("Site A"))])),
-            source: None,
-        };
         let ops = vec![Op::Create {
             uid,
             type_name: TypeName::new("dcim.site"),
-            desired: obj,
+            desired: Node::new(
+                uid,
+                site_type,
+                BTreeMap::from([
+                    ("name".to_string(), Value::str("site-a")),
+                    ("label".to_string(), Value::str("Site A")),
+                ]),
+            ),
         }];
         let report = backend
             .emitter()
@@ -1135,6 +1121,40 @@ fi
                 created_object_fields: vec!["dcim.site.name".to_string()],
                 ..ProvisionReport::default()
             }
+        );
+    }
+
+    /// a schema declaring `dcim.site`, keyed on `name`.
+    fn site_schema() -> Schema {
+        serde_json::from_value(json!({ "types": { "dcim.site": {
+            "key": ["name"],
+            "fields": { "name": { "type": "string" }, "label": { "type": "string" } }
+        }}}))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_read_keyed_against_the_schema_is_refused() {
+        let _spawn = spawn_lock().lock().await;
+        let dir = tempdir().unwrap();
+        let backend = build_external(
+            dir.path(),
+            "adapter.sh",
+            r#"#!/bin/sh
+cat >/dev/null
+echo '{"ok":true,"result":[{"type":"dcim.site","key":["label"],"backend_id":1,"fields":{"name":{"str":"site-a"},"label":{"str":"Site A"}}}]}'
+"#,
+        );
+        let state = StateStore::new(None, StateData::default());
+        let err = backend
+            .observer()
+            .unwrap()
+            .read(&site_schema(), &[], &state)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "the read returned dcim.site keyed on label, which the schema keys on name"
         );
     }
 

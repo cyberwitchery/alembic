@@ -1,13 +1,13 @@
-//! map: ir -> ir transformation.
+//! map: tree -> tree transformation.
 //!
-//! map takes an inventory and re-emits it under a different vocabulary --
+//! map reads the nodes of a tree and emits fields as written, which the target
+//! schema joins into the tree it answers. it re-emits an inventory it under a different vocabulary --
 //! renaming types and fields, dropping or deriving values, rewiring references --
-//! using the shared render/emit half (`render_key`, `render_attrs`, templates +
-//! transforms). identity is the uid alone: a one-to-one emit and a passthrough
+//! using the render half (`render_fields`, templates + transforms). identity is the uid alone: a one-to-one emit and a passthrough
 //! carry the source object's uid unchanged, a multi-emit declares each emitted
 //! object's uid explicitly, and a group emit keeps value identity, minted from
 //! the rendered target `(type, key)`. only explicitly re-identified objects and
-//! group emits move refs, so the rewrite passes are quiet for the common case.
+//! group emits move refs, so the remap is empty for the common case.
 //!
 //! a rule selects source objects by a type-name pattern with optional field
 //! predicates and emits one or more target objects per match (fan-out), or -- with
@@ -16,12 +16,12 @@
 //! at, so an emit can pull a value off a related object.
 
 use crate::predicate::{parse_predicates, Predicate, PredicateOp};
-use crate::render::{
-    render_attrs, render_key, render_template, RenderCtx, TransformRegistry, UidV5Spec,
-};
-use alembic_core::ir::{ParsedSchema, ParsedSchemaExpansionError};
+use crate::render::{render_fields, render_template, RenderCtx, TransformRegistry, UidV5Spec};
+use crate::InputError;
+use alembic_core::authored::{Inventory, Object};
 use alembic_core::{
-    key_string, uid_v5, FieldType, Inventory, JsonMap, Key, Object, Schema, TypeName, Uid,
+    uid_v5, FieldType, Fields, JsonMap, Key, Node, Ref, Schema, Tree, TypeName, TypeSchema, Uid,
+    Value,
 };
 use anyhow::{anyhow, Context, Result};
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
@@ -35,8 +35,8 @@ use uuid::Uuid;
 /// uid override for an emit: a deterministic `v5: { type, stable }`, an
 /// explicit uuid-string template, or the keyword `target`, which mints value
 /// identity from the rendered target `(type, key)` -- the one spelling that can
-/// reproduce the canonical mint, since `key_string` is not reachable from a
-/// template.
+/// reproduce the canonical mint, since a key's printed form is not reachable
+/// from a template.
 #[derive(Debug)]
 pub enum EmitUid {
     V5 { v5: UidV5Spec },
@@ -82,51 +82,28 @@ impl<'de> Deserialize<'de> for EmitUid {
 }
 
 /// a map specification: the target schema plus the transformation rules.
-#[derive(Debug)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MapSpec {
     /// target schema; the output inventory is validated against it.
+    #[serde(default)]
     pub schema: Schema,
+    #[serde(default)]
     pub rules: Vec<MapRule>,
     /// objects the target needs that no source object models, emitted once
     /// each; rules reference them through the uid they declare.
+    #[serde(default)]
     pub objects: Vec<MapEmit>,
     /// user-defined starlark transforms, consulted by `${var|name}` pipelines
     /// before the built-ins (requires the `starlark` feature).
+    #[serde(default)]
     pub transforms: Option<TransformsSpec>,
     /// directory of the spec file, captured by `load_map_spec` and used to
     /// resolve `transforms.file` and starlark `load()` paths. `None` for specs
     /// parsed from strings: a relative `transforms.file` then resolves against
     /// the process cwd and `load()` is an error.
-    pub base_dir: Option<PathBuf>,
-}
-
-/// enables schema key shorthand by reading `ParsedMapSpec` instead of `MapSpec`.
-/// this representation is immediately transformed into a regular `MapSpec` after parsing.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ParsedMapSpec {
-    #[serde(default)]
-    pub schema: ParsedSchema,
-    #[serde(default)]
-    pub rules: Vec<MapRule>,
-    #[serde(default)]
-    pub objects: Vec<MapEmit>,
-    #[serde(default)]
-    pub transforms: Option<TransformsSpec>,
     #[serde(skip)]
     pub base_dir: Option<PathBuf>,
-}
-
-impl ParsedMapSpec {
-    pub fn expanded(self, path: &Path) -> Result<MapSpec, ParsedSchemaExpansionError> {
-        Ok(MapSpec {
-            schema: ParsedSchema::expanded(self.schema, path)?,
-            rules: self.rules,
-            objects: self.objects,
-            transforms: self.transforms,
-            base_dir: self.base_dir,
-        })
-    }
 }
 
 /// the `transforms:` block of a map spec: starlark source from a file or
@@ -240,20 +217,20 @@ pub struct MapEmit {
     /// target type name (templates allowed).
     #[serde(rename = "type", alias = "kind")]
     pub type_name: String,
-    pub key: BTreeMap<String, JsonValue>,
     /// optional uid override. absent, a one-to-one emit inherits the source
     /// uid and a group emit mints from the rendered target `(type, key)`; a
     /// multi-emit must set it on every emitted object.
     #[serde(default)]
     pub uid: Option<EmitUid>,
+    /// the emitted object's fields, key fields among them (templates allowed).
     #[serde(default)]
-    pub attrs: BTreeMap<String, JsonValue>,
+    pub fields: BTreeMap<String, JsonValue>,
 }
 
 /// a compiled `match` selector: a type-name pattern plus field predicates over
-/// the source object (`dcim.device[attrs.role=leaf]`). predicates are evaluated
-/// against the same dotted var namespace as templates (`attrs.*`, `key.*`,
-/// `type`, `uid`).
+/// the source object (`dcim.device[fields.role=leaf]`). predicates are evaluated
+/// against the same dotted var namespace as templates (`fields.*`, `type`,
+/// `uid`).
 struct Matcher {
     glob: TypeGlob,
     predicates: Vec<Predicate>,
@@ -311,19 +288,16 @@ fn predicate_matches(pred: &Predicate, vars: &BTreeMap<String, JsonValue>) -> bo
             Some(value) => value.is_null(),
             None => true,
         },
-        PredicateOp::Eq => {
-            matches!(field.and_then(json_scalar), Some(rendered) if rendered == pred.value)
-        }
-        PredicateOp::Ne => {
-            matches!(field.and_then(json_scalar), Some(rendered) if rendered != pred.value)
-        }
+        PredicateOp::Eq => field.and_then(|value| reads_as(value, &pred.value)) == Some(true),
+        PredicateOp::Ne => field.and_then(|value| reads_as(value, &pred.value)) == Some(false),
     }
 }
 
-/// render a scalar json value to the text a predicate compares against; mirrors
-/// `predicate` scalar rules for the json value model.
-fn json_scalar(value: &JsonValue) -> Option<String> {
-    crate::render::scalar_string(value)
+/// whether the scalar `value` is what `text` spells, `3` and `3.0` being one
+/// float. `None` for a value that is no scalar.
+fn reads_as(value: &JsonValue, text: &str) -> Option<bool> {
+    let same_float = || value.is_f64() && text.parse().ok() == value.as_f64();
+    crate::render::scalar_string(value).map(|rendered| rendered == text || same_float())
 }
 
 /// load a map spec from a yaml file. the spec remembers the file's directory so
@@ -332,15 +306,11 @@ pub fn load_map_spec(path: impl AsRef<Path>) -> Result<MapSpec> {
     let path = path.as_ref();
     let raw = std::fs::read_to_string(path)
         .with_context(|| crate::InputError::Usage(format!("read map spec: {}", path.display())))?;
-    let parsed_spec: ParsedMapSpec = crate::yaml::from_str(&raw)
+    let mut spec: MapSpec = crate::yaml::from_str(&raw)
         .map_err(|err| crate::explain_parse_error(crate::DocumentKind::MapSpec, &raw, err.into()))
         .with_context(|| {
             crate::InputError::Invalid(format!("parse map spec: {}", path.display()))
         })?;
-    let mut spec = ParsedMapSpec::expanded(parsed_spec, path).context(
-        crate::InputError::Invalid(format!("expand map spec: {}", path.display())),
-    )?;
-
     spec.base_dir = path.parent().map(Path::to_path_buf);
     Ok(spec)
 }
@@ -405,11 +375,35 @@ pub fn eval_map_transform(
 /// the source-object index used to resolve reference lookups.
 struct MapRun<'a> {
     transforms: TransformRegistry,
-    index: BTreeMap<Uid, &'a Object>,
+    index: BTreeMap<Uid, &'a Node>,
+    /// the target schema, then the source's for a type it carries over.
+    schemas: [&'a Schema; 2],
+}
+
+impl MapRun<'_> {
+    fn type_schema(&self, type_name: &str) -> Option<&TypeSchema> {
+        self.schemas
+            .iter()
+            .find_map(|schema| schema.types.get(type_name))
+    }
+}
+
+/// the uid an emitted object's key derives. a type nothing declares, or a
+/// missing key field, has no key: output validation refuses the object, so the
+/// uid only has to be stable.
+fn key_uid(type_schema: Option<&TypeSchema>, type_name: &str, fields: &JsonMap) -> Uid {
+    uid_v5(type_name, &key_text(type_schema, fields))
+}
+
+fn key_text(type_schema: Option<&TypeSchema>, fields: &JsonMap) -> String {
+    type_schema
+        .and_then(|type_schema| Key::read(type_schema, fields))
+        .map(|key| key.to_string())
+        .unwrap_or_default()
 }
 
 /// an emitted object plus whether its uid was derived from its key (the
-/// default), which decides whether the key-ref rewrite pass re-derives it
+/// default), which decides whether `derive_key_uids` re-derives it
 /// after rewiring the key.
 struct Emitted {
     object: Object,
@@ -451,16 +445,17 @@ fn validate_emit_identity(spec: &MapSpec) -> Result<()> {
     Ok(())
 }
 
-/// transform an ir inventory into another ir inventory under the target schema.
-pub fn compile_map(input: &Inventory, spec: &MapSpec) -> Result<Inventory> {
+/// transform a tree into another under the target schema.
+pub fn compile_map(input: &Tree, spec: &MapSpec) -> Result<Tree> {
     validate_emit_identity(spec)?;
     let run = MapRun {
         transforms: transform_registry(spec)?,
-        // source uid -> object, for resolving reference lookups.
-        index: input.objects.iter().map(|o| (o.uid, o)).collect(),
+        // source uid -> node, for resolving reference lookups.
+        index: input.nodes().iter().map(|node| (node.uid, node)).collect(),
+        schemas: [&spec.schema, input.schema()],
     };
     let mut emitted: Vec<Emitted> = Vec::new();
-    // source uid -> emitted uid, used to re-derive ref values in pass 2.
+    // source uid -> emitted uid: what the join reads each ref through.
     let mut remap: BTreeMap<Uid, Uid> = BTreeMap::new();
     // source objects a non-passthrough rule matched, each with the rule's name
     // and whether it was a single emit. passthrough only covers the rest, so a
@@ -489,11 +484,11 @@ pub fn compile_map(input: &Inventory, spec: &MapSpec) -> Result<Inventory> {
                 // ambiguous, so its cross-object refs are wired explicitly via
                 // named `uids` instead.
                 let remap_each = emits.len() == 1;
-                for src in input.objects.iter() {
-                    if !matcher.type_matches(src.type_name.as_str()) {
+                for src in input.nodes() {
+                    if !matcher.type_matches(src.type_name().as_str()) {
                         continue;
                     }
-                    let vars = object_vars(src);
+                    let vars = node_vars(src);
                     if !matcher.predicates_match(&vars) {
                         continue;
                     }
@@ -528,12 +523,12 @@ pub fn compile_map(input: &Inventory, spec: &MapSpec) -> Result<Inventory> {
             // named `uids`). a BTreeMap keys groups deterministically; members
             // stay in input order.
             Some(group_expr) => {
-                let mut groups: BTreeMap<String, Vec<&Object>> = BTreeMap::new();
-                for src in input.objects.iter() {
-                    if !matcher.type_matches(src.type_name.as_str()) {
+                let mut groups: BTreeMap<String, Vec<&Node>> = BTreeMap::new();
+                for src in input.nodes() {
+                    if !matcher.type_matches(src.type_name().as_str()) {
                         continue;
                     }
-                    let vars = object_vars(src);
+                    let vars = node_vars(src);
                     if !matcher.predicates_match(&vars) {
                         continue;
                     }
@@ -560,7 +555,7 @@ pub fn compile_map(input: &Inventory, spec: &MapSpec) -> Result<Inventory> {
     }
 
     // pass 2: passthrough rules copy every matched source no other rule claimed,
-    // unchanged -- key, attrs, and uid alike, so a passed-through object keeps
+    // unchanged -- fields and uid alike, so a passed-through object keeps
     // its identity and nothing pointing at it moves.
     for rule in &spec.rules {
         if !matches!(rule.emit, EmitSpec::Keyword(EmitKeyword::Passthrough)) {
@@ -574,22 +569,17 @@ pub fn compile_map(input: &Inventory, spec: &MapSpec) -> Result<Inventory> {
         }
         let matcher = Matcher::parse(&rule.r#match)
             .with_context(|| format!("rule {}: invalid match selector", rule.name))?;
-        for src in input.objects.iter() {
-            if claimed.contains_key(&src.uid) || !matcher.type_matches(src.type_name.as_str()) {
+        for src in input.nodes() {
+            if claimed.contains_key(&src.uid) || !matcher.type_matches(src.type_name().as_str()) {
                 continue;
             }
-            if !matcher.predicates_match(&object_vars(src)) {
+            if !matcher.predicates_match(&node_vars(src)) {
                 continue;
             }
             claimed.insert(src.uid, (rule.name.clone(), false));
-            passthrough_types.insert(src.type_name.as_str().to_string());
+            passthrough_types.insert(src.type_name().as_str().to_string());
             emitted.push(Emitted {
-                object: Object::new(
-                    src.uid,
-                    src.type_name.clone(),
-                    src.key.clone(),
-                    src.attrs.clone(),
-                )?,
+                object: Object::from(src),
                 uid_from_key: false,
             });
         }
@@ -605,13 +595,18 @@ pub fn compile_map(input: &Inventory, spec: &MapSpec) -> Result<Inventory> {
     };
     for object in &spec.objects {
         let type_name = TypeName::new(render_template(&object.type_name, &ctx, "type")?);
-        let key = render_spec_object_key(&type_name, &object.key, &spec.schema, &ctx)?;
-        let uid = resolve_emit_uid(&object.uid, &ctx, type_name.as_str(), &key, None)?;
-        let mut attrs = render_attrs(&object.attrs, &ctx, "attrs")?;
-        resolve_spec_object_refs(&type_name, &mut attrs, &spec.schema, &ctx)?;
-        let attrs = JsonMap::from(attrs.into_iter().collect::<BTreeMap<_, _>>());
+        let type_schema = run.type_schema(type_name.as_str());
+        let fields = JsonMap::from(render_fields(&object.fields, key_names(type_schema), &ctx)?);
+        let uid = resolve_emit_uid(
+            &object.uid,
+            &ctx,
+            type_schema,
+            type_name.as_str(),
+            &fields,
+            None,
+        )?;
         emitted.push(Emitted {
-            object: Object::new(uid, type_name, key, attrs)?,
+            object: Object::new(uid, type_name, fields),
             uid_from_key: matches!(object.uid, Some(EmitUid::Target)),
         });
     }
@@ -624,10 +619,11 @@ pub fn compile_map(input: &Inventory, spec: &MapSpec) -> Result<Inventory> {
     // and one a rule emits is the target schema's to declare.
     let mut out_schema = spec.schema.clone();
     let held: BTreeSet<&str> = input
-        .objects
+        .nodes()
         .iter()
-        .chain(emitted.iter().map(|e| &e.object))
-        .map(|o| o.type_name.as_str())
+        .map(Node::type_name)
+        .chain(emitted.iter().map(|e| &e.object.type_name))
+        .map(TypeName::as_str)
         .collect();
     let mut carry: Vec<String> = passthrough_types.iter().cloned().collect();
     while let Some(type_name) = carry.pop() {
@@ -637,30 +633,27 @@ pub fn compile_map(input: &Inventory, spec: &MapSpec) -> Result<Inventory> {
         if !passthrough_types.contains(&type_name) && held.contains(type_name.as_str()) {
             continue;
         }
-        let Some(type_schema) = input.schema.types.get(&type_name) else {
+        let Some(type_schema) = input.schema().types.get(&type_name) else {
             continue;
         };
-        for field_schema in type_schema.key.values().chain(type_schema.fields.values()) {
+        for field_schema in type_schema.fields.values() {
             push_ref_targets(&field_schema.r#type, &mut carry);
         }
         out_schema.types.insert(type_name, type_schema.clone());
     }
 
-    rewrite_key_refs(&mut emitted, &out_schema, &mut remap)?;
-    let mut objects: Vec<Object> = emitted.into_iter().map(|e| e.object).collect();
-    rewrite_refs(&mut objects, &out_schema, &remap);
-
-    objects.sort_by_cached_key(|o| (o.type_name.as_str().to_string(), key_string(&o.key)));
-
-    let inventory = Inventory {
+    derive_key_uids(&mut emitted, &out_schema, &mut remap)?;
+    let emitted = Inventory {
         schema: out_schema,
-        // carried verbatim: a spec that renames a scoped type fails the output
-        // validation below (scope must name declared types), loudly not silently.
-        scope: input.scope.clone(),
-        objects,
+        // carried as it is: a spec that renames a scoped type fails the join
+        // (scope must name declared types), loudly not silently.
+        scope: input.scope().map(Into::into),
+        objects: emitted.into_iter().map(|e| e.object).collect(),
     };
-    crate::report_to_result(crate::validate(&inventory))?;
-    Ok(inventory)
+    // the join reads every ref through the remap, so each one names the object
+    // its target became.
+    let tree = Tree::join_with(emitted, &remap).map_err(InputError::Refused)?;
+    Ok(tree.sorted())
 }
 
 /// compute named uids and run a rule's emits against `vars`, pushing the
@@ -677,7 +670,7 @@ fn emit_objects(
 ) -> Result<()> {
     // resolve reference lookups first, so named uids and emits can use them.
     // bound under `lookup.<name>`, mirroring `uids.<name>`, so a lookup can never
-    // shadow the object's own vars (`uid`, `key.*`, `attrs.*`, ...).
+    // shadow the object's own vars (`uid`, `fields.*`, ...).
     for (name, lookup) in &rule.lookups {
         let ctx = RenderCtx {
             vars: &vars,
@@ -704,18 +697,24 @@ fn emit_objects(
         rule: &rule.name,
     };
     for emit in emits {
-        let key = render_key(&emit.key, &ctx)?;
         let type_name = TypeName::new(render_template(&emit.type_name, &ctx, "type")?);
-        let uid = resolve_emit_uid(&emit.uid, &ctx, type_name.as_str(), &key, remap_source)?;
-        let attrs = render_attrs(&emit.attrs, &ctx, "attrs")?;
-        let attrs = JsonMap::from(attrs.into_iter().collect::<BTreeMap<_, _>>());
+        let type_schema = run.type_schema(type_name.as_str());
+        let fields = JsonMap::from(render_fields(&emit.fields, key_names(type_schema), &ctx)?);
+        let uid = resolve_emit_uid(
+            &emit.uid,
+            &ctx,
+            type_schema,
+            type_name.as_str(),
+            &fields,
+            remap_source,
+        )?;
 
         if let Some(source) = remap_source {
             if source != uid {
                 remap.insert(source, uid);
             }
         }
-        // only a value-identified uid tracks its key through the rewrite pass:
+        // only a value-identified uid tracks its key through `derive_key_uids`:
         // the group-emit default and the explicit `uid: target`.
         let uid_from_key = match &emit.uid {
             None => remap_source.is_none(),
@@ -723,7 +722,7 @@ fn emit_objects(
             Some(_) => false,
         };
         objects.push(Emitted {
-            object: Object::new(uid, type_name, key, attrs)?,
+            object: Object::new(uid, type_name, fields),
             uid_from_key,
         });
     }
@@ -737,7 +736,7 @@ fn resolve_lookup(
     name: &str,
     lookup: &Lookup,
     ctx: &RenderCtx,
-    index: &BTreeMap<Uid, &Object>,
+    index: &BTreeMap<Uid, &Node>,
 ) -> Result<JsonValue> {
     let rule = ctx.rule;
     let context = format!("lookups.{name}");
@@ -748,7 +747,7 @@ fn resolve_lookup(
     let referent = index
         .get(&uid)
         .ok_or_else(|| anyhow!("rule {rule}: lookup {name} ref {uid} is not in the input"))?;
-    object_vars(referent)
+    node_vars(referent)
         .get(&lookup.get)
         .cloned()
         .ok_or_else(|| {
@@ -762,7 +761,7 @@ fn resolve_lookup(
 /// build the template vars for an aggregation group: `group.key`, `group.count`,
 /// and every member field collected into a list under `group.items.<path>`
 /// (present, non-missing values in member order).
-fn group_vars(group_key: &str, members: &[&Object]) -> BTreeMap<String, JsonValue> {
+fn group_vars(group_key: &str, members: &[&Node]) -> BTreeMap<String, JsonValue> {
     let mut vars = BTreeMap::new();
     vars.insert(
         "group.key".to_string(),
@@ -774,7 +773,7 @@ fn group_vars(group_key: &str, members: &[&Object]) -> BTreeMap<String, JsonValu
     );
 
     let per_member: Vec<BTreeMap<String, JsonValue>> =
-        members.iter().map(|member| object_vars(member)).collect();
+        members.iter().map(|member| node_vars(member)).collect();
     let mut paths: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for member in &per_member {
         paths.extend(member.keys().cloned());
@@ -789,26 +788,23 @@ fn group_vars(group_key: &str, members: &[&Object]) -> BTreeMap<String, JsonValu
     vars
 }
 
-/// build the template vars for a source object: `uid`, `type`, and every key /
-/// attr field flattened to a dotted path (so `${attrs.model.fabric}` works).
-fn object_vars(obj: &Object) -> BTreeMap<String, JsonValue> {
+/// build the template vars for a source node: `uid`, `type`, and the plain form
+/// of every field flattened to a dotted path (so `${fields.model.fabric}` works).
+fn node_vars(node: &Node) -> BTreeMap<String, JsonValue> {
     let mut vars = BTreeMap::new();
-    vars.insert("uid".to_string(), JsonValue::String(obj.uid.to_string()));
+    vars.insert("uid".to_string(), JsonValue::String(node.uid.to_string()));
     vars.insert(
         "type".to_string(),
-        JsonValue::String(obj.type_name.as_str().to_string()),
+        JsonValue::String(node.type_name().to_string()),
     );
-    for (field, value) in obj.key.iter() {
-        flatten(&format!("key.{field}"), value, &mut vars);
-    }
-    for (field, value) in obj.attrs.iter() {
-        flatten(&format!("attrs.{field}"), value, &mut vars);
+    for (field, value) in &node.fields {
+        flatten(&format!("fields.{field}"), &value.to_json(), &mut vars);
     }
     vars
 }
 
 /// insert `value` at `prefix`, recursing into objects so both the whole value
-/// (`attrs.model`) and its leaves (`attrs.model.fabric`) are addressable.
+/// (`fields.model`) and its leaves (`fields.model.fabric`) are addressable.
 fn flatten(prefix: &str, value: &JsonValue, out: &mut BTreeMap<String, JsonValue>) {
     out.insert(prefix.to_string(), value.clone());
     if let JsonValue::Object(map) = value {
@@ -826,15 +822,21 @@ fn flatten(prefix: &str, value: &JsonValue, out: &mut BTreeMap<String, JsonValue
 fn resolve_emit_uid(
     uid: &Option<EmitUid>,
     ctx: &RenderCtx,
+    type_schema: Option<&TypeSchema>,
     type_name: &str,
-    key: &Key,
+    fields: &JsonMap,
     inherit: Option<Uid>,
 ) -> Result<Uid> {
     match uid {
-        None => Ok(inherit.unwrap_or_else(|| uid_v5(type_name, &key_string(key)))),
-        Some(EmitUid::Target) => Ok(uid_v5(type_name, &key_string(key))),
+        None => Ok(inherit.unwrap_or_else(|| key_uid(type_schema, type_name, fields))),
+        Some(EmitUid::Target) => Ok(key_uid(type_schema, type_name, fields)),
         Some(spec) => resolve_uid_spec(spec, ctx, "uid"),
     }
+}
+
+/// the key field names of an emit's type, none while nothing declares it.
+fn key_names(type_schema: Option<&TypeSchema>) -> &[String] {
+    type_schema.map_or(&[], |type_schema| type_schema.key.as_slice())
 }
 
 /// resolve an explicit uid spec -- a `v5: {type, stable}` pair or a uuid-string
@@ -861,205 +863,63 @@ fn resolve_uid_spec(spec: &EmitUid, ctx: &RenderCtx, context: &str) -> Result<Ui
     }
 }
 
-/// render an `objects:` key, resolving `v5:` expressions in its ref fields first.
-fn render_spec_object_key(
-    type_name: &TypeName,
-    key: &BTreeMap<String, JsonValue>,
-    schema: &Schema,
-    ctx: &RenderCtx,
-) -> Result<Key> {
-    let Some(type_schema) = schema.types.get(type_name.as_str()) else {
-        return render_key(key, ctx);
-    };
-    // a key field is a scalar, so a plain ref is the only reference it can hold.
-    let mut resolved = key.clone();
-    for (field, field_schema) in &type_schema.key {
-        if !matches!(field_schema.r#type, FieldType::Ref { .. }) {
-            continue;
-        }
-        let Some(value @ JsonValue::Object(_)) = resolved.get_mut(field) else {
-            continue;
-        };
-        let context = format!("key.{field}");
-        let spec: EmitUid = serde_json::from_value(value.clone())
-            .with_context(|| format!("rule {}: invalid uid expression in {context}", ctx.rule))?;
-        *value = JsonValue::String(resolve_uid_spec(&spec, ctx, &context)?.to_string());
-    }
-    render_key(&resolved, ctx)
-}
-
-/// resolve `v5:` expressions in an `objects:` entry's ref-typed attrs.
-fn resolve_spec_object_refs(
-    type_name: &TypeName,
-    attrs: &mut serde_json::Map<String, JsonValue>,
-    schema: &Schema,
-    ctx: &RenderCtx,
-) -> Result<()> {
-    let Some(type_schema) = schema.types.get(type_name.as_str()) else {
-        // output validation reports an undeclared type after all emits are built.
-        return Ok(());
-    };
-    // an entry has no source vars, so this is how two entries spell a shared uid.
-    // only ref-typed fields are read this way: a json attr holding a `v5` key
-    // stays json.
-    for (field, value) in attrs {
-        let Some(field_schema) = type_schema
-            .fields
-            .get(field)
-            .or_else(|| type_schema.key.get(field))
-        else {
-            // output validation reports undeclared attrs.
-            continue;
-        };
-        resolve_spec_object_ref_value(&field_schema.r#type, value, ctx, &format!("attrs.{field}"))?;
-    }
-    Ok(())
-}
-
-fn resolve_spec_object_ref_value(
-    field_type: &FieldType,
-    value: &mut JsonValue,
-    ctx: &RenderCtx,
-    context: &str,
-) -> Result<()> {
-    resolve_ref_exprs(field_type, value, context, &mut |value, context| {
-        let spec: EmitUid = serde_json::from_value(value.clone())
-            .with_context(|| format!("rule {}: invalid uid expression in {context}", ctx.rule))?;
-        resolve_uid_spec(&spec, ctx, context).map(Some)
-    })
-}
-
-/// replace each mapping a `field_type` value holds where a ref goes with the uid
-/// `mint` gives it, or leave it where `mint` gives none; literal uuid strings and
-/// every other position are left as they are. shared by map's `objects:` entries
-/// and the inventory loader.
-pub(crate) fn resolve_ref_exprs(
-    field_type: &FieldType,
-    value: &mut JsonValue,
-    context: &str,
-    mint: &mut dyn FnMut(&JsonValue, &str) -> Result<Option<Uid>>,
-) -> Result<()> {
-    match field_type {
-        FieldType::Ref { .. } => {
-            let JsonValue::Object(_) = value else {
-                // literal uuid strings keep their established path through
-                // validation.
-                return Ok(());
-            };
-            if let Some(uid) = mint(value, context)? {
-                *value = JsonValue::String(uid.to_string());
-            }
-        }
-        FieldType::ListRef { .. } => {
-            if let JsonValue::Array(items) = value {
-                for (index, item) in items.iter_mut().enumerate() {
-                    resolve_ref_exprs(
-                        &FieldType::Ref {
-                            target: String::new(),
-                        },
-                        item,
-                        &format!("{context}[{index}]"),
-                        mint,
-                    )?;
-                }
-            }
-        }
-        FieldType::List { item } => {
-            if let JsonValue::Array(items) = value {
-                for (index, entry) in items.iter_mut().enumerate() {
-                    resolve_ref_exprs(item, entry, &format!("{context}[{index}]"), mint)?;
-                }
-            }
-        }
-        FieldType::Map { value: inner } => {
-            if let JsonValue::Object(entries) = value {
-                for (key, entry) in entries {
-                    resolve_ref_exprs(inner, entry, &format!("{context}.{key}"), mint)?;
-                }
-            }
-        }
-        FieldType::String
-        | FieldType::Text
-        | FieldType::Int
-        | FieldType::Float
-        | FieldType::Bool
-        | FieldType::Uuid
-        | FieldType::Date
-        | FieldType::Datetime
-        | FieldType::Time
-        | FieldType::Json
-        | FieldType::IpAddress
-        | FieldType::Cidr
-        | FieldType::Prefix
-        | FieldType::Mac
-        | FieldType::Slug
-        | FieldType::Enum { .. } => {}
-    }
-    Ok(())
-}
-
-/// rewire ref-typed key fields through the remap and re-derive each key-derived
-/// uid from the rewritten key, so `uid == uid_v5(type, key)` holds on the
-/// output key. objects are processed in key-ref dependency order (kahn over key
-/// refs only), so a chain -- an interface keyed by a port keyed by a node --
-/// cascades regardless of rule order in the spec. each re-derivation adds a
-/// stale-uid -> new-uid entry to the remap, and the table is compacted to its
-/// fixpoint afterwards, so both attr refs and other keys pointing at the object
-/// (by source uid or by its stale pass-1 uid) follow with a single lookup in
-/// `rewrite_refs`. a cycle among key-derived key refs has no converging uid
-/// assignment (core validation does not reject it, the planner merely tolerates
-/// ref cycles), so it is reported as an error naming the cycle.
-fn rewrite_key_refs(
+/// re-derive each key-derived uid from its key as the remap rewires it, so
+/// `uid == uid_v5(type, key)` holds on the output key. objects are processed in
+/// key-ref dependency order (kahn over key refs only), so a chain -- an
+/// interface keyed by a port keyed by a node -- cascades regardless of rule
+/// order in the spec. each re-derivation adds a stale-uid -> new-uid entry to
+/// the remap, and the table is compacted to its fixpoint afterwards, so a ref
+/// to the object (by source uid or by its stale pass-1 uid) follows with a
+/// single lookup when the join reads it. a cycle among key-derived key refs has
+/// no converging uid assignment (core validation does not reject it, the
+/// planner merely tolerates ref cycles), so it is reported as an error naming
+/// the cycle.
+fn derive_key_uids(
     emitted: &mut [Emitted],
     schema: &Schema,
     remap: &mut BTreeMap<Uid, Uid>,
 ) -> Result<()> {
-    // the ref-typed key fields per object, per the output schema. key fields
-    // are schema-validated scalar, so `ref` is the only ref-bearing key type
-    // (no list_ref, list, or map in a key).
-    let ref_fields: Vec<Vec<String>> = emitted
+    // each key as its type reads it, so a ref in one is known without asking
+    // the schema which key fields hold refs.
+    let keys: Vec<Option<Key>> = emitted
         .iter()
-        .map(|e| match schema.types.get(e.object.type_name.as_str()) {
-            Some(type_schema) => type_schema
-                .key
-                .iter()
-                .filter(|(_, field_schema)| matches!(field_schema.r#type, FieldType::Ref { .. }))
-                .map(|(field, _)| field.clone())
-                .collect(),
-            None => Vec::new(),
+        .map(|e| {
+            let type_schema = schema.types.get(e.object.type_name.as_str())?;
+            Key::read(type_schema, &e.object.fields)
         })
         .collect();
-    if ref_fields.iter().all(|fields| fields.is_empty()) {
+    let key_refs = |i: usize| {
+        keys[i]
+            .iter()
+            .flat_map(Key::iter)
+            .filter_map(|(_, value)| value.as_ref())
+            .map(|reference| reference.id)
+    };
+    if (0..emitted.len()).all(|i| key_refs(i).next().is_none()) {
         return Ok(());
     }
 
-    // pass-1 uid -> object index; the remap chases from any key ref value into
-    // this table while the target still carries its pass-1 uid.
+    // pass-1 uid -> object index; the remap chases from any key ref into this
+    // table while the target still carries its pass-1 uid.
     let by_uid: BTreeMap<Uid, usize> = emitted
         .iter()
         .enumerate()
         .map(|(idx, e)| (e.object.uid, idx))
         .collect();
 
-    // dependency edges over key refs only: i depends on j when a ref-typed key
-    // field of i points at j and j's uid can still change (key-derived and
-    // itself carrying key refs). an explicit uid never changes, so it breaks
-    // any chain running through it.
+    // dependency edges over key refs only: i depends on j when a key ref of i
+    // points at j and j's uid can still change (key-derived and itself
+    // carrying key refs). an explicit uid never changes, so it breaks any
+    // chain running through it.
     let mut deps: Vec<Vec<usize>> = vec![Vec::new(); emitted.len()];
     let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); emitted.len()];
     let mut pending: Vec<usize> = vec![0; emitted.len()];
-    for (i, e) in emitted.iter().enumerate() {
-        for field in &ref_fields[i] {
-            let Some(JsonValue::String(raw)) = e.object.key.get(field) else {
+    for i in 0..emitted.len() {
+        for uid in key_refs(i) {
+            let Some(&j) = by_uid.get(&chase(remap, uid)) else {
                 continue;
             };
-            let Ok(value) = Uuid::parse_str(raw) else {
-                continue;
-            };
-            let Some(&j) = by_uid.get(&chase(remap, value)) else {
-                continue;
-            };
-            if emitted[j].uid_from_key && !ref_fields[j].is_empty() {
+            if emitted[j].uid_from_key && key_refs(j).next().is_some() {
                 deps[i].push(j);
                 dependents[j].push(i);
                 pending[i] += 1;
@@ -1073,32 +933,17 @@ fn rewrite_key_refs(
     while let Some(i) = queue.pop() {
         processed[i] = true;
         done += 1;
-        // rewire the key refs; every dependency is final, so the chase lands
-        // on the final uid.
-        for field in &ref_fields[i] {
-            let Some(value) = emitted[i].object.key.get_mut(field) else {
-                continue;
-            };
-            let JsonValue::String(raw) = value else {
-                continue;
-            };
-            let Ok(old) = Uuid::parse_str(raw) else {
-                continue;
-            };
-            let new = chase(remap, old);
-            if new != old {
-                *value = JsonValue::String(new.to_string());
-            }
-        }
-        // a key-derived uid follows its rewritten key; the stale uid is left in
+        // a key-derived uid follows its key; every dependency is final, so the
+        // chase lands each key ref on the final uid. the stale uid is left in
         // the remap so anything pointing at it follows too. an explicit uid is
         // pinned by the rule and stays.
         if emitted[i].uid_from_key {
-            let old_uid = emitted[i].object.uid;
-            let new_uid = uid_v5(
-                emitted[i].object.type_name.as_str(),
-                &key_string(&emitted[i].object.key),
-            );
+            let object = &emitted[i].object;
+            let key = keys[i]
+                .as_ref()
+                .map(|key| rewired(key, remap).to_string())
+                .unwrap_or_default();
+            let (old_uid, new_uid) = (object.uid, uid_v5(object.type_name.as_str(), &key));
             if new_uid != old_uid {
                 emitted[i].object.uid = new_uid;
                 remap.insert(old_uid, new_uid);
@@ -1113,11 +958,11 @@ fn rewrite_key_refs(
     }
 
     if done < emitted.len() {
-        return Err(key_ref_cycle_error(emitted, &deps, &processed));
+        return Err(key_ref_cycle_error(emitted, schema, &deps, &processed));
     }
 
-    // compact chains (source uid -> pass-1 uid -> final uid) so the attr
-    // rewrite in `rewrite_refs` stays a single lookup.
+    // compact chains (source uid -> pass-1 uid -> final uid) so reading a ref
+    // stays a single lookup.
     let compacted: Vec<(Uid, Uid)> = remap
         .iter()
         .map(|(&from, &to)| (from, chase(remap, to)))
@@ -1126,19 +971,37 @@ fn rewrite_key_refs(
     Ok(())
 }
 
+/// `key` with each ref naming what the remap makes of its target.
+fn rewired(key: &Key, remap: &BTreeMap<Uid, Uid>) -> Key {
+    key.iter()
+        .map(|(field, value)| {
+            let value = value.clone().map_refs(&mut |reference: Ref| {
+                Value::Ref(Ref {
+                    id: chase(remap, reference.id),
+                    ..reference
+                })
+            });
+            (field.clone(), value)
+        })
+        .collect::<Fields>()
+        .into()
+}
+
 /// name the key-ref cycle that stopped the kahn pass: walk unresolved
 /// dependencies from any unprocessed object until one repeats, and report the
 /// closed loop with each member's type and key.
 fn key_ref_cycle_error(
     emitted: &[Emitted],
+    schema: &Schema,
     deps: &[Vec<usize>],
     processed: &[bool],
 ) -> anyhow::Error {
     let label = |i: usize| {
+        let object = &emitted[i].object;
         format!(
             "{}{}",
-            emitted[i].object.type_name,
-            key_string(&emitted[i].object.key)
+            object.type_name,
+            key_text(schema.types.get(object.type_name.as_str()), &object.fields)
         )
     };
     let mut path: Vec<usize> = Vec::new();
@@ -1182,72 +1045,6 @@ fn chase(remap: &BTreeMap<Uid, Uid>, uid: Uid) -> Uid {
     current
 }
 
-/// rewrite the references in each object's attrs through the source->target uid
-/// remap, using the target schema to find which fields hold them.
-fn rewrite_refs(objects: &mut [Object], schema: &Schema, remap: &BTreeMap<Uid, Uid>) {
-    for obj in objects.iter_mut() {
-        let Some(type_schema) = schema.types.get(obj.type_name.as_str()) else {
-            continue;
-        };
-        for (field, field_schema) in &type_schema.fields {
-            if let Some(value) = obj.attrs.get_mut(field) {
-                rewrite_refs_in_value(&field_schema.r#type, value, remap);
-            }
-        }
-    }
-}
-
-/// rewrite the ref uids a value carries, recursing through list and map
-/// containers so nested refs are remapped too.
-fn rewrite_refs_in_value(
-    field_type: &FieldType,
-    value: &mut JsonValue,
-    remap: &BTreeMap<Uid, Uid>,
-) {
-    match field_type {
-        FieldType::Ref { .. } => rewrite_ref_value(value, remap),
-        FieldType::ListRef { .. } => {
-            if let JsonValue::Array(items) = value {
-                for item in items {
-                    rewrite_ref_value(item, remap);
-                }
-            }
-        }
-        FieldType::List { item } => {
-            if let JsonValue::Array(items) = value {
-                for item_value in items {
-                    rewrite_refs_in_value(item, item_value, remap);
-                }
-            }
-        }
-        FieldType::Map { value: inner } => {
-            if let JsonValue::Object(map) = value {
-                for entry in map.values_mut() {
-                    rewrite_refs_in_value(inner, entry, remap);
-                }
-            }
-        }
-        // scalar leaves carry no refs to remap; enumerated explicitly so a new
-        // ref-bearing FieldType variant forces a compile error here.
-        FieldType::String
-        | FieldType::Text
-        | FieldType::Int
-        | FieldType::Float
-        | FieldType::Bool
-        | FieldType::Uuid
-        | FieldType::Date
-        | FieldType::Datetime
-        | FieldType::Time
-        | FieldType::Json
-        | FieldType::IpAddress
-        | FieldType::Cidr
-        | FieldType::Prefix
-        | FieldType::Mac
-        | FieldType::Slug
-        | FieldType::Enum { .. } => {}
-    }
-}
-
 /// push the types a field refers to, recursing through list and map item types.
 fn push_ref_targets(field_type: &FieldType, targets: &mut Vec<String>) {
     match field_type {
@@ -1275,36 +1072,69 @@ fn push_ref_targets(field_type: &FieldType, targets: &mut Vec<String>) {
     }
 }
 
-fn rewrite_ref_value(value: &mut JsonValue, remap: &BTreeMap<Uid, Uid>) {
-    let JsonValue::String(raw) = value else {
-        return;
-    };
-    let Ok(old) = Uuid::parse_str(raw) else {
-        return;
-    };
-    if let Some(new) = remap.get(&old) {
-        *value = JsonValue::String(new.to_string());
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
-    fn input_inventory(objects: JsonValue) -> Inventory {
-        serde_json::from_value(json!({ "schema": { "types": {} }, "objects": objects })).unwrap()
+    fn tree(inventory: JsonValue) -> Tree {
+        Tree::join(serde_json::from_value(inventory).unwrap()).unwrap()
+    }
+
+    /// a tree of `objects` under the schema they imply: every field json, and
+    /// the scalars each object of a type holds its key.
+    fn input_inventory(objects: JsonValue) -> Tree {
+        let mut types: BTreeMap<String, BTreeMap<String, bool>> = BTreeMap::new();
+        let list = objects.as_array().unwrap();
+        for object in list {
+            let fields = object["fields"].as_object().unwrap();
+            types
+                .entry(object["type"].as_str().unwrap().to_string())
+                .or_default()
+                .extend(fields.keys().map(|field| (field.clone(), true)));
+        }
+        for object in list {
+            let fields = types.get_mut(object["type"].as_str().unwrap()).unwrap();
+            for (field, is_key) in fields {
+                let value = &object["fields"][field.as_str()];
+                *is_key &= !(value.is_null() || value.is_array() || value.is_object());
+            }
+        }
+        let types: BTreeMap<String, JsonValue> = types
+            .into_iter()
+            .map(|(name, fields)| {
+                let key: Vec<&String> =
+                    fields.iter().filter(|(_, k)| **k).map(|(f, _)| f).collect();
+                let declared: BTreeMap<&String, JsonValue> = fields
+                    .iter()
+                    .map(|(field, is_key)| (field, json!({ "type": "json", "nullable": !is_key })))
+                    .collect();
+                (name, json!({ "key": key, "fields": declared }))
+            })
+            .collect();
+        tree(json!({ "schema": { "types": types }, "objects": objects }))
+    }
+
+    /// the inventory `spec` maps `input` to, as it is written.
+    fn map(input: &Tree, spec: &MapSpec) -> Result<Inventory> {
+        compile_map(input, spec).map(|tree| Inventory::from(&tree))
     }
 
     fn spec(yaml: &str) -> MapSpec {
-        let parsed_map_spec: ParsedMapSpec = crate::yaml::from_str(yaml).unwrap();
-        ParsedMapSpec::expanded(parsed_map_spec, Path::new("")).unwrap()
+        crate::yaml::from_str(yaml).unwrap()
     }
 
     fn spec_err(yaml: &str) -> String {
-        crate::yaml::from_str::<ParsedMapSpec>(yaml)
+        crate::yaml::from_str::<MapSpec>(yaml)
             .unwrap_err()
             .to_string()
+    }
+
+    /// the uid `object`'s key derives under the schema of `inventory`.
+    fn derived_uid(inventory: &Inventory, object: &Object) -> Uid {
+        let type_schema = &inventory.schema.types[object.type_name.as_str()];
+        let key = Key::read(type_schema, &object.fields).unwrap();
+        uid_v5(object.type_name.as_str(), &key.to_string())
     }
 
     #[test]
@@ -1322,8 +1152,8 @@ rules:
     match: "dcim.site"
     emit:
       type: location.site
-      key: { slug: "${key.slug}" }
-      atrrs: { label: "${attrs.name}" }
+      fields: { slug: "${fields.slug}" }
+      atrrs: { label: "${fields.name}" }
 "#,
             ),
             (
@@ -1334,10 +1164,10 @@ rules:
     match: "dcim.site"
     emit:
       - type: location.site
-        key: { slug: "${key.slug}" }
+        fields: { slug: "${fields.slug}" }
       - type: location.region
-        key: { slug: "${key.slug}" }
-        atrrs: { label: "${attrs.name}" }
+        fields: { slug: "${fields.slug}" }
+        atrrs: { label: "${fields.name}" }
 "#,
             ),
             (
@@ -1348,9 +1178,9 @@ rules:
     match: "dcim.site"
     emit:
       type: location.site
-      key: { slug: "${key.slug}" }
+      fields: { slug: "${fields.slug}" }
       uid:
-        v5: { type: location.site, stabel: "${key.slug}" }
+        v5: { type: location.site, stabel: "${fields.slug}" }
 "#,
             ),
             (
@@ -1361,11 +1191,32 @@ rules:
     match: "dcim.site"
     emit:
       type: location.site
-      key: { slug: "${key.slug}" }
-      uid: { v6: { type: location.site, stable: "${key.slug}" } }
+      fields: { slug: "${fields.slug}" }
+      uid: { v6: { type: location.site, stable: "${fields.slug}" } }
 "#,
             ),
             ("matsh", "rules:\n  - name: n\n    matsh: \"dcim.site\"\n"),
+            // an emit has one field map, whatever the key is.
+            (
+                "key",
+                r#"
+rules:
+  - name: sites
+    match: "dcim.site"
+    emit:
+      type: location.site
+      key: { slug: "${fields.slug}" }
+"#,
+            ),
+            (
+                "attrs",
+                r#"
+objects:
+  - type: extras.status
+    uid: target
+    attrs: { name: Active }
+"#,
+            ),
             (
                 "gett",
                 r#"
@@ -1373,10 +1224,10 @@ rules:
   - name: sites
     match: "dcim.site"
     lookups:
-      site: { ref: "${attrs.site}", gett: attrs.name }
+      site: { ref: "${fields.site}", gett: fields.name }
     emit:
       type: location.site
-      key: { slug: "${key.slug}" }
+      fields: { slug: "${fields.slug}" }
 "#,
             ),
             ("fil", "transforms:\n  fil: ./transforms.star\n"),
@@ -1385,7 +1236,7 @@ rules:
                 r#"
 objects:
   - type: extras.status
-    key: { name: Active }
+    fields: { name: Active }
     uid: target
     atrs: {}
 "#,
@@ -1412,14 +1263,14 @@ rules:
     match: "dcim.site"
     uids:
       pinned: "11111111-1111-1111-1111-111111111111"
-      derived: { v5: { kind: location.site, stable: "${key.slug}" } }
+      derived: { v5: { kind: location.site, stable: "${fields.slug}" } }
     emit:
       - kind: location.site
-        key: { slug: "${key.slug}" }
+        fields: { slug: "${fields.slug}" }
         uid: "${uids.pinned}"
       - type: location.region
-        key: { slug: "${key.slug}" }
-        uid: { v5: { type: location.region, stable: "${key.slug}" } }
+        fields: { slug: "${fields.slug}" }
+        uid: { v5: { type: location.region, stable: "${fields.slug}" } }
 "#,
         );
         assert!(matches!(
@@ -1441,28 +1292,27 @@ rules:
     fn renames_type_and_field_carrying_key() {
         let input = input_inventory(json!([
             { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.site",
-              "key": { "site": "fra1" }, "attrs": { "name": "FRA1" } }
+              "fields": { "site": "fra1", "name": "FRA1" } }
         ]));
-        let out = compile_map(
+        let out = map(
             &input,
             &spec(
                 r#"
 schema:
   types:
     location.site:
-      key:
-        slug: { type: slug }
+      key: [slug]
       fields:
+        slug: { type: slug }
         label: { type: string }
 rules:
   - name: sites
     match: "dcim.site"
     emit:
       type: location.site
-      key:
-        slug: "${key.site}"
-      attrs:
-        label: "${attrs.name}"
+      fields:
+        slug: "${fields.site}"
+        label: "${fields.name}"
 "#,
             ),
         )
@@ -1471,8 +1321,8 @@ rules:
         assert_eq!(out.objects.len(), 1);
         let obj = &out.objects[0];
         assert_eq!(obj.type_name.as_str(), "location.site");
-        assert_eq!(obj.key.get("slug").unwrap(), &json!("fra1"));
-        assert_eq!(obj.attrs.get("label").unwrap(), &json!("FRA1"));
+        assert_eq!(obj.fields.get("slug").unwrap(), &json!("fra1"));
+        assert_eq!(obj.fields.get("label").unwrap(), &json!("FRA1"));
         // a one-to-one emit is the same logical object in another vocabulary,
         // so it inherits the source uid, type change included.
         assert_eq!(obj.uid, Uuid::from_u128(1));
@@ -1482,36 +1332,35 @@ rules:
     fn drops_unmapped_fields_and_derives_via_transform() {
         let input = input_inventory(json!([
             { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.site",
-              "key": { "site": "fra1" }, "attrs": { "name": "frankfurt", "secret": "drop me" } }
+              "fields": { "site": "fra1", "name": "frankfurt", "secret": "drop me" } }
         ]));
-        let out = compile_map(
+        let out = map(
             &input,
             &spec(
                 r#"
 schema:
   types:
     location.site:
-      key:
-        slug: { type: slug }
+      key: [slug]
       fields:
+        slug: { type: slug }
         name: { type: string }
 rules:
   - name: sites
     match: "dcim.site"
     emit:
       type: location.site
-      key:
-        slug: "${key.site}"
-      attrs:
-        name: "${attrs.name|upper}"
+      fields:
+        slug: "${fields.site}"
+        name: "${fields.name|upper}"
 "#,
             ),
         )
         .unwrap();
 
-        let attrs = &out.objects[0].attrs;
-        assert_eq!(attrs.get("name").unwrap(), &json!("FRANKFURT"));
-        assert!(attrs.get("secret").is_none());
+        let fields = &out.objects[0].fields;
+        assert_eq!(fields.get("name").unwrap(), &json!("FRANKFURT"));
+        assert!(fields.get("secret").is_none());
     }
 
     #[test]
@@ -1540,21 +1389,18 @@ rules:
         for (field, a_peers, b_peers) in cases {
             let input = input_inventory(json!([
                 { "uid": a_src, "type": "dcim.device",
-                  "key": { "device": "leaf01" },
-                  "attrs": { "name": "leaf01", "peers": a_peers } },
+                  "fields": { "device": "leaf01", "name": "leaf01", "peers": a_peers } },
                 { "uid": b_src, "type": "dcim.device",
-                  "key": { "device": "leaf02" },
-                  "attrs": { "name": "leaf02", "peers": b_peers } }
+                  "fields": { "device": "leaf02", "name": "leaf02", "peers": b_peers } }
             ]));
-            let out = compile_map(
+            let out = map(
                 &input,
                 &spec(&format!(
                     r#"
 schema:
   types:
     net.node:
-      key:
-        name: {{ type: slug }}
+      key: [name]
       fields:
         name: {{ type: slug }}
         peers: {field}
@@ -1563,11 +1409,9 @@ rules:
     match: "dcim.device"
     emit:
       type: net.node
-      key:
-        name: "${{key.device}}"
-      attrs:
-        name: "${{attrs.name}}"
-        peers: "${{attrs.peers}}"
+      fields:
+        name: "${{fields.device}}"
+        peers: "${{fields.peers}}"
       uid: target
 "#
                 )),
@@ -1577,7 +1421,7 @@ rules:
             let node = |name: &str| {
                 out.objects
                     .iter()
-                    .find(|o| o.key.get("name").unwrap() == &json!(name))
+                    .find(|o| o.fields.get("name").unwrap() == &json!(name))
                     .unwrap()
             };
             let a = node("leaf01");
@@ -1589,12 +1433,12 @@ rules:
                     .unwrap()
             };
             assert_eq!(
-                a.attrs.get("peers").unwrap(),
+                a.fields.get("peers").unwrap(),
                 &swap(&a_peers, &b_src, b.uid),
                 "{field}"
             );
             assert_eq!(
-                b.attrs.get("peers").unwrap(),
+                b.fields.get("peers").unwrap(),
                 &swap(&b_peers, &a_src, a.uid),
                 "{field}"
             );
@@ -1612,8 +1456,8 @@ rules:
     match: "src.node"
     emit:
       type: net.node
-      key:
-        name: "${key.name}"
+      fields:
+        name: "${fields.name}"
       uid: target
 "#
             }
@@ -1623,9 +1467,9 @@ rules:
     match: "src.port"
     emit:
       type: net.port
-      key:
-        device: "${key.device}"
-        name: "${key.name}"
+      fields:
+        device: "${fields.device}"
+        name: "${fields.name}"
       uid: target
 "#
             }
@@ -1635,9 +1479,9 @@ rules:
     match: "src.iface"
     emit:
       type: net.iface
-      key:
-        port: "${key.port}"
-        name: "${key.name}"
+      fields:
+        port: "${fields.port}"
+        name: "${fields.name}"
       uid: target
 "#
             }
@@ -1647,14 +1491,17 @@ rules:
 schema:
   types:
     net.node:
-      key:
+      key: [name]
+      fields:
         name: {{ type: slug }}
     net.port:
-      key:
+      key: [device, name]
+      fields:
         device: {{ type: ref, target: net.node }}
         name: {{ type: slug }}
     net.iface:
-      key:
+      key: [port, name]
+      fields:
         port: {{ type: ref, target: net.port }}
         name: {{ type: slug }}
 rules:{}{}{}"#,
@@ -1673,16 +1520,14 @@ rules:{}{}{}"#,
         let port_src = Uuid::from_u128(2).to_string();
         let input = input_inventory(json!([
             { "uid": node_src, "type": "src.node",
-              "key": { "name": "leaf01" }, "attrs": {} },
+              "fields": { "name": "leaf01" } },
             { "uid": port_src, "type": "src.port",
-              "key": { "device": node_src, "name": "eth0" }, "attrs": {} },
+              "fields": { "device": node_src, "name": "eth0" } },
             { "uid": Uuid::from_u128(3).to_string(), "type": "src.iface",
-              "key": { "port": port_src, "name": "vlan10" }, "attrs": {} }
+              "fields": { "port": port_src, "name": "vlan10" } }
         ]));
-        let forward =
-            compile_map(&input, &spec(&chain_spec(["nodes", "ports", "ifaces"]))).unwrap();
-        let reverse =
-            compile_map(&input, &spec(&chain_spec(["ifaces", "ports", "nodes"]))).unwrap();
+        let forward = map(&input, &spec(&chain_spec(["nodes", "ports", "ifaces"]))).unwrap();
+        let reverse = map(&input, &spec(&chain_spec(["ifaces", "ports", "nodes"]))).unwrap();
         assert_eq!(forward.objects, reverse.objects);
 
         let by_type = |type_name: &str| {
@@ -1696,12 +1541,15 @@ rules:{}{}{}"#,
         let port = by_type("net.port");
         let iface = by_type("net.iface");
         assert_eq!(
-            port.key.get("device").unwrap(),
+            port.fields.get("device").unwrap(),
             &json!(node.uid.to_string())
         );
-        assert_eq!(port.uid, uid_v5("net.port", &key_string(&port.key)));
-        assert_eq!(iface.key.get("port").unwrap(), &json!(port.uid.to_string()));
-        assert_eq!(iface.uid, uid_v5("net.iface", &key_string(&iface.key)));
+        assert_eq!(port.uid, derived_uid(&forward, port));
+        assert_eq!(
+            iface.fields.get("port").unwrap(),
+            &json!(port.uid.to_string())
+        );
+        assert_eq!(iface.uid, derived_uid(&forward, iface));
     }
 
     /// an explicit `uid:` is pinned by the rule: the ref inside the key is
@@ -1712,21 +1560,23 @@ rules:{}{}{}"#,
         let pinned = Uuid::from_u128(77);
         let input = input_inventory(json!([
             { "uid": node_src, "type": "src.node",
-              "key": { "name": "leaf01" }, "attrs": {} },
+              "fields": { "name": "leaf01" } },
             { "uid": Uuid::from_u128(2).to_string(), "type": "src.port",
-              "key": { "device": node_src, "name": "eth0" }, "attrs": {} }
+              "fields": { "device": node_src, "name": "eth0" } }
         ]));
-        let out = compile_map(
+        let out = map(
             &input,
             &spec(&format!(
                 r#"
 schema:
   types:
     net.node:
-      key:
+      key: [name]
+      fields:
         name: {{ type: slug }}
     net.port:
-      key:
+      key: [device, name]
+      fields:
         device: {{ type: ref, target: net.node }}
         name: {{ type: slug }}
 rules:
@@ -1734,16 +1584,16 @@ rules:
     match: "src.node"
     emit:
       type: net.node
-      key:
-        name: "${{key.name}}"
+      fields:
+        name: "${{fields.name}}"
       uid: target
   - name: ports
     match: "src.port"
     emit:
       type: net.port
-      key:
-        device: "${{key.device}}"
-        name: "${{key.name}}"
+      fields:
+        device: "${{fields.device}}"
+        name: "${{fields.name}}"
       uid: "{pinned}"
 "#
             )),
@@ -1761,7 +1611,7 @@ rules:
             .find(|o| o.type_name.as_str() == "net.port")
             .unwrap();
         assert_eq!(
-            port.key.get("device").unwrap(),
+            port.fields.get("device").unwrap(),
             &json!(node.uid.to_string())
         );
         assert_eq!(port.uid, pinned);
@@ -1775,54 +1625,55 @@ rules:
         let port_src = Uuid::from_u128(2).to_string();
         let input = input_inventory(json!([
             { "uid": node_src, "type": "src.node",
-              "key": { "name": "leaf01" }, "attrs": {} },
+              "fields": { "name": "leaf01" } },
             { "uid": port_src, "type": "src.port",
-              "key": { "device": node_src, "name": "eth0" }, "attrs": {} },
+              "fields": { "device": node_src, "name": "eth0" } },
             { "uid": Uuid::from_u128(3).to_string(), "type": "src.link",
-              "key": { "name": "uplink" }, "attrs": { "port": port_src } }
+              "fields": { "name": "uplink", "port": port_src } }
         ]));
-        let out = compile_map(
+        let out = map(
             &input,
             &spec(
                 r#"
 schema:
   types:
     net.node:
-      key:
+      key: [name]
+      fields:
         name: { type: slug }
     net.port:
-      key:
+      key: [device, name]
+      fields:
         device: { type: ref, target: net.node }
         name: { type: slug }
     net.link:
-      key:
-        name: { type: slug }
+      key: [name]
       fields:
+        name: { type: slug }
         port: { type: ref, target: net.port }
 rules:
   - name: nodes
     match: "src.node"
     emit:
       type: net.node
-      key:
-        name: "${key.name}"
+      fields:
+        name: "${fields.name}"
       uid: target
   - name: ports
     match: "src.port"
     emit:
       type: net.port
-      key:
-        device: "${key.device}"
-        name: "${key.name}"
+      fields:
+        device: "${fields.device}"
+        name: "${fields.name}"
       uid: target
   - name: links
     match: "src.link"
     emit:
       type: net.link
-      key:
-        name: "${key.name}"
-      attrs:
-        port: "${attrs.port}"
+      fields:
+        name: "${fields.name}"
+        port: "${fields.port}"
 "#,
             ),
         )
@@ -1839,30 +1690,87 @@ rules:
             .find(|o| o.type_name.as_str() == "net.link")
             .unwrap();
         assert_eq!(
-            link.attrs.get("port").unwrap(),
+            link.fields.get("port").unwrap(),
             &json!(port.uid.to_string())
         );
     }
 
-    /// a key-ref cycle is an error naming the cycle (see rewrite_key_refs).
     #[test]
-    fn key_ref_cycle_is_a_clear_error() {
-        let a_src = Uuid::from_u128(1).to_string();
-        let b_src = Uuid::from_u128(2).to_string();
+    fn an_explicit_uid_breaks_a_key_ref_cycle() {
+        let a_src = Uuid::from_u128(1);
+        let b_src = Uuid::from_u128(2);
         let input = input_inventory(json!([
-            { "uid": a_src, "type": "src.thing",
-              "key": { "peer": b_src, "name": "a" }, "attrs": {} },
-            { "uid": b_src, "type": "src.thing",
-              "key": { "peer": a_src, "name": "b" }, "attrs": {} }
+            { "uid": a_src.to_string(), "type": "src.thing",
+              "fields": { "peer": b_src.to_string(), "name": "a" } },
+            { "uid": b_src.to_string(), "type": "src.thing",
+              "fields": { "peer": a_src.to_string(), "name": "b" } }
         ]));
-        let err = compile_map(
+        let out = map(
             &input,
             &spec(
                 r#"
 schema:
   types:
     net.thing:
-      key:
+      key: [peer, name]
+      fields:
+        peer: { type: ref, target: net.thing }
+        name: { type: slug }
+rules:
+  - name: pinned
+    match: "src.thing[fields.name=a]"
+    emit:
+      type: net.thing
+      fields: { peer: "${fields.peer}", name: "${fields.name}" }
+      uid: "${uid}"
+  - name: derived
+    match: "src.thing[fields.name=b]"
+    emit:
+      type: net.thing
+      fields: { peer: "${fields.peer}", name: "${fields.name}" }
+      uid: target
+"#,
+            ),
+        )
+        .unwrap();
+
+        // `a` keeps its uid, so `b` derives from a key that is final, and the
+        // ref `a` holds follows `b` to the uid it derived.
+        let by_name = |name: &str| {
+            out.objects
+                .iter()
+                .find(|object| object.fields.get("name") == Some(&json!(name)))
+                .unwrap()
+        };
+        let (a, b) = (by_name("a"), by_name("b"));
+        assert_eq!(a.uid, a_src);
+        assert_eq!(
+            b.uid,
+            uid_v5("net.thing", &format!(r#"{{"name":"b","peer":"{a_src}"}}"#))
+        );
+        assert_eq!(a.fields.get("peer"), Some(&json!(b.uid.to_string())));
+    }
+
+    /// a key-ref cycle is an error naming the cycle (see derive_key_uids).
+    #[test]
+    fn key_ref_cycle_is_a_clear_error() {
+        let a_src = Uuid::from_u128(1).to_string();
+        let b_src = Uuid::from_u128(2).to_string();
+        let input = input_inventory(json!([
+            { "uid": a_src, "type": "src.thing",
+              "fields": { "peer": b_src, "name": "a" } },
+            { "uid": b_src, "type": "src.thing",
+              "fields": { "peer": a_src, "name": "b" } }
+        ]));
+        let err = map(
+            &input,
+            &spec(
+                r#"
+schema:
+  types:
+    net.thing:
+      key: [peer, name]
+      fields:
         peer: { type: ref, target: net.thing }
         name: { type: slug }
 rules:
@@ -1870,9 +1778,9 @@ rules:
     match: "src.thing"
     emit:
       type: net.thing
-      key:
-        peer: "${key.peer}"
-        name: "${key.name}"
+      fields:
+        peer: "${fields.peer}"
+        name: "${fields.name}"
       uid: target
 "#,
             ),
@@ -1886,36 +1794,35 @@ rules:
     fn is_deterministic_across_runs() {
         let input = input_inventory(json!([
             { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.site",
-              "key": { "site": "fra1" }, "attrs": { "name": "FRA1" } },
+              "fields": { "site": "fra1", "name": "FRA1" } },
             { "uid": Uuid::from_u128(2).to_string(), "type": "dcim.site",
-              "key": { "site": "ams1" }, "attrs": { "name": "AMS1" } }
+              "fields": { "site": "ams1", "name": "AMS1" } }
         ]));
         let yaml = r#"
 schema:
   types:
     location.site:
-      key:
-        slug: { type: slug }
+      key: [slug]
       fields:
+        slug: { type: slug }
         name: { type: string }
 rules:
   - name: sites
     match: "dcim.site"
     emit:
       type: location.site
-      key:
-        slug: "${key.site}"
-      attrs:
-        name: "${attrs.name}"
+      fields:
+        slug: "${fields.site}"
+        name: "${fields.name}"
 "#;
-        let first = compile_map(&input, &spec(yaml)).unwrap();
-        let second = compile_map(&input, &spec(yaml)).unwrap();
+        let first = map(&input, &spec(yaml)).unwrap();
+        let second = map(&input, &spec(yaml)).unwrap();
         assert_eq!(first.objects, second.objects);
         // sorted by type name, then canonical key json, not by input order.
         let slugs: Vec<&JsonValue> = first
             .objects
             .iter()
-            .map(|o| o.key.get("slug").unwrap())
+            .map(|o| o.fields.get("slug").unwrap())
             .collect();
         assert_eq!(slugs, [&json!("ams1"), &json!("fra1")]);
     }
@@ -1924,28 +1831,29 @@ rules:
     fn type_glob_matches_a_prefix() {
         let input = input_inventory(json!([
             { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.site",
-              "key": { "k": "a" }, "attrs": {} },
+              "fields": { "k": "a" } },
             { "uid": Uuid::from_u128(2).to_string(), "type": "dcim.device",
-              "key": { "k": "b" }, "attrs": {} },
+              "fields": { "k": "b" } },
             { "uid": Uuid::from_u128(3).to_string(), "type": "ipam.prefix",
-              "key": { "k": "c" }, "attrs": {} }
+              "fields": { "k": "c" } }
         ]));
-        let out = compile_map(
+        let out = map(
             &input,
             &spec(
                 r#"
 schema:
   types:
     thing:
-      key:
+      key: [k]
+      fields:
         k: { type: string }
 rules:
   - name: dcim-only
     match: "dcim.*"
     emit:
       type: thing
-      key:
-        k: "${key.k}"
+      fields:
+        k: "${fields.k}"
 "#,
             ),
         )
@@ -1956,38 +1864,33 @@ rules:
         let keys: Vec<&str> = out
             .objects
             .iter()
-            .map(|o| o.key.get("k").unwrap().as_str().unwrap())
+            .map(|o| o.fields.get("k").unwrap().as_str().unwrap())
             .collect();
         assert_eq!(keys, vec!["a", "b"]);
     }
 
     #[test]
     fn passthrough_preserves_identity_and_carries_unmatched_types() {
-        let input: Inventory = serde_json::from_value(json!({
+        let input = tree(json!({
             "schema": { "types": {
-                "dcim.interface": { "key": { "name": {"type":"slug"} },
-                                    "fields": { "name": {"type":"slug"} } },
-                "ipam.ip_address": { "key": { "address": {"type":"string"} },
-                                     "fields": { "address": {"type":"string"},
-                                                 "assigned_interface": {"type":"ref","target":"dcim.interface"} } }
+                "dcim.interface": { "key": ["name"], "fields": { "name": {"type":"slug"} } },
+                "ipam.ip_address": { "key": ["address"], "fields": { "address": {"type":"string"}, "assigned_interface": {"type":"ref","target":"dcim.interface"} } }
             }},
             "objects": [
                 { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.interface",
-                  "key": {"name":"eth0"}, "attrs": {"name":"eth0"} },
+                  "fields": { "name":"eth0" } },
                 { "uid": Uuid::from_u128(2).to_string(), "type": "ipam.ip_address",
-                  "key": {"address":"10.0.0.10/24"},
-                  "attrs": {"address":"10.0.0.10/24", "assigned_interface": Uuid::from_u128(1).to_string()} }
+                  "fields": { "address":"10.0.0.10/24", "assigned_interface": Uuid::from_u128(1).to_string() } }
             ]
-        }))
-        .unwrap();
-        let out = compile_map(
+        }));
+        let out = map(
             &input,
             &spec(
                 r#"
 schema:
   types:
     ipam.ip_address:
-      key: { address: { type: string } }
+      key: [address]
       fields:
         address: { type: string }
         assigned_object: { type: ref, target: dcim.interface }
@@ -1996,8 +1899,7 @@ rules:
     match: ipam.ip_address
     emit:
       type: ipam.ip_address
-      key: { address: "${key.address}" }
-      attrs: { address: "${attrs.address}", assigned_object: "${attrs.assigned_interface}" }
+      fields: { address: "${fields.address}", assigned_object: "${fields.assigned_interface}" }
   - name: rest
     match: "*"
     emit: passthrough
@@ -2021,10 +1923,10 @@ rules:
             .find(|o| o.type_name.as_str() == "ipam.ip_address")
             .unwrap();
         assert_eq!(
-            ip.attrs.get("assigned_object").unwrap().as_str().unwrap(),
+            ip.fields.get("assigned_object").unwrap().as_str().unwrap(),
             iface.uid.to_string()
         );
-        assert!(ip.attrs.get("assigned_interface").is_none());
+        assert!(ip.fields.get("assigned_interface").is_none());
     }
 
     const PASSTHROUGH_ALL: &str = r#"
@@ -2036,44 +1938,89 @@ rules:
 
     /// one device with no primary ip, over a schema in which every ip address is
     /// keyed in a vrf, a vrf imports route targets, and a tenant has no referrer.
-    fn device_without_ip() -> Inventory {
-        serde_json::from_value(json!({
+    fn device_without_ip() -> Tree {
+        tree(json!({
             "schema": { "types": {
-                "dcim.device": { "key": { "name": {"type":"string"} },
-                                 "fields": { "name": {"type":"string"},
-                                             "primary_ip4": {"type":"ref","target":"ipam.ipaddress","nullable":true} } },
-                "ipam.ipaddress": { "key": { "address": {"type":"string"},
-                                             "vrf": {"type":"ref","target":"ipam.vrf"} },
-                                    "fields": { "address": {"type":"string"} } },
-                "ipam.vrf": { "key": { "name": {"type":"string"} },
-                              "fields": { "import_targets": {"type":"list","item":{"type":"ref","target":"ipam.routetarget"}} } },
-                "ipam.routetarget": { "key": { "name": {"type":"string"} } },
-                "tenancy.tenant": { "key": { "name": {"type":"string"} } }
+                "dcim.device": { "key": ["name"], "fields": { "name": {"type":"string"}, "primary_ip4": {"type":"ref","target":"ipam.ipaddress","nullable":true} } },
+                "ipam.ipaddress": { "key": ["address", "vrf"], "fields": { "address": {"type":"string"}, "vrf": {"type":"ref","target":"ipam.vrf"} } },
+                "ipam.vrf": { "key": ["name"], "fields": { "name": {"type":"string"}, "import_targets": {"type":"list","item":{"type":"ref","target":"ipam.routetarget"}} } },
+                "ipam.routetarget": { "key": ["name"], "fields": { "name": {"type":"string"} } },
+                "tenancy.tenant": { "key": ["name"], "fields": { "name": {"type":"string"} } }
             }},
             "objects": [
                 { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.device",
-                  "key": {"name":"leaf1"}, "attrs": {"name":"leaf1", "primary_ip4": null} }
+                  "fields": { "name":"leaf1", "primary_ip4": null } }
             ]
         }))
-        .unwrap()
     }
 
     #[test]
     fn passthrough_carries_the_schema_of_a_ref_target_with_no_objects() {
         let input = device_without_ip();
-        let out = compile_map(&input, &spec(PASSTHROUGH_ALL)).unwrap();
+        let out = map(&input, &spec(PASSTHROUGH_ALL)).unwrap();
         assert_eq!(
             out.schema.types.get("ipam.ipaddress"),
-            input.schema.types.get("ipam.ipaddress")
+            input.schema().types.get("ipam.ipaddress")
         );
         assert_eq!(out.objects.len(), 1);
         assert_eq!(out.objects[0].uid, Uuid::from_u128(1));
     }
 
     #[test]
+    fn a_rule_reads_a_float_as_one_value_however_it_is_written() {
+        let site = |weight: JsonValue| {
+            tree(json!({
+                "schema": { "types": { "dcim.site": {
+                    "key": ["slug"],
+                    "fields": { "slug": { "type": "slug" }, "weight": { "type": "float" } }
+                } } },
+                "objects": [{
+                    "uid": Uuid::from_u128(1).to_string(),
+                    "type": "dcim.site",
+                    "fields": { "slug": "fra1", "weight": weight }
+                }]
+            }))
+        };
+        for weight in [json!(3), json!(3.0)] {
+            for selected in ["=3", "=3.0", "!=4"] {
+                let out = map(
+                    &site(weight.clone()),
+                    &spec(&format!(
+                        r#"
+schema:
+  types:
+    loc.site:
+      key: [name]
+      fields:
+        name: {{ type: string }}
+        label: {{ type: string }}
+        weight: {{ type: float }}
+rules:
+  - name: sites
+    match: "dcim.site[fields.weight{selected}]"
+    emit:
+      type: loc.site
+      fields:
+        name: "${{fields.slug}}"
+        label: "w-${{fields.weight}}"
+        weight: "${{fields.weight}}"
+"#
+                    )),
+                )
+                .unwrap();
+                assert_eq!(
+                    serde_json::to_string(&out.objects[0].fields).unwrap(),
+                    r#"{"label":"w-3.0","name":"fra1","weight":3.0}"#,
+                    "{weight} {selected}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn passthrough_carries_ref_targets_transitively() {
         let input = device_without_ip();
-        let out = compile_map(&input, &spec(PASSTHROUGH_ALL)).unwrap();
+        let out = map(&input, &spec(PASSTHROUGH_ALL)).unwrap();
         // the vrf through the ip's key, the route target through the vrf's list
         // items; nothing refers to the tenant.
         let carried: Vec<&str> = out.schema.types.keys().map(String::as_str).collect();
@@ -2096,7 +2043,7 @@ rules:
 schema:
   types:
     ipam.ipaddress:
-      key: { address: { type: ip_address } }
+      key: [address]
       fields: { address: { type: ip_address } }
 rules:
   - name: rest
@@ -2104,7 +2051,7 @@ rules:
     emit: passthrough
 "#,
         );
-        let out = compile_map(&input, &target).unwrap();
+        let out = map(&input, &target).unwrap();
         assert_eq!(
             out.schema.types.get("ipam.ipaddress"),
             target.schema.types.get("ipam.ipaddress")
@@ -2115,29 +2062,24 @@ rules:
 
     /// one device with no primary ip and two addresses of `ip_type`, over a
     /// schema in which the device refers to `ipam.ipaddress`.
-    fn device_and_two_ips(ip_type: &str) -> Inventory {
+    fn device_and_two_ips(ip_type: &str) -> Tree {
         let ip = |n: u128, address: &str| {
             json!({ "uid": Uuid::from_u128(n).to_string(), "type": ip_type,
-                    "key": {"address": address}, "attrs": {"address": address} })
+                    "fields": { "address": address } })
         };
-        serde_json::from_value(json!({
+        tree(json!({
             "schema": { "types": {
-                "dcim.device": { "key": { "name": {"type":"string"} },
-                                 "fields": { "name": {"type":"string"},
-                                             "primary_ip4": {"type":"ref","target":"ipam.ipaddress","nullable":true} } },
-                "ipam.ipaddress": { "key": { "address": {"type":"string"} },
-                                    "fields": { "address": {"type":"string"} } },
-                "src.ip": { "key": { "address": {"type":"string"} },
-                            "fields": { "address": {"type":"string"} } }
+                "dcim.device": { "key": ["name"], "fields": { "name": {"type":"string"}, "primary_ip4": {"type":"ref","target":"ipam.ipaddress","nullable":true} } },
+                "ipam.ipaddress": { "key": ["address"], "fields": { "address": {"type":"string"} } },
+                "src.ip": { "key": ["address"], "fields": { "address": {"type":"string"} } }
             }},
             "objects": [
                 { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.device",
-                  "key": {"name":"leaf1"}, "attrs": {"name":"leaf1", "primary_ip4": null} },
+                  "fields": { "name":"leaf1", "primary_ip4": null } },
                 ip(2, "10.0.0.1/32"),
                 ip(3, "10.0.0.2/32")
             ]
         }))
-        .unwrap()
     }
 
     #[test]
@@ -2153,7 +2095,7 @@ rules:
     emit: passthrough
 "#,
         );
-        let err = compile_map(&input, &dcim).unwrap_err();
+        let err = map(&input, &dcim).unwrap_err();
         assert!(
             err.to_string()
                 .contains("unknown ref target dcim.device.primary_ip4 -> ipam.ipaddress"),
@@ -2172,14 +2114,13 @@ rules:
     match: src.ip
     emit:
       type: ipam.ipaddress
-      key: { address: "${key.address}" }
-      attrs: { address: "${attrs.address}" }
+      fields: { address: "${fields.address}" }
   - name: rest
     match: "*"
     emit: passthrough
 "#,
         );
-        let err = compile_map(&input, &reshape).unwrap_err();
+        let err = map(&input, &reshape).unwrap_err();
         assert!(
             err.to_string().contains("unknown type: ipam.ipaddress"),
             "{err:#}"
@@ -2188,31 +2129,28 @@ rules:
 
     #[test]
     fn passthrough_skips_objects_another_rule_claimed() {
-        let input: Inventory = serde_json::from_value(json!({
-            "schema": { "types": { "dcim.site": { "key": {"slug":{"type":"slug"}},
-                                                  "fields": {"name":{"type":"string"}} } } },
+        let input = tree(json!({
+            "schema": { "types": { "dcim.site": { "key": ["slug"], "fields": { "slug":{"type":"slug"}, "name":{"type":"string"} } } } },
             "objects": [
                 { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.site",
-                  "key": {"slug":"fra1"}, "attrs": {"name":"fra1"} }
+                  "fields": { "slug":"fra1", "name":"fra1" } }
             ]
-        }))
-        .unwrap();
-        let out = compile_map(
+        }));
+        let out = map(
             &input,
             &spec(
                 r#"
 schema:
   types:
     dcim.site:
-      key: { slug: { type: slug } }
-      fields: { name: { type: string } }
+      key: [slug]
+      fields: { slug: { type: slug }, name: { type: string } }
 rules:
   - name: sites
     match: dcim.site
     emit:
       type: dcim.site
-      key: { slug: "${key.slug}" }
-      attrs: { name: "${attrs.name|upper}" }
+      fields: { slug: "${fields.slug}", name: "${fields.name|upper}" }
   - name: rest
     match: "*"
     emit: passthrough
@@ -2223,7 +2161,7 @@ rules:
         // reshaped by the specific rule; passthrough did not re-emit it.
         assert_eq!(out.objects.len(), 1);
         assert_eq!(
-            out.objects[0].attrs.get("name").unwrap().as_str().unwrap(),
+            out.objects[0].fields.get("name").unwrap().as_str().unwrap(),
             "FRA1"
         );
     }
@@ -2232,9 +2170,9 @@ rules:
     fn passthrough_with_group_by_is_an_error() {
         let input = input_inventory(json!([
             { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.site",
-              "key": {"k":"a"}, "attrs": {} }
+              "fields": { "k":"a" } }
         ]));
-        let err = compile_map(
+        let err = map(
             &input,
             &spec(
                 r#"
@@ -2258,11 +2196,12 @@ rules:
 
     #[test]
     fn selector_predicates_filter_matched_objects() {
-        let device = |n: u128, name: &str, attrs: JsonValue| {
-            let mut attrs = attrs;
-            attrs["label"] = json!(name);
+        let device = |n: u128, name: &str, fields: JsonValue| {
+            let mut fields = fields;
+            fields["label"] = json!(name);
+            fields["device"] = json!(name);
             json!({ "uid": Uuid::from_u128(n).to_string(), "type": "dcim.device",
-                    "key": { "device": name }, "attrs": attrs })
+                    "fields": fields })
         };
         let input = input_inventory(json!([
             device(1, "leaf-cisco", json!({ "role": "leaf", "vendor": "cisco", "tags": ["a"], "primary_ip": "10.0.0.1" })),
@@ -2271,69 +2210,70 @@ rules:
             device(4, "norole", json!({ "tags": ["a"] })),
             device(5, "nullrole", json!({ "role": null })),
             { "uid": Uuid::from_u128(11).to_string(), "type": "ipam.vlan",
-              "key": { "vid": 10 }, "attrs": { "enabled": true, "label": "v10" } },
+              "fields": { "vid": 10, "enabled": true, "label": "v10" } },
             { "uid": Uuid::from_u128(12).to_string(), "type": "ipam.vlan",
-              "key": { "vid": 20 }, "attrs": { "enabled": false, "label": "v20" } },
+              "fields": { "vid": 20, "enabled": false, "label": "v20" } },
             { "uid": Uuid::from_u128(13).to_string(), "type": "ipam.vlan",
-              "key": { "vid": 30 }, "attrs": { "enabled": true, "label": "v30" } }
+              "fields": { "vid": 30, "enabled": true, "label": "v30" } }
         ]));
         let template = r#"
 schema:
   types:
     fabric.node:
-      key:
+      key: [name]
+      fields:
         name: { type: slug }
 rules:
   - name: nodes
     match: "SELECTOR"
     emit:
       type: fabric.node
-      key:
-        name: "${attrs.label}"
+      fields:
+        name: "${fields.label}"
 "#;
         let names = |selector: &str| -> Vec<String> {
-            compile_map(&input, &spec(&template.replace("SELECTOR", selector)))
+            map(&input, &spec(&template.replace("SELECTOR", selector)))
                 .unwrap()
                 .objects
                 .iter()
-                .map(|o| o.key.get("name").unwrap().as_str().unwrap().to_string())
+                .map(|o| o.fields.get("name").unwrap().as_str().unwrap().to_string())
                 .collect()
         };
         let cases: &[(&str, &[&str])] = &[
             (
-                "dcim.device[attrs.role=leaf]",
+                "dcim.device[fields.role=leaf]",
                 &["leaf-arista", "leaf-cisco"],
             ),
             // several predicates are and-ed.
             (
-                "dcim.device[attrs.role=leaf][attrs.vendor=cisco]",
+                "dcim.device[fields.role=leaf][fields.vendor=cisco]",
                 &["leaf-cisco"],
             ),
             // `[field]` keeps present, non-null values; `[!field]` is its
             // complement, with both absent and null counting as missing.
-            ("dcim.device[attrs.primary_ip]", &["leaf-cisco"]),
+            ("dcim.device[fields.primary_ip]", &["leaf-cisco"]),
             (
-                "dcim.device[!attrs.primary_ip]",
+                "dcim.device[!fields.primary_ip]",
                 &["leaf-arista", "norole", "nullrole", "spine-cisco"],
             ),
             // `=` and `!=` both need a present, scalar field, so they do not
             // partition the way `[field]`/`[!field]` does: `norole` and
             // `nullrole` fall out of both.
-            ("dcim.device[attrs.role!=leaf]", &["spine-cisco"]),
-            ("dcim.device[!attrs.role]", &["norole", "nullrole"]),
+            ("dcim.device[fields.role!=leaf]", &["spine-cisco"]),
+            ("dcim.device[!fields.role]", &["norole", "nullrole"]),
             // a null renders no scalar either, so `=null` matches nothing.
-            ("dcim.device[attrs.role=null]", &[]),
+            ("dcim.device[fields.role=null]", &[]),
             // a list has no scalar rendering, so it matches neither operator,
             // while existence still sees it.
-            ("dcim.device[attrs.tags=a]", &[]),
-            ("dcim.device[attrs.tags!=a]", &[]),
+            ("dcim.device[fields.tags=a]", &[]),
+            ("dcim.device[fields.tags!=a]", &[]),
             (
-                "dcim.device[attrs.tags]",
+                "dcim.device[fields.tags]",
                 &["leaf-arista", "leaf-cisco", "norole", "spine-cisco"],
             ),
             // numbers and bools compare by their rendering.
-            ("ipam.vlan[key.vid=10]", &["v10"]),
-            ("ipam.vlan[attrs.enabled=true]", &["v10", "v30"]),
+            ("ipam.vlan[fields.vid=10]", &["v10"]),
+            ("ipam.vlan[fields.enabled=true]", &["v10", "v30"]),
         ];
         for (selector, expected) in cases {
             assert_eq!(names(selector), *expected, "{selector}");
@@ -2347,21 +2287,22 @@ rules:
         // multi-emit, so the relationship is wired explicitly through `uids`).
         let input = input_inventory(json!([
             { "uid": Uuid::from_u128(1).to_string(), "type": "net.fabric",
-              "key": { "fabric": "fra" }, "attrs": { "site": "fra1", "vrf": "blue" } }
+              "fields": { "fabric": "fra", "site": "fra1", "vrf": "blue" } }
         ]));
-        let out = compile_map(
+        let out = map(
             &input,
             &spec(
                 r#"
 schema:
   types:
     location.site:
-      key:
+      key: [slug]
+      fields:
         slug: { type: slug }
     net.vrf:
-      key:
-        name: { type: slug }
+      key: [name]
       fields:
+        name: { type: slug }
         site: { type: ref, target: location.site }
 rules:
   - name: fabric
@@ -2370,21 +2311,20 @@ rules:
       site:
         v5:
           type: "location.site"
-          stable: "slug=${attrs.site}"
+          stable: "slug=${fields.site}"
     emit:
       - type: location.site
-        key:
-          slug: "${attrs.site}"
+        fields:
+          slug: "${fields.site}"
         uid: "${uids.site}"
       - type: net.vrf
-        key:
-          name: "${attrs.vrf}"
+        fields:
+          name: "${fields.vrf}"
+          site: "${uids.site}"
         uid:
           v5:
             type: "net.vrf"
             stable: "${uid}#vrf"
-        attrs:
-          site: "${uids.site}"
 "#,
             ),
         )
@@ -2404,7 +2344,10 @@ rules:
         // the named uid pins the site identity and the vrf ref resolves to it,
         // passing reference-integrity validation.
         assert_eq!(site.uid, uid_v5("location.site", "slug=fra1"));
-        assert_eq!(vrf.attrs.get("site").unwrap(), &json!(site.uid.to_string()));
+        assert_eq!(
+            vrf.fields.get("site").unwrap(),
+            &json!(site.uid.to_string())
+        );
     }
 
     #[test]
@@ -2413,35 +2356,34 @@ rules:
         // collected into the vrf's `vlans` list.
         let input = input_inventory(json!([
             { "uid": Uuid::from_u128(1).to_string(), "type": "ipam.vlan",
-              "key": { "vid": 10 }, "attrs": { "vrf": "blue" } },
+              "fields": { "vid": 10, "vrf": "blue" } },
             { "uid": Uuid::from_u128(2).to_string(), "type": "ipam.vlan",
-              "key": { "vid": 20 }, "attrs": { "vrf": "blue" } },
+              "fields": { "vid": 20, "vrf": "blue" } },
             { "uid": Uuid::from_u128(3).to_string(), "type": "ipam.vlan",
-              "key": { "vid": 30 }, "attrs": { "vrf": "red" } }
+              "fields": { "vid": 30, "vrf": "red" } }
         ]));
-        let out = compile_map(
+        let out = map(
             &input,
             &spec(
                 r#"
 schema:
   types:
     ipam.vrf:
-      key:
-        name: { type: slug }
+      key: [name]
       fields:
+        name: { type: slug }
         vlans:
           type: list
           item: { type: int }
 rules:
   - name: vrfs
     match: "ipam.vlan"
-    group_by: "${attrs.vrf}"
+    group_by: "${fields.vrf}"
     emit:
       type: ipam.vrf
-      key:
+      fields:
         name: "${group.key}"
-      attrs:
-        vlans: "${group.items.key.vid}"
+        vlans: "${group.items.fields.vid}"
 "#,
             ),
         )
@@ -2452,15 +2394,15 @@ rules:
         let blue = out
             .objects
             .iter()
-            .find(|o| o.key.get("name").unwrap() == &json!("blue"))
+            .find(|o| o.fields.get("name").unwrap() == &json!("blue"))
             .unwrap();
         let red = out
             .objects
             .iter()
-            .find(|o| o.key.get("name").unwrap() == &json!("red"))
+            .find(|o| o.fields.get("name").unwrap() == &json!("red"))
             .unwrap();
-        assert_eq!(blue.attrs.get("vlans").unwrap(), &json!([10, 20]));
-        assert_eq!(red.attrs.get("vlans").unwrap(), &json!([30]));
+        assert_eq!(blue.fields.get("vlans").unwrap(), &json!([10, 20]));
+        assert_eq!(red.fields.get("vlans").unwrap(), &json!([30]));
     }
 
     #[test]
@@ -2470,38 +2412,40 @@ rules:
         // (and the null-is-missing convention the predicates use).
         let input = input_inventory(json!([
             { "uid": Uuid::from_u128(1).to_string(), "type": "ipam.vlan",
-              "key": { "vid": 10 }, "attrs": { "vrf": "blue", "name": "core" } },
+              "fields": { "vid": 10, "vrf": "blue", "name": "core" } },
             { "uid": Uuid::from_u128(2).to_string(), "type": "ipam.vlan",
-              "key": { "vid": 20 }, "attrs": { "vrf": "blue", "name": null } }
+              "fields": { "vid": 20, "vrf": "blue", "name": null } }
         ]));
-        let out = compile_map(
+        let out = map(
             &input,
             &spec(
                 r#"
 schema:
   types:
     ipam.vrf:
-      key:
-        name: { type: slug }
+      key: [name]
       fields:
+        name: { type: slug }
         names: { type: json }
 rules:
   - name: vrfs
     match: "ipam.vlan"
-    group_by: "${attrs.vrf}"
+    group_by: "${fields.vrf}"
     emit:
       type: ipam.vrf
-      key:
+      fields:
         name: "${group.key}"
-      attrs:
-        names: "${group.items.attrs.name}"
+        names: "${group.items.fields.name}"
 "#,
             ),
         )
         .unwrap();
 
         assert_eq!(out.objects.len(), 1);
-        assert_eq!(out.objects[0].attrs.get("names").unwrap(), &json!(["core"]));
+        assert_eq!(
+            out.objects[0].fields.get("names").unwrap(),
+            &json!(["core"])
+        );
     }
 
     #[test]
@@ -2511,33 +2455,32 @@ rules:
         let status_uid = Uuid::from_u128(9).to_string();
         let input = input_inventory(json!([
             { "uid": status_uid, "type": "extras.status",
-              "key": { "name": "active" }, "attrs": { "label": "Active" } },
+              "fields": { "name": "active", "label": "Active" } },
             { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.device",
-              "key": { "name": "leaf01" }, "attrs": { "status": status_uid } }
+              "fields": { "name": "leaf01", "status": status_uid } }
         ]));
-        let out = compile_map(
+        let out = map(
             &input,
             &spec(
                 r#"
 schema:
   types:
     dcim.device:
-      key:
-        name: { type: slug }
+      key: [name]
       fields:
+        name: { type: slug }
         status: { type: string }
 rules:
   - name: devices
     match: "dcim.device"
     lookups:
       status_label:
-        ref: "${attrs.status}"
-        get: "attrs.label"
+        ref: "${fields.status}"
+        get: "fields.label"
     emit:
       type: dcim.device
-      key:
-        name: "${key.name}"
-      attrs:
+      fields:
+        name: "${fields.name}"
         status: "${lookup.status_label}"
 "#,
             ),
@@ -2546,33 +2489,32 @@ rules:
 
         assert_eq!(out.objects.len(), 1);
         assert_eq!(
-            out.objects[0].attrs.get("status").unwrap(),
+            out.objects[0].fields.get("status").unwrap(),
             &json!("Active")
         );
     }
 
     /// the spec used by the `resolve_lookup` failure table: a single
-    /// device rule following `attrs.status` and reading `attrs.label` off it.
+    /// device rule following `fields.status` and reading `fields.label` off it.
     const LOOKUP_SPEC: &str = r#"
 schema:
   types:
     dcim.device:
-      key:
-        name: { type: slug }
+      key: [name]
       fields:
+        name: { type: slug }
         status: { type: string }
 rules:
   - name: devices
     match: "dcim.device"
     lookups:
       status_label:
-        ref: "${attrs.status}"
-        get: "attrs.label"
+        ref: "${fields.status}"
+        get: "fields.label"
     emit:
       type: dcim.device
-      key:
-        name: "${key.name}"
-      attrs:
+      fields:
+        name: "${fields.name}"
         status: "${lookup.status_label}"
 "#;
 
@@ -2581,7 +2523,7 @@ rules:
         let status_uid = Uuid::from_u128(9).to_string();
         let device = |status: &str| {
             json!({ "uid": Uuid::from_u128(1).to_string(), "type": "dcim.device",
-                    "key": { "name": "leaf01" }, "attrs": { "status": status } })
+                    "fields": { "name": "leaf01", "status": status } })
         };
         let cases = [
             (json!([device("not-a-uuid")]), "ref is not a valid uuid"),
@@ -2589,18 +2531,18 @@ rules:
                 json!([device(&Uuid::from_u128(99).to_string())]),
                 "is not in the input",
             ),
-            // the referent exists but carries no `attrs.label`.
+            // the referent exists but carries no `fields.label`.
             (
                 json!([
                     { "uid": status_uid, "type": "extras.status",
-                      "key": { "name": "active" }, "attrs": {} },
+                      "fields": { "name": "active" } },
                     device(&status_uid)
                 ]),
                 "is absent on",
             ),
         ];
         for (objects, expected) in cases {
-            let err = compile_map(&input_inventory(objects), &spec(LOOKUP_SPEC)).unwrap_err();
+            let err = map(&input_inventory(objects), &spec(LOOKUP_SPEC)).unwrap_err();
             assert!(err.to_string().contains(expected), "{err:#}");
         }
     }
@@ -2611,33 +2553,35 @@ rules:
         // reshaping it twice is refused naming both rules.
         let input = input_inventory(json!([
             { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.device",
-              "key": { "name": "leaf01" }, "attrs": {} }
+              "fields": { "name": "leaf01" } }
         ]));
-        let err = compile_map(
+        let err = map(
             &input,
             &spec(
                 r#"
 schema:
   types:
     a.node:
-      key:
+      key: [name]
+      fields:
         name: { type: slug }
     b.node:
-      key:
+      key: [name]
+      fields:
         name: { type: slug }
 rules:
   - name: as
     match: "dcim.device"
     emit:
       type: a.node
-      key:
-        name: "${key.name}"
+      fields:
+        name: "${fields.name}"
   - name: bs
     match: "dcim.device"
     emit:
       type: b.node
-      key:
-        name: "${key.name}"
+      fields:
+        name: "${fields.name}"
 "#,
             ),
         )
@@ -2653,24 +2597,25 @@ rules:
     fn emit_uid_template_must_be_a_valid_uuid() {
         let input = input_inventory(json!([
             { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.device",
-              "key": { "name": "leaf01" }, "attrs": {} }
+              "fields": { "name": "leaf01" } }
         ]));
-        let err = compile_map(
+        let err = map(
             &input,
             &spec(
                 r#"
 schema:
   types:
     lab.node:
-      key:
+      key: [name]
+      fields:
         name: { type: slug }
 rules:
   - name: nodes
     match: "dcim.device"
     emit:
       type: lab.node
-      key:
-        name: "${key.name}"
+      fields:
+        name: "${fields.name}"
       uid: "not-a-uuid"
 "#,
             ),
@@ -2688,28 +2633,29 @@ rules:
         // `derive_v5_uid` non-empty guard.
         let input = input_inventory(json!([
             { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.device",
-              "key": { "name": "leaf01" }, "attrs": { "blank": "" } }
+              "fields": { "name": "leaf01", "blank": "" } }
         ]));
-        let err = compile_map(
+        let err = map(
             &input,
             &spec(
                 r#"
 schema:
   types:
     lab.node:
-      key:
+      key: [name]
+      fields:
         name: { type: slug }
 rules:
   - name: nodes
     match: "dcim.device"
     emit:
       type: lab.node
-      key:
-        name: "${key.name}"
+      fields:
+        name: "${fields.name}"
       uid:
         v5:
           type: "lab.node"
-          stable: "${attrs.blank}"
+          stable: "${fields.blank}"
 "#,
             ),
         )
@@ -2739,7 +2685,7 @@ rules:
     #[test]
     fn transforms_block_errors_without_the_feature() {
         let input = input_inventory(json!([]));
-        let err = compile_map(
+        let err = map(
             &input,
             &spec(
                 r#"
@@ -2767,10 +2713,9 @@ transforms:
         fn inline_transform_derives_attr_end_to_end() {
             let input = input_inventory(json!([
                 { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.device",
-                  "key": { "name": "leaf01" },
-                  "attrs": { "address": "198.51.100.1/24", "platform": "nxos" } }
+                  "fields": { "name": "leaf01", "address": "198.51.100.1/24", "platform": "nxos" } }
             ]));
-            let out = compile_map(
+            let out = map(
                 &input,
                 &spec(
                     r#"
@@ -2788,9 +2733,9 @@ transforms:
 schema:
   types:
     ansible.host:
-      key:
-        name: { type: string }
+      key: [name]
       fields:
+        name: { type: string }
         ansible_host: { type: string }
         ansible_network_os: { type: string }
 rules:
@@ -2798,20 +2743,19 @@ rules:
     match: "dcim.device"
     emit:
       type: ansible.host
-      key:
-        name: "${key.name}"
-      attrs:
-        ansible_host: "${attrs.address|cidr_host}"
-        ansible_network_os: "${attrs.platform|ansible_os}"
+      fields:
+        name: "${fields.name}"
+        ansible_host: "${fields.address|cidr_host}"
+        ansible_network_os: "${fields.platform|ansible_os}"
 "#,
                 ),
             )
             .unwrap();
             assert_eq!(out.objects.len(), 1);
-            let attrs = &out.objects[0].attrs;
-            assert_eq!(attrs.get("ansible_host").unwrap(), &json!("198.51.100.1"));
+            let fields = &out.objects[0].fields;
+            assert_eq!(fields.get("ansible_host").unwrap(), &json!("198.51.100.1"));
             assert_eq!(
-                attrs.get("ansible_network_os").unwrap(),
+                fields.get("ansible_network_os").unwrap(),
                 &json!("cisco.nxos.nxos")
             );
         }
@@ -2822,9 +2766,9 @@ rules:
         fn typed_dict_return_fills_a_json_attr() {
             let input = input_inventory(json!([
                 { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.device",
-                  "key": { "name": "leaf01" }, "attrs": { "platform": "eos" } }
+                  "fields": { "name": "leaf01", "platform": "eos" } }
             ]));
-            let out = compile_map(
+            let out = map(
                 &input,
                 &spec(
                     r#"
@@ -2835,25 +2779,24 @@ transforms:
 schema:
   types:
     lab.node:
-      key:
-        name: { type: string }
+      key: [name]
       fields:
+        name: { type: string }
         profile: { type: json }
 rules:
   - name: nodes
     match: "dcim.device"
     emit:
       type: lab.node
-      key:
-        name: "${key.name}"
-      attrs:
-        profile: "${attrs.platform|profile}"
+      fields:
+        name: "${fields.name}"
+        profile: "${fields.platform|profile}"
 "#,
                 ),
             )
             .unwrap();
             assert_eq!(
-                out.objects[0].attrs.get("profile").unwrap(),
+                out.objects[0].fields.get("profile").unwrap(),
                 &json!({"os": "eos", "ports": [22, 830]})
             );
         }
@@ -2864,7 +2807,7 @@ rules:
         fn key_context_coerces_scalars_and_rejects_collections() {
             let input = input_inventory(json!([
                 { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.device",
-                  "key": { "name": "leaf01" }, "attrs": {} }
+                  "fields": { "name": "leaf01" } }
             ]));
             let scalar_spec = r#"
 transforms:
@@ -2874,21 +2817,22 @@ transforms:
 schema:
   types:
     lab.node:
-      key:
+      key: [name]
+      fields:
         name: { type: string }
 rules:
   - name: nodes
     match: "dcim.device"
     emit:
       type: lab.node
-      key:
-        name: "${key.name|n}"
+      fields:
+        name: "${fields.name|n}"
 "#;
-            let out = compile_map(&input, &spec(scalar_spec)).unwrap();
-            assert_eq!(out.objects[0].key.get("name").unwrap(), &json!("42"));
+            let out = map(&input, &spec(scalar_spec)).unwrap();
+            assert_eq!(out.objects[0].fields.get("name").unwrap(), &json!("42"));
 
             let collection_spec = scalar_spec.replace("return 42", "return [v]");
-            let err = compile_map(&input, &spec(&collection_spec)).unwrap_err();
+            let err = map(&input, &spec(&collection_spec)).unwrap_err();
             assert!(err.to_string().contains("must be a scalar"), "{err:#}");
         }
 
@@ -2899,7 +2843,7 @@ rules:
                 "transforms: {}",
                 "transforms:\n  file: a.star\n  inline: \"x = 1\"",
             ] {
-                let err = compile_map(&input, &spec(block)).unwrap_err();
+                let err = map(&input, &spec(block)).unwrap_err();
                 assert!(
                     err.to_string()
                         .contains("requires exactly one of file or inline"),
@@ -2933,25 +2877,26 @@ transforms:
 schema:
   types:
     lab.node:
-      key:
+      key: [name]
+      fields:
         name: { type: string }
 rules:
   - name: nodes
     match: "dcim.device"
     emit:
       type: lab.node
-      key:
-        name: "${attrs.address|loud_host}"
+      fields:
+        name: "${fields.address|loud_host}"
 "#,
             )
             .unwrap();
             let map_spec = load_map_spec(dir.path().join("map.yaml")).unwrap();
             let input = input_inventory(json!([
                 { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.device",
-                  "key": { "name": "leaf01" }, "attrs": { "address": "leaf01/24" } }
+                  "fields": { "name": "leaf01", "address": "leaf01/24" } }
             ]));
-            let out = compile_map(&input, &map_spec).unwrap();
-            assert_eq!(out.objects[0].key.get("name").unwrap(), &json!("LEAF01"));
+            let out = map(&input, &map_spec).unwrap();
+            assert_eq!(out.objects[0].fields.get("name").unwrap(), &json!("LEAF01"));
         }
 
         #[test]
@@ -3009,10 +2954,12 @@ transforms:
 schema:
   types:
     net.node:
-      key:
+      key: [name]
+      fields:
         name: { type: slug }
     net.port:
-      key:
+      key: [device, name]
+      fields:
         device: { type: ref, target: net.node }
         name: { type: slug }
 rules:
@@ -3020,27 +2967,27 @@ rules:
     match: "src.node"
     emit:
       type: net.node
-      key:
-        name: "${key.name}"
+      fields:
+        name: "${fields.name}"
   - name: ports
     match: "src.port"
     emit:
       type: net.port
-      key:
-        device: "${key.device}"
-        name: "${key.name}"
+      fields:
+        device: "${fields.device}"
+        name: "${fields.name}"
 "#;
         let node_src = Uuid::from_u128(1).to_string();
         let chain = |node_name: &str| {
             input_inventory(json!([
                 { "uid": node_src, "type": "src.node",
-                  "key": { "name": node_name }, "attrs": {} },
+                  "fields": { "name": node_name } },
                 { "uid": Uuid::from_u128(2).to_string(), "type": "src.port",
-                  "key": { "device": node_src, "name": "eth0" }, "attrs": {} }
+                  "fields": { "device": node_src, "name": "eth0" } }
             ]))
         };
-        let before = compile_map(&chain("leaf01"), &spec(yaml)).unwrap();
-        let after = compile_map(&chain("leaf09"), &spec(yaml)).unwrap();
+        let before = map(&chain("leaf01"), &spec(yaml)).unwrap();
+        let after = map(&chain("leaf09"), &spec(yaml)).unwrap();
         let uids = |inv: &Inventory| {
             inv.objects
                 .iter()
@@ -3053,7 +3000,7 @@ rules:
             .iter()
             .find(|o| o.type_name.as_str() == "net.port")
             .unwrap();
-        assert_eq!(port.key.get("device").unwrap(), &json!(node_src));
+        assert_eq!(port.fields.get("device").unwrap(), &json!(node_src));
     }
 
     /// a multi-emit assigns identity explicitly, a one-element list included,
@@ -3062,30 +3009,32 @@ rules:
     fn multi_emit_without_a_uid_is_a_spec_error() {
         let input = input_inventory(json!([
             { "uid": Uuid::from_u128(1).to_string(), "type": "src.site",
-              "key": { "slug": "fra1" }, "attrs": {} }
+              "fields": { "slug": "fra1" } }
         ]));
         let multi = r#"
 schema:
   types:
     dcim.site:
-      key:
+      key: [slug]
+      fields:
         slug: { type: slug }
     net.zone:
-      key:
+      key: [name]
+      fields:
         name: { type: slug }
 rules:
   - name: sites
     match: "src.site"
     emit:
       - type: dcim.site
-        key:
-          slug: "${key.slug}"
+        fields:
+          slug: "${fields.slug}"
         uid: "${uid}"
       - type: net.zone
-        key:
-          name: "z-${key.slug}"
+        fields:
+          name: "z-${fields.slug}"
 "#;
-        let err = compile_map(&input, &spec(multi)).unwrap_err();
+        let err = map(&input, &spec(multi)).unwrap_err();
         assert!(
             err.to_string()
                 .contains("rule sites: a multi-emit assigns identity explicitly"),
@@ -3097,17 +3046,18 @@ rules:
 schema:
   types:
     dcim.site:
-      key:
+      key: [slug]
+      fields:
         slug: { type: slug }
 rules:
   - name: sites
     match: "src.site"
     emit:
       - type: dcim.site
-        key:
-          slug: "${key.slug}"
+        fields:
+          slug: "${fields.slug}"
 "#;
-        let err = compile_map(&input, &spec(one_element)).unwrap_err();
+        let err = map(&input, &spec(one_element)).unwrap_err();
         assert!(err.to_string().contains("emit 1 (dcim.site)"), "{err:#}");
     }
 
@@ -3117,37 +3067,40 @@ rules:
     fn explicit_multi_identities_survive_reorder_and_insertion() {
         let input = input_inventory(json!([
             { "uid": Uuid::from_u128(5).to_string(), "type": "net.fabric",
-              "key": { "name": "fab1" }, "attrs": { "site": "fra1" } }
+              "fields": { "name": "fab1", "site": "fra1" } }
         ]));
         let schema = r#"
 schema:
   types:
     net.fabric:
-      key:
+      key: [name]
+      fields:
         name: { type: slug }
     location.site:
-      key:
+      key: [slug]
+      fields:
         slug: { type: slug }
     net.zone:
-      key:
+      key: [name]
+      fields:
         name: { type: slug }
 "#;
         let fabric = r#"      - type: net.fabric
-        key:
-          name: "${key.name}"
+        fields:
+          name: "${fields.name}"
         uid: "${uid}"
 "#;
         let site = r#"      - type: location.site
-        key:
-          slug: "${attrs.site}"
+        fields:
+          slug: "${fields.site}"
         uid:
           v5:
             type: "location.site"
             stable: "${uid}#site"
 "#;
         let zone = r#"      - type: net.zone
-        key:
-          name: "z-${attrs.site}"
+        fields:
+          name: "z-${fields.site}"
         uid:
           v5:
             type: "net.zone"
@@ -3165,9 +3118,9 @@ schema:
                 .map(|o| (o.type_name.as_str().to_string(), o.uid))
                 .collect::<BTreeMap<_, _>>()
         };
-        let ab = compile_map(&input, &spec(&build(&[fabric, site]))).unwrap();
-        let ba = compile_map(&input, &spec(&build(&[site, fabric]))).unwrap();
-        let abc = compile_map(&input, &spec(&build(&[zone, fabric, site]))).unwrap();
+        let ab = map(&input, &spec(&build(&[fabric, site]))).unwrap();
+        let ba = map(&input, &spec(&build(&[site, fabric]))).unwrap();
+        let abc = map(&input, &spec(&build(&[zone, fabric, site]))).unwrap();
         assert_eq!(uids(&ab), uids(&ba));
         for (type_name, uid) in uids(&ab) {
             assert_eq!(uids(&abc).get(&type_name), Some(&uid));
@@ -3184,7 +3137,7 @@ schema:
     fn composed_one_to_one_maps_preserve_identity() {
         let input = input_inventory(json!([
             { "uid": Uuid::from_u128(3).to_string(), "type": "src.site",
-              "key": { "slug": "fra1" }, "attrs": {} }
+              "fields": { "slug": "fra1" } }
         ]));
         let stage = |from: &str, to: &str| {
             format!(
@@ -3192,21 +3145,26 @@ schema:
 schema:
   types:
     {to}:
-      key:
+      key: [slug]
+      fields:
         slug: {{ type: slug }}
 rules:
   - name: s
     match: "{from}"
     emit:
       type: {to}
-      key:
-        slug: "${{key.slug}}"
+      fields:
+        slug: "${{fields.slug}}"
 "#
             )
         };
-        let mid = compile_map(&input, &spec(&stage("src.site", "mid.site"))).unwrap();
-        let via = compile_map(&mid, &spec(&stage("mid.site", "dcim.site"))).unwrap();
-        let direct = compile_map(&input, &spec(&stage("src.site", "dcim.site"))).unwrap();
+        let mid = map(&input, &spec(&stage("src.site", "mid.site"))).unwrap();
+        let via = map(
+            &Tree::join(mid.clone()).unwrap(),
+            &spec(&stage("mid.site", "dcim.site")),
+        )
+        .unwrap();
+        let direct = map(&input, &spec(&stage("src.site", "dcim.site"))).unwrap();
         assert_eq!(via.objects[0].uid, direct.objects[0].uid);
         assert_eq!(via.objects[0].uid, Uuid::from_u128(3));
     }
@@ -3219,39 +3177,38 @@ rules:
 schema:
   types:
     ipam.vrf:
-      key:
-        name: { type: slug }
+      key: [name]
       fields:
+        name: { type: slug }
         vlans: { type: int }
 rules:
   - name: vrfs
     match: "ipam.vlan"
-    group_by: "${attrs.vrf}"
+    group_by: "${fields.vrf}"
     emit:
       type: ipam.vrf
-      key:
+      fields:
         name: "${group.key}"
-      attrs:
         vlans: "${group.count}"
 "#;
         let vlans = |third_vrf: &str| {
             input_inventory(json!([
                 { "uid": Uuid::from_u128(1).to_string(), "type": "ipam.vlan",
-                  "key": { "vid": 10 }, "attrs": { "vrf": "blue" } },
+                  "fields": { "vid": 10, "vrf": "blue" } },
                 { "uid": Uuid::from_u128(2).to_string(), "type": "ipam.vlan",
-                  "key": { "vid": 20 }, "attrs": { "vrf": "blue" } },
+                  "fields": { "vid": 20, "vrf": "blue" } },
                 { "uid": Uuid::from_u128(3).to_string(), "type": "ipam.vlan",
-                  "key": { "vid": 30 }, "attrs": { "vrf": third_vrf } }
+                  "fields": { "vid": 30, "vrf": third_vrf } }
             ]))
         };
         let uid_of = |inv: &Inventory, name: &str| {
             inv.objects
                 .iter()
-                .find(|o| o.key.get("name").unwrap() == &json!(name))
+                .find(|o| o.fields.get("name").unwrap() == &json!(name))
                 .map(|o| o.uid)
         };
-        let before = compile_map(&vlans("red"), &spec(yaml)).unwrap();
-        let moved = compile_map(&vlans("blue"), &spec(yaml)).unwrap();
+        let before = map(&vlans("red"), &spec(yaml)).unwrap();
+        let moved = map(&vlans("blue"), &spec(yaml)).unwrap();
         assert_eq!(uid_of(&before, "blue"), uid_of(&moved, "blue"));
     }
 
@@ -3264,36 +3221,36 @@ rules:
 schema:
   types:
     src.vrf:
-      key:
+      key: [name]
+      fields:
         name: { type: slug }
     ipam.vrf:
-      key:
-        anchor: { type: string }
+      key: [anchor]
       fields:
+        anchor: { type: string }
         vlans: { type: int }
 rules:
   - name: vrfs-through
     match: "src.vrf"
     emit:
       type: src.vrf
-      key:
-        name: "${key.name}"
+      fields:
+        name: "${fields.name}"
   - name: vrfs
     match: "ipam.vlan"
-    group_by: "${attrs.vrf}"
+    group_by: "${fields.vrf}"
     emit:
       type: ipam.vrf
-      key:
+      fields:
         anchor: "${group.key}"
-      attrs:
         vlans: "${group.count}"
 "#;
         let world = |vrf_name: &str| {
             input_inventory(json!([
                 { "uid": vrf_src, "type": "src.vrf",
-                  "key": { "name": vrf_name }, "attrs": {} },
+                  "fields": { "name": vrf_name } },
                 { "uid": Uuid::from_u128(1).to_string(), "type": "ipam.vlan",
-                  "key": { "vid": 10 }, "attrs": { "vrf": vrf_src } }
+                  "fields": { "vid": 10, "vrf": vrf_src } }
             ]))
         };
         let aggregate = |inv: &Inventory| {
@@ -3303,8 +3260,8 @@ rules:
                 .map(|o| o.uid)
                 .unwrap()
         };
-        let before = compile_map(&world("blue"), &spec(yaml)).unwrap();
-        let after = compile_map(&world("azure"), &spec(yaml)).unwrap();
+        let before = map(&world("blue"), &spec(yaml)).unwrap();
+        let after = map(&world("azure"), &spec(yaml)).unwrap();
         assert_eq!(aggregate(&before), aggregate(&after));
     }
 
@@ -3314,16 +3271,17 @@ rules:
     fn uid_target_in_a_named_uid_is_an_error() {
         let input = input_inventory(json!([
             { "uid": Uuid::from_u128(1).to_string(), "type": "src.site",
-              "key": { "slug": "fra1" }, "attrs": {} }
+              "fields": { "slug": "fra1" } }
         ]));
-        let err = compile_map(
+        let err = map(
             &input,
             &spec(
                 r#"
 schema:
   types:
     dcim.site:
-      key:
+      key: [slug]
+      fields:
         slug: { type: slug }
 rules:
   - name: sites
@@ -3332,8 +3290,8 @@ rules:
       pin: target
     emit:
       type: dcim.site
-      key:
-        slug: "${key.slug}"
+      fields:
+        slug: "${fields.slug}"
 "#,
             ),
         )
@@ -3349,37 +3307,37 @@ rules:
 schema:
   types:
     extras.status:
-      key:
+      key: [name]
+      fields:
         name: { type: string }
     dcim.location:
-      key:
-        name: { type: string }
+      key: [name]
       fields:
+        name: { type: string }
         status: { type: ref, target: extras.status }
 objects:
   - type: extras.status
-    key: { name: Active }
+    fields: { name: Active }
     uid: { v5: { type: extras.status, stable: active } }
   - type: extras.status
-    key: { name: Planned }
+    fields: { name: Planned }
     uid: { v5: { type: extras.status, stable: planned } }
 rules:
   - name: sites
     match: dcim.site
     uids:
-      status: { v5: { type: extras.status, stable: "${attrs.status}" } }
+      status: { v5: { type: extras.status, stable: "${fields.status}" } }
     emit:
       type: dcim.location
-      key: { name: "${key.slug}" }
-      attrs: { status: "${uids.status}" }
+      fields: { name: "${fields.slug}", status: "${uids.status}" }
 "#;
 
-    fn two_sites() -> Inventory {
+    fn two_sites() -> Tree {
         input_inventory(json!([
             { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.site",
-              "key": { "slug": "fra1" }, "attrs": { "status": "active" } },
+              "fields": { "slug": "fra1", "status": "active" } },
             { "uid": Uuid::from_u128(2).to_string(), "type": "dcim.site",
-              "key": { "slug": "ber1" }, "attrs": { "status": "active" } }
+              "fields": { "slug": "ber1", "status": "active" } }
         ]))
     }
 
@@ -3387,7 +3345,7 @@ rules:
     fn spec_objects_are_emitted_once_and_referenced_by_rules() {
         // two sites share one status object the source does not model; the
         // spec declares it once and both locations reference it.
-        let out = compile_map(&two_sites(), &spec(STATUS_SPEC)).unwrap();
+        let out = map(&two_sites(), &spec(STATUS_SPEC)).unwrap();
         let statuses: Vec<_> = out
             .objects
             .iter()
@@ -3402,7 +3360,7 @@ rules:
             .filter(|o| o.type_name.as_str() == "dcim.location")
         {
             assert_eq!(
-                location.attrs.get("status").unwrap(),
+                location.fields.get("status").unwrap(),
                 &json!(active.to_string())
             );
         }
@@ -3410,37 +3368,36 @@ rules:
 
     #[test]
     fn spec_objects_are_emitted_with_no_matching_source() {
-        let out = compile_map(&input_inventory(json!([])), &spec(STATUS_SPEC)).unwrap();
+        let out = map(&input_inventory(json!([])), &spec(STATUS_SPEC)).unwrap();
         assert_eq!(out.objects.len(), 2);
     }
 
     #[test]
     fn spec_objects_can_reference_each_other_by_v5_expression() {
-        let out = compile_map(
+        let out = map(
             &input_inventory(json!([])),
             &spec(
                 r#"
 schema:
   types:
     dcim.manufacturer:
-      key:
-        slug: { type: slug }
+      key: [slug]
       fields:
+        slug: { type: slug }
         name: { type: string }
     dcim.device_type:
-      key:
-        slug: { type: slug }
+      key: [slug]
       fields:
+        slug: { type: slug }
         model: { type: string }
         manufacturer: { type: ref, target: dcim.manufacturer }
 objects:
   - type: dcim.manufacturer
-    key: { slug: nokia }
-    attrs: { name: Nokia }
+    fields: { slug: nokia, name: Nokia }
     uid: { v5: { type: dcim.manufacturer, stable: nokia } }
   - type: dcim.device_type
-    key: { slug: srlinux }
-    attrs:
+    fields:
+      slug: srlinux
       model: SR Linux
       manufacturer: { v5: { type: dcim.manufacturer, stable: nokia } }
     uid: { v5: { type: dcim.device_type, stable: srlinux } }
@@ -3460,32 +3417,34 @@ objects:
             .find(|o| o.type_name.as_str() == "dcim.device_type")
             .unwrap();
         assert_eq!(
-            device_type.attrs.get("manufacturer").unwrap(),
+            device_type.fields.get("manufacturer").unwrap(),
             &json!(manufacturer.uid.to_string())
         );
     }
 
     #[test]
     fn a_spec_object_ref_key_accepts_a_v5_expression() {
-        let out = compile_map(
+        let out = map(
             &input_inventory(json!([])),
             &spec(
                 r#"
 schema:
   types:
     dcim.device:
-      key:
+      key: [name]
+      fields:
         name: { type: slug }
     dcim.interface:
-      key:
+      key: [device, name]
+      fields:
         device: { type: ref, target: dcim.device }
         name: { type: string }
 objects:
   - type: dcim.device
-    key: { name: leaf01 }
+    fields: { name: leaf01 }
     uid: { v5: { type: dcim.device, stable: leaf01 } }
   - type: dcim.interface
-    key:
+    fields:
       device: { v5: { type: dcim.device, stable: leaf01 } }
       name: eth0
     uid: { v5: { type: dcim.interface, stable: leaf01:eth0 } }
@@ -3505,26 +3464,27 @@ objects:
             .find(|o| o.type_name.as_str() == "dcim.interface")
             .unwrap();
         assert_eq!(
-            interface.key.get("device").unwrap(),
+            interface.fields.get("device").unwrap(),
             &json!(device.uid.to_string())
         );
     }
 
     #[test]
     fn spec_object_nested_reference_fields_accept_v5_expressions() {
-        let out = compile_map(
+        let out = map(
             &input_inventory(json!([])),
             &spec(
                 r#"
 schema:
   types:
     extras.status:
-      key:
+      key: [name]
+      fields:
         name: { type: string }
     catalog.bundle:
-      key:
-        name: { type: string }
+      key: [name]
       fields:
+        name: { type: string }
         statuses: { type: list_ref, target: extras.status }
         ordered:
           type: list
@@ -3534,11 +3494,11 @@ schema:
           value: { type: ref, target: extras.status }
 objects:
   - type: extras.status
-    key: { name: Active }
+    fields: { name: Active }
     uid: { v5: { type: extras.status, stable: active } }
   - type: catalog.bundle
-    key: { name: default }
-    attrs:
+    fields:
+      name: default
       statuses:
         - { v5: { type: extras.status, stable: active } }
       ordered:
@@ -3562,37 +3522,41 @@ objects:
             .find(|o| o.type_name.as_str() == "catalog.bundle")
             .unwrap();
         let uid = status.uid.to_string();
-        assert_eq!(bundle.attrs.get("statuses").unwrap(), &json!([uid.clone()]));
-        assert_eq!(bundle.attrs.get("ordered").unwrap(), &json!([uid.clone()]));
         assert_eq!(
-            bundle.attrs.get("named").unwrap(),
+            bundle.fields.get("statuses").unwrap(),
+            &json!([uid.clone()])
+        );
+        assert_eq!(bundle.fields.get("ordered").unwrap(), &json!([uid.clone()]));
+        assert_eq!(
+            bundle.fields.get("named").unwrap(),
             &json!({ "primary": uid })
         );
     }
 
     #[test]
     fn invalid_spec_object_ref_expression_names_the_field() {
-        let err = compile_map(
+        let err = map(
             &input_inventory(json!([])),
             &spec(
                 r#"
 schema:
   types:
     dcim.manufacturer:
-      key:
+      key: [slug]
+      fields:
         slug: { type: slug }
     dcim.device_type:
-      key:
-        slug: { type: slug }
+      key: [slug]
       fields:
+        slug: { type: slug }
         manufacturer: { type: ref, target: dcim.manufacturer }
 objects:
   - type: dcim.manufacturer
-    key: { slug: nokia }
+    fields: { slug: nokia }
     uid: { v5: { type: dcim.manufacturer, stable: nokia } }
   - type: dcim.device_type
-    key: { slug: srlinux }
-    attrs:
+    fields:
+      slug: srlinux
       manufacturer: { v5: { type: dcim.manufacturer, stabel: nokia } }
     uid: { v5: { type: dcim.device_type, stable: srlinux } }
 "#,
@@ -3601,7 +3565,7 @@ objects:
         .unwrap_err();
         let message = format!("{err:#}");
         assert!(
-            message.contains("invalid uid expression in attrs.manufacturer"),
+            message.contains("invalid uid expression in dcim.device_type.manufacturer"),
             "{message}"
         );
         assert!(message.contains("stabel"), "{message}");
@@ -3609,21 +3573,21 @@ objects:
 
     #[test]
     fn a_v5_shaped_json_attr_on_a_spec_object_stays_json() {
-        let out = compile_map(
+        let out = map(
             &input_inventory(json!([])),
             &spec(
                 r#"
 schema:
   types:
     catalog.item:
-      key:
-        slug: { type: slug }
+      key: [slug]
       fields:
+        slug: { type: slug }
         metadata: { type: json }
 objects:
   - type: catalog.item
-    key: { slug: one }
-    attrs:
+    fields:
+      slug: one
       metadata: { v5: { type: not-a-ref, stable: untouched } }
     uid: { v5: { type: catalog.item, stable: one } }
 "#,
@@ -3631,25 +3595,26 @@ objects:
         )
         .unwrap();
         assert_eq!(
-            out.objects[0].attrs.get("metadata").unwrap(),
+            out.objects[0].fields.get("metadata").unwrap(),
             &json!({ "v5": { "type": "not-a-ref", "stable": "untouched" } })
         );
     }
 
     #[test]
     fn a_spec_object_needs_a_uid() {
-        let err = compile_map(
+        let err = map(
             &input_inventory(json!([])),
             &spec(
                 r#"
 schema:
   types:
     extras.status:
-      key:
+      key: [name]
+      fields:
         name: { type: string }
 objects:
   - type: extras.status
-    key: { name: Active }
+    fields: { name: Active }
 "#,
             ),
         )
@@ -3663,47 +3628,49 @@ objects:
 
     #[test]
     fn a_spec_object_has_no_source_vars() {
-        let err = compile_map(
+        let err = map(
             &input_inventory(json!([])),
             &spec(
                 r#"
 schema:
   types:
     extras.status:
-      key:
+      key: [name]
+      fields:
         name: { type: string }
 objects:
   - type: extras.status
-    key: { name: "${key.name}" }
+    fields: { name: "${fields.name}" }
     uid: { v5: { type: extras.status, stable: x } }
 "#,
             ),
         )
         .unwrap_err();
-        assert!(format!("{err:#}").contains("key.name"), "{err:#}");
+        assert!(format!("{err:#}").contains("fields.name"), "{err:#}");
     }
 
     #[test]
     fn a_spec_object_colliding_with_a_rule_emit_fails_validation() {
-        let err = compile_map(
+        let err = map(
             &two_sites(),
             &spec(
                 r#"
 schema:
   types:
     dcim.location:
-      key:
+      key: [name]
+      fields:
         name: { type: string }
 objects:
   - type: dcim.location
-    key: { name: fra1 }
+    fields: { name: fra1 }
     uid: { v5: { type: dcim.location, stable: fra1 } }
 rules:
   - name: sites
     match: dcim.site
     emit:
       type: dcim.location
-      key: { name: "${key.slug}" }
+      fields: { name: "${fields.slug}" }
 "#,
             ),
         )

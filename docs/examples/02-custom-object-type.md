@@ -15,7 +15,7 @@ netbox requires of a device) and one type netbox does not ship:
 
 ```yaml
     ops.maintenance_window:
-      key: {name: {type: slug}}
+      key: [name]
       fields:
         name: {type: slug}
         starts_at: {type: datetime}
@@ -26,8 +26,8 @@ netbox requires of a device) and one type netbox does not ship:
 alembic resolves each type against netbox's object types. the `dcim.*`
 types are native and go to their normal
 endpoints. `ops.maintenance_window` is not, so `apply --provision`
-provisions it as a custom object type (with a field per schema key and
-field) through the netbox custom objects plugin, then creates the
+provisions it as a custom object type (with a field per schema field)
+through the netbox custom objects plugin, then creates the
 object under `/api/plugins/custom-objects/`. its `device` field is an
 ordinary `ref`, resolved to the native device's backend id like any
 other reference.

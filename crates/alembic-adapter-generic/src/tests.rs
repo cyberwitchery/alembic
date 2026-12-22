@@ -1,7 +1,8 @@
 use super::*;
 use alembic_adapter_sdk::StateData;
-use alembic_core::{FieldSchema, FieldType, Key, TypeSchema};
-use alembic_engine::StateStore;
+use alembic_core::tree::read_value;
+use alembic_core::{FieldSchema, FieldType, Key, Node, Ref, Uid, Value};
+use alembic_engine::{lift, ObservedState, StateStore};
 use httpmock::prelude::*;
 use httpmock::Method::PATCH;
 
@@ -9,30 +10,42 @@ fn new_state_store() -> StateStore {
     StateStore::new(None, StateData::default())
 }
 
+fn endpoint(
+    path: &str,
+    results_path: Option<&str>,
+    delete: DeleteStrategy,
+    update: &str,
+) -> EndpointConfig {
+    EndpointConfig {
+        path: path.to_string(),
+        results_path: results_path.map(str::to_string),
+        next_path: None,
+        id_path: "id".to_string(),
+        delete_strategy: delete,
+        update_method: update.to_string(),
+    }
+}
+
 fn test_config(base_url: &str) -> GenericConfig {
-    let mut types = BTreeMap::new();
-    types.insert(
-        "device".to_string(),
-        EndpointConfig {
-            path: "/api/devices".to_string(),
-            results_path: Some("results".to_string()),
-            next_path: None,
-            id_path: "id".to_string(),
-            delete_strategy: DeleteStrategy::Standard,
-            update_method: "PATCH".to_string(),
-        },
-    );
-    types.insert(
-        "site".to_string(),
-        EndpointConfig {
-            path: "/api/sites".to_string(),
-            results_path: None,
-            next_path: None,
-            id_path: "id".to_string(),
-            delete_strategy: DeleteStrategy::None,
-            update_method: "PUT".to_string(),
-        },
-    );
+    let types = BTreeMap::from([
+        (
+            "device".to_string(),
+            endpoint(
+                "/api/devices",
+                Some("results"),
+                DeleteStrategy::Standard,
+                "PATCH",
+            ),
+        ),
+        (
+            "site".to_string(),
+            endpoint("/api/sites", None, DeleteStrategy::None, "PUT"),
+        ),
+        (
+            "interface".to_string(),
+            endpoint("/api/interfaces", None, DeleteStrategy::Standard, "PATCH"),
+        ),
+    ]);
     GenericConfig {
         base_url: base_url.to_string(),
         headers: BTreeMap::new(),
@@ -40,89 +53,113 @@ fn test_config(base_url: &str) -> GenericConfig {
     }
 }
 
+fn required(r#type: FieldType) -> FieldSchema {
+    FieldSchema {
+        required: true,
+        ..field_schema(r#type)
+    }
+}
+
+fn ref_to(target: &str) -> FieldType {
+    FieldType::Ref {
+        target: target.to_string(),
+    }
+}
+
+fn type_schema<const N: usize>(key: &[&str], fields: [(&str, FieldSchema); N]) -> TypeSchema {
+    TypeSchema {
+        key: key.iter().map(|name| name.to_string()).collect(),
+        fields: fields
+            .into_iter()
+            .map(|(name, field)| (name.to_string(), field))
+            .collect(),
+    }
+}
+
+/// device and site keyed on `name`, and interface keyed on its device and `name`.
 fn test_schema() -> Schema {
-    let mut types = BTreeMap::new();
-
-    let mut device_fields = BTreeMap::new();
-    device_fields.insert(
-        "name".to_string(),
-        FieldSchema {
-            r#type: FieldType::String,
-            required: true,
-            nullable: false,
-            description: None,
-            format: None,
-            pattern: None,
-        },
-    );
-    device_fields.insert(
-        "site".to_string(),
-        FieldSchema {
-            r#type: FieldType::Ref {
-                target: "site".to_string(),
-            },
-            required: true,
-            nullable: false,
-            description: None,
-            format: None,
-            pattern: None,
-        },
-    );
-
-    let mut device_key = BTreeMap::new();
-    device_key.insert(
-        "name".to_string(),
-        FieldSchema {
-            r#type: FieldType::String,
-            required: true,
-            nullable: false,
-            description: None,
-            format: None,
-            pattern: None,
-        },
-    );
-    types.insert(
-        "device".to_string(),
-        TypeSchema {
-            key: device_key,
-            fields: device_fields,
-        },
-    );
-
-    let mut site_fields = BTreeMap::new();
-    site_fields.insert(
-        "name".to_string(),
-        FieldSchema {
-            r#type: FieldType::String,
-            required: true,
-            nullable: false,
-            description: None,
-            format: None,
-            pattern: None,
-        },
-    );
-
-    let mut site_key = BTreeMap::new();
-    site_key.insert(
-        "name".to_string(),
-        FieldSchema {
-            r#type: FieldType::String,
-            required: true,
-            nullable: false,
-            description: None,
-            format: None,
-            pattern: None,
-        },
-    );
-    types.insert(
-        "site".to_string(),
-        TypeSchema {
-            key: site_key,
-            fields: site_fields,
-        },
-    );
-
+    let types = BTreeMap::from([
+        (
+            "device".to_string(),
+            type_schema(
+                &["name"],
+                [
+                    ("name", required(FieldType::String)),
+                    ("site", required(ref_to("site"))),
+                ],
+            ),
+        ),
+        (
+            "site".to_string(),
+            type_schema(&["name"], [("name", required(FieldType::String))]),
+        ),
+        (
+            "interface".to_string(),
+            type_schema(
+                &["device", "name"],
+                [
+                    ("device", required(ref_to("device"))),
+                    ("name", required(FieldType::String)),
+                ],
+            ),
+        ),
+    ]);
     Schema { types }
+}
+
+/// `fields` as `type_schema` types them, a ref as the uid written.
+fn typed_fields(type_schema: Option<&TypeSchema>, fields: serde_json::Value) -> Fields {
+    let serde_json::Value::Object(fields) = fields else {
+        panic!("fields must be an object");
+    };
+    fields
+        .into_iter()
+        .map(|(name, raw)| {
+            let value = match type_schema.and_then(|schema| schema.fields.get(&name)) {
+                Some(field) => read_value(&field.r#type, &raw),
+                None => Value::Json(raw),
+            };
+            (name, value)
+        })
+        .collect()
+}
+
+/// a node of `type_name` as `schema` declares it, or keyed on `name` when it
+/// does not.
+fn node_in(schema: &Schema, type_name: &str, uid: Uid, fields: serde_json::Value) -> Node {
+    let type_schema = schema.types.get(type_name);
+    let ty = match type_schema {
+        Some(type_schema) => Type::of(type_name, type_schema),
+        None => std::sync::Arc::new(Type::new(type_name, ["name"])),
+    };
+    Node::new(uid, ty, typed_fields(type_schema, fields))
+}
+
+fn node(type_name: &str, uid: Uid, fields: serde_json::Value) -> Node {
+    node_in(&test_schema(), type_name, uid, fields)
+}
+
+/// a key of plain string fields.
+fn key(fields: serde_json::Value) -> Key {
+    Key(typed_fields(None, fields)
+        .into_iter()
+        .map(|(name, value)| match value {
+            Value::Json(serde_json::Value::String(text)) => (name, Value::str(text)),
+            other => (name, other),
+        })
+        .collect())
+}
+
+/// read `types` and bring the result into uid space under `state`.
+async fn read_lifted(
+    adapter: &GenericAdapter,
+    schema: &Schema,
+    types: &[&str],
+    state: &StateStore,
+) -> Result<ObservedState> {
+    let types: Vec<TypeName> = types.iter().map(|name| TypeName::new(*name)).collect();
+    let observation = adapter.read(schema, &types, state).await?;
+    lift(&observation, state)?.identified()
 }
 
 fn empty_schema() -> Schema {
@@ -184,161 +221,6 @@ fn test_parse_backend_id() {
     }
 }
 
-enum Body {
-    Ok(serde_json::Value),
-    Err(&'static str),
-    MissingRef,
-}
-
-// these drive resolve_attrs (which delegates to the shared engine
-// build_request_body), exercising the generic encode closure for int/string
-// backend ids, the ref/list-ref resolution and MissingRef path surfaced by the
-// shared helper, refs nested in list and map fields (matching netbox/nautobot),
-// and the null passthrough that clears a nullable field.
-#[test]
-fn test_resolve_attrs() {
-    let uid = |n: u128| Uid::from_u128(0x550e8400_e29b_41d4_a716_446655440000 + n);
-    let ref_to = |target: &str| FieldType::Ref {
-        target: target.to_string(),
-    };
-    let cases = vec![
-        (
-            "f",
-            ref_to("site"),
-            false,
-            serde_json::json!({"f": uid(0).to_string()}),
-            vec![("site", uid(0), BackendId::Int(123))],
-            Body::Ok(serde_json::json!({"f": 123})),
-        ),
-        (
-            "f",
-            FieldType::ListRef {
-                target: "tag".to_string(),
-            },
-            false,
-            serde_json::json!({"f": [uid(1).to_string(), uid(2).to_string()]}),
-            vec![
-                ("tag", uid(1), BackendId::Int(1)),
-                ("tag", uid(2), BackendId::String("abc".to_string())),
-            ],
-            Body::Ok(serde_json::json!({"f": [1, "abc"]})),
-        ),
-        // the encode closure for a string backend id.
-        (
-            "f",
-            ref_to("site"),
-            false,
-            serde_json::json!({"f": uid(0).to_string()}),
-            vec![("site", uid(0), BackendId::String("abc-123".to_string()))],
-            Body::Ok(serde_json::json!({"f": "abc-123"})),
-        ),
-        // an unresolved ref uid still surfaces the shared MissingRef error.
-        (
-            "f",
-            ref_to("site"),
-            false,
-            serde_json::json!({"f": uid(0).to_string()}),
-            vec![],
-            Body::Err("missing referenced uid"),
-        ),
-        // a null value for a nullable ref must pass straight through as json null
-        // (to clear the field on the backend), not reach the ref encoder and error
-        // with "ref value must be a uuid string".
-        (
-            "f",
-            ref_to("site"),
-            true,
-            serde_json::json!({"f": null}),
-            vec![],
-            Body::Ok(serde_json::json!({"f": null})),
-        ),
-        (
-            "name",
-            FieldType::String,
-            false,
-            serde_json::json!({"name": "site1"}),
-            vec![],
-            Body::Ok(serde_json::json!({"name": "site1"})),
-        ),
-        (
-            "name",
-            FieldType::String,
-            false,
-            serde_json::json!({"unknown_field": "value"}),
-            vec![],
-            Body::Err("missing schema for field"),
-        ),
-        (
-            "members",
-            FieldType::List {
-                item: Box::new(ref_to("site")),
-            },
-            false,
-            serde_json::json!({"members": [uid(0).to_string()]}),
-            vec![("site", uid(0), BackendId::Int(123))],
-            Body::Ok(serde_json::json!({"members": [123]})),
-        ),
-        (
-            "links",
-            FieldType::Map {
-                value: Box::new(ref_to("site")),
-            },
-            false,
-            serde_json::json!({"links": {"primary": uid(0).to_string()}}),
-            vec![("site", uid(0), BackendId::String("dev-9".to_string()))],
-            Body::Ok(serde_json::json!({"links": {"primary": "dev-9"}})),
-        ),
-        // the nested uid cannot be resolved, and the retry loop needs MissingRef.
-        (
-            "members",
-            FieldType::List {
-                item: Box::new(ref_to("site")),
-            },
-            false,
-            serde_json::json!({"members": [uid(0).to_string()]}),
-            vec![],
-            Body::MissingRef,
-        ),
-    ];
-    for (field, field_type, nullable, attrs, bound, expected) in cases {
-        let label = format!("{field_type:?} {attrs}");
-        let mut resolved = ResolvedIds::default();
-        for (type_name, uid, id) in bound {
-            resolved.insert(type_name, uid, id);
-        }
-        let type_schema = TypeSchema {
-            key: BTreeMap::new(),
-            fields: BTreeMap::from([(
-                field.to_string(),
-                FieldSchema {
-                    nullable,
-                    ..field_schema(field_type)
-                },
-            )]),
-        };
-        let attrs: JsonMap = attrs
-            .as_object()
-            .unwrap()
-            .clone()
-            .into_iter()
-            .collect::<BTreeMap<_, _>>()
-            .into();
-        let result = resolve_attrs(&attrs, &type_schema, &resolved);
-        match expected {
-            Body::Ok(body) => assert_eq!(result.unwrap(), body, "{label}"),
-            Body::Err(message) => {
-                let err = result.unwrap_err();
-                assert!(err.to_string().contains(message), "{label}: {err}");
-            }
-            Body::MissingRef => {
-                let err = result.unwrap_err();
-                assert!(is_missing_ref_error(err.as_ref()), "{label}: {err}");
-            }
-        }
-    }
-}
-
-// tests for GenericAdapter::new
 #[test]
 fn test_generic_adapter_new_invalid_header_name() {
     let mut config = test_config("http://example.com");
@@ -397,25 +279,30 @@ async fn test_observe_resolves_ref_ids_to_uids() {
     let adapter = GenericAdapter::new(config).unwrap();
     let schema = test_schema();
 
-    let observed = adapter
+    // the read names the backend id; the lift turns it into the uid state binds.
+    let observation = adapter
         .read(&schema, &[TypeName::new("device".to_string())], &state)
         .await
         .unwrap();
-
     mock.assert();
+    assert_eq!(
+        observation.objects()[0].fields.get("site"),
+        Some(&Value::Ref(Ref::new("site", BackendId::Int(7))))
+    );
+
+    let observed = lift(&observation, &state).unwrap().identified().unwrap();
     let device = observed.objects().next().expect("expected observed device");
     assert_eq!(
-        device.attrs.get("site"),
-        Some(&serde_json::Value::String(site_uid.to_string()))
+        device.node.fields.get("site"),
+        Some(&Value::Ref(Ref::new("site", site_uid)))
     );
 }
 
 #[tokio::test]
 async fn test_import_resolves_bare_ref_ids_from_the_observation() {
     // generic refs are bare backend ids with no key material behind them, so
-    // with no state nothing but an index bootstrapped from the observation puts
-    // the device's `site` in the uid space the imported site object lives in.
-    // this is the second import of an already-adopted backend.
+    // with no state only the site as this read returned it puts the device's
+    // `site` in the uid space the imported site object lives in.
     let server = MockServer::start();
     let _devices = server.mock(|when, then| {
         when.method(GET).path("/api/devices");
@@ -431,6 +318,12 @@ async fn test_import_resolves_bare_ref_ids_from_the_observation() {
             .header("content-type", "application/json")
             .json_body(serde_json::json!([{"id": 1, "name": "FRA1"}]));
     });
+    let _interfaces = server.mock(|when, then| {
+        when.method(GET).path("/api/interfaces");
+        then.status(200)
+            .header("content-type", "application/json")
+            .json_body(serde_json::json!([{"id": 3, "name": "eth0", "device": 2}]));
+    });
 
     let adapter = GenericAdapter::new(test_config(&server.base_url())).unwrap();
     let schema = test_schema();
@@ -440,27 +333,27 @@ async fn test_import_resolves_bare_ref_ids_from_the_observation() {
         .await
         .unwrap();
 
-    let validation = alembic_core::validate_inventory(&report.inventory);
-    assert!(
-        validation.errors.is_empty(),
-        "imported inventory must validate: {:?}",
-        validation.errors
-    );
-
     let object_of = |type_name: &str| {
         report
-            .inventory
-            .objects
+            .nodes()
             .iter()
-            .find(|object| object.type_name.as_str() == type_name)
+            .find(|object| object.type_name().as_str() == type_name)
             .unwrap_or_else(|| panic!("no {type_name} in the imported inventory"))
     };
     assert_eq!(
         object_of("device")
-            .attrs
+            .fields
             .get("site")
-            .and_then(|v| v.as_str()),
-        Some(object_of("site").uid.to_string().as_str())
+            .and_then(|value| value.as_ref()),
+        Some(&alembic_core::Ref::new("site", object_of("site").uid))
+    );
+    // a ref in a key resolves the same way, before the uid it decides.
+    assert_eq!(
+        object_of("interface")
+            .fields
+            .get("device")
+            .and_then(|value| value.as_ref()),
+        Some(&alembic_core::Ref::new("device", object_of("device").uid))
     );
 }
 
@@ -480,6 +373,13 @@ async fn test_observe_all_types() {
             .json_body(serde_json::json!([{"id": 1, "name": "site1"}]));
     });
 
+    let interface_mock = server.mock(|when, then| {
+        when.method(GET).path("/api/interfaces");
+        then.status(200)
+            .header("content-type", "application/json")
+            .json_body(serde_json::json!([]));
+    });
+
     let config = test_config(&server.base_url());
     let adapter = GenericAdapter::new(config).unwrap();
     let schema = test_schema();
@@ -489,6 +389,7 @@ async fn test_observe_all_types() {
 
     device_mock.assert();
     site_mock.assert();
+    interface_mock.assert();
     assert_eq!(state.len(), 2);
 }
 
@@ -513,7 +414,7 @@ async fn test_observe_string_id() {
         .unwrap();
 
     assert_eq!(state.len(), 1);
-    let obj = state.objects().next().unwrap();
+    let obj = &state.objects()[0];
     assert_eq!(
         obj.backend_id,
         Some(BackendId::String("uuid-123".to_string()))
@@ -566,47 +467,18 @@ async fn test_observe_missing_schema() {
     assert!(err.to_string().contains("missing schema for"));
 }
 
-/// site keyed on `slug`, which is declared in `fields:` only when `declared`.
-fn slug_keyed_site_schema(declared: bool) -> Schema {
-    let mut fields = BTreeMap::new();
-    fields.insert("name".to_string(), field_schema(FieldType::String));
-    if declared {
-        fields.insert("slug".to_string(), field_schema(FieldType::Slug));
+/// site keyed on `slug`.
+fn slug_keyed_site_schema() -> Schema {
+    let site = type_schema(
+        &["slug"],
+        [
+            ("name", field_schema(FieldType::String)),
+            ("slug", field_schema(FieldType::Slug)),
+        ],
+    );
+    Schema {
+        types: BTreeMap::from([("site".to_string(), site)]),
     }
-    let mut key = BTreeMap::new();
-    key.insert("slug".to_string(), field_schema(FieldType::Slug));
-
-    let mut types = BTreeMap::new();
-    types.insert("site".to_string(), TypeSchema { key, fields });
-    Schema { types }
-}
-
-#[tokio::test]
-async fn test_observe_undeclared_key_field_names_the_type_and_the_field() {
-    let server = MockServer::start();
-    server.mock(|when, then| {
-        when.method(GET).path("/api/sites");
-        then.status(200)
-            .header("content-type", "application/json")
-            .json_body(serde_json::json!([{"id": 1, "name": "FRA1"}]));
-    });
-
-    let config = test_config(&server.base_url());
-    let adapter = GenericAdapter::new(config).unwrap();
-
-    let err = adapter
-        .read(
-            &slug_keyed_site_schema(false),
-            &[TypeName::new("site".to_string())],
-            &new_state_store(),
-        )
-        .await
-        .unwrap_err();
-
-    let msg = format!("{err:#}");
-    assert!(msg.contains("build key for site at /api/sites/1"), "{msg}");
-    assert!(msg.contains("`fields:`"), "{msg}");
-    assert!(msg.contains("missing key field slug"), "{msg}");
 }
 
 #[tokio::test]
@@ -629,96 +501,45 @@ async fn test_apply_create_then_observe_round_trips_the_key() {
 
     let config = test_config(&server.base_url());
     let adapter = GenericAdapter::new(config).unwrap();
-    let schema = slug_keyed_site_schema(true);
+    let schema = slug_keyed_site_schema();
     let state_store = new_state_store();
 
     let uid = Uid::new_v4();
-    let mut key = BTreeMap::new();
-    key.insert("slug".to_string(), serde_json::json!("fra1"));
-    let key = Key::from(key);
-    let mut attrs = BTreeMap::new();
-    attrs.insert("name".to_string(), serde_json::json!("FRA1"));
-    attrs.insert("slug".to_string(), serde_json::json!("fra1"));
-
+    let desired = node_in(
+        &schema,
+        "site",
+        uid,
+        serde_json::json!({"name": "FRA1", "slug": "fra1"}),
+    );
     let ops = vec![Op::Create {
         uid,
         type_name: TypeName::new("site".to_string()),
-        desired: alembic_core::Object {
-            uid,
-            type_name: TypeName::new("site".to_string()),
-            key: key.clone(),
-            attrs: attrs.into(),
-            source: None,
-        },
+        desired: desired.clone(),
     }];
 
     adapter.write(&schema, &ops, &state_store).await.unwrap();
     create.assert();
 
-    let observed = adapter
-        .read(&schema, &[TypeName::new("site".to_string())], &state_store)
+    let observed = read_lifted(&adapter, &schema, &["site"], &state_store)
         .await
         .unwrap();
     list.assert();
 
     let obj = observed.objects().next().unwrap();
-    assert_eq!(obj.key, key);
-    assert_eq!(obj.backend_id, Some(BackendId::Int(1)));
-}
-
-/// a create op for a slug-keyed site, with the attrs the caller supplies.
-fn slug_keyed_site_create(attrs: Vec<(&str, serde_json::Value)>) -> Vec<Op> {
-    let uid = Uid::new_v4();
-    let mut key = BTreeMap::new();
-    key.insert("slug".to_string(), serde_json::json!("fra1"));
-    let mut map = BTreeMap::new();
-    for (name, value) in attrs {
-        map.insert(name.to_string(), value);
+    assert_eq!(obj.node.key(), desired.key());
+    // the read keeps what the schema does not declare (`id`), so compare the
+    // fields written.
+    for (field, value) in &desired.fields {
+        assert_eq!(obj.node.fields.get(field), Some(value), "{field}");
     }
-    vec![Op::Create {
-        uid,
-        type_name: TypeName::new("site".to_string()),
-        desired: alembic_core::Object {
-            uid,
-            type_name: TypeName::new("site".to_string()),
-            key: Key::from(key),
-            attrs: map.into(),
-            source: None,
-        },
-    }]
-}
-
-#[tokio::test]
-async fn test_create_conflict_key_field_absent_from_attrs_names_the_object() {
-    let server = MockServer::start();
-    server.mock(|when, then| {
-        when.method(POST).path("/api/sites");
-        then.status(409);
-    });
-
-    let config = test_config(&server.base_url());
-    let adapter = GenericAdapter::new(config).unwrap();
-    let ops = slug_keyed_site_create(vec![("name", serde_json::json!("FRA1"))]);
-
-    let err = adapter
-        .write(&slug_keyed_site_schema(false), &ops, &new_state_store())
-        .await
-        .unwrap_err();
-
-    let msg = format!("{err:#}");
-    assert!(
-        msg.contains(r#"build key for site {"slug":"fra1"}"#),
-        "{msg}"
-    );
-    assert!(msg.contains("`attrs:`"), "{msg}");
-    assert!(msg.contains("missing key field slug"), "{msg}");
+    assert_eq!(obj.backend_id, Some(BackendId::Int(1)));
 }
 
 #[tokio::test]
 async fn test_create_conflict_lookup_of_a_keyless_object_names_the_endpoint() {
     // the inventory is right, the objects on the backend are not: they were
-    // created before the key field was declared, so the recovery lookup rebuilds
-    // a key from a response that does not carry one.
+    // created before the key field was declared, so the recovery lookup lists
+    // an object that does not carry one.
     let server = MockServer::start();
     server.mock(|when, then| {
         when.method(POST).path("/api/sites");
@@ -733,20 +554,30 @@ async fn test_create_conflict_lookup_of_a_keyless_object_names_the_endpoint() {
 
     let config = test_config(&server.base_url());
     let adapter = GenericAdapter::new(config).unwrap();
-    let ops = slug_keyed_site_create(vec![
-        ("name", serde_json::json!("FRA1")),
-        ("slug", serde_json::json!("fra1")),
-    ]);
+    let schema = slug_keyed_site_schema();
+    let uid = Uid::new_v4();
+    let ops = vec![Op::Create {
+        uid,
+        type_name: TypeName::new("site".to_string()),
+        desired: node_in(
+            &schema,
+            "site",
+            uid,
+            serde_json::json!({"name": "FRA1", "slug": "fra1"}),
+        ),
+    }];
 
     let err = adapter
-        .write(&slug_keyed_site_schema(true), &ops, &new_state_store())
+        .write(&schema, &ops, &new_state_store())
         .await
         .unwrap_err();
 
     let msg = format!("{err:#}");
-    assert!(msg.contains("build key for site at /api/sites"), "{msg}");
+    assert!(
+        msg.contains("/api/sites lists site 1 without its key field `slug`"),
+        "{msg}"
+    );
     assert!(msg.contains("`fields:`"), "{msg}");
-    assert!(msg.contains("missing key field slug"), "{msg}");
 }
 
 #[tokio::test]
@@ -774,40 +605,21 @@ async fn test_apply_create_retries_out_of_order_dependencies() {
     let site_uid = Uid::new_v4();
     let device_uid = Uid::new_v4();
 
-    let mut site_key = BTreeMap::new();
-    site_key.insert("name".to_string(), serde_json::json!("fra1"));
-    let mut site_attrs = BTreeMap::new();
-    site_attrs.insert("name".to_string(), serde_json::json!("fra1"));
-
-    let mut device_key = BTreeMap::new();
-    device_key.insert("name".to_string(), serde_json::json!("leaf01"));
-    let mut device_attrs = BTreeMap::new();
-    device_attrs.insert("name".to_string(), serde_json::json!("leaf01"));
-    device_attrs.insert("site".to_string(), serde_json::json!(site_uid.to_string()));
-
     // intentionally place the dependent object first to assert retry behavior.
     let ops = vec![
         Op::Create {
             uid: device_uid,
             type_name: TypeName::new("device".to_string()),
-            desired: alembic_core::Object {
-                uid: device_uid,
-                type_name: TypeName::new("device".to_string()),
-                key: Key::from(device_key),
-                attrs: device_attrs.into(),
-                source: None,
-            },
+            desired: node(
+                "device",
+                device_uid,
+                serde_json::json!({"name": "leaf01", "site": site_uid.to_string()}),
+            ),
         },
         Op::Create {
             uid: site_uid,
             type_name: TypeName::new("site".to_string()),
-            desired: alembic_core::Object {
-                uid: site_uid,
-                type_name: TypeName::new("site".to_string()),
-                key: Key::from(site_key),
-                attrs: site_attrs.into(),
-                source: None,
-            },
+            desired: node("site", site_uid, serde_json::json!({"name": "fra1"})),
         },
     ];
 
@@ -846,22 +658,14 @@ async fn test_apply_update_patch() {
     let adapter = GenericAdapter::new(config).unwrap();
     let schema = test_schema();
 
-    let mut key = BTreeMap::new();
-    key.insert("name".to_string(), serde_json::json!("updated"));
-    let mut attrs = BTreeMap::new();
-    attrs.insert("name".to_string(), serde_json::json!("updated"));
-    attrs.insert("site".to_string(), serde_json::json!(site_uid.to_string()));
-
     let ops = vec![Op::Update {
         uid,
         type_name: TypeName::new("device".to_string()),
-        desired: alembic_core::Object {
+        desired: node(
+            "device",
             uid,
-            type_name: TypeName::new("device".to_string()),
-            key: Key::from(key),
-            attrs: attrs.into(),
-            source: None,
-        },
+            serde_json::json!({"name": "updated", "site": site_uid.to_string()}),
+        ),
         backend_id: Some(BackendId::Int(42)),
         changes: vec![],
     }];
@@ -895,17 +699,7 @@ async fn test_apply_update_of_an_object_created_in_the_same_write() {
     let schema = test_schema();
 
     let uid = Uid::new_v4();
-    let mut key = BTreeMap::new();
-    key.insert("name".to_string(), serde_json::json!("leaf01"));
-    let mut attrs = BTreeMap::new();
-    attrs.insert("name".to_string(), serde_json::json!("leaf01"));
-    let desired = alembic_core::Object {
-        uid,
-        type_name: TypeName::new("device".to_string()),
-        key: Key::from(key),
-        attrs: attrs.into(),
-        source: None,
-    };
+    let desired = node("device", uid, serde_json::json!({"name": "leaf01"}));
 
     let ops = vec![
         Op::Create {
@@ -953,17 +747,7 @@ async fn test_resumed_apply_updates_an_object_an_earlier_run_created() {
     let schema = test_schema();
 
     let uid = Uid::new_v4();
-    let mut key = BTreeMap::new();
-    key.insert("name".to_string(), serde_json::json!("leaf01"));
-    let mut attrs = BTreeMap::new();
-    attrs.insert("name".to_string(), serde_json::json!("leaf01"));
-    let desired = alembic_core::Object {
-        uid,
-        type_name: TypeName::new("device".to_string()),
-        key: Key::from(key),
-        attrs: attrs.into(),
-        source: None,
-    };
+    let desired = node("device", uid, serde_json::json!({"name": "leaf01"}));
     let ops = vec![
         Op::Create {
             uid,
@@ -1021,21 +805,10 @@ async fn test_apply_update_put() {
     let adapter = GenericAdapter::new(config).unwrap();
     let schema = test_schema();
 
-    let mut key = BTreeMap::new();
-    key.insert("name".to_string(), serde_json::json!("updated"));
-    let mut attrs = BTreeMap::new();
-    attrs.insert("name".to_string(), serde_json::json!("updated"));
-
     let ops = vec![Op::Update {
         uid,
         type_name: TypeName::new("site".to_string()),
-        desired: alembic_core::Object {
-            uid,
-            type_name: TypeName::new("site".to_string()),
-            key: Key::from(key),
-            attrs: attrs.into(),
-            source: None,
-        },
+        desired: node("site", uid, serde_json::json!({"name": "updated"})),
         backend_id: Some(BackendId::Int(42)),
         changes: vec![],
     }];
@@ -1058,13 +831,11 @@ async fn test_apply_delete_standard() {
     let schema = test_schema();
 
     let uid = Uid::new_v4();
-    let mut key = BTreeMap::new();
-    key.insert("name".to_string(), serde_json::json!("to-delete"));
 
     let ops = vec![Op::Delete {
         uid,
         type_name: TypeName::new("device".to_string()),
-        key: Key::from(key),
+        key: key(serde_json::json!({"name": "to-delete"})),
         backend_id: Some(BackendId::Int(42)),
         refs: Default::default(),
     }];
@@ -1097,39 +868,19 @@ fn site_write_mocks(server: &MockServer) -> (httpmock::Mock<'_>, httpmock::Mock<
 /// alongside its deletes, and the ones that land when a delete is refused late.
 fn site_write_ops() -> Vec<Op> {
     let create_uid = Uid::new_v4();
-    let mut create_key = BTreeMap::new();
-    create_key.insert("name".to_string(), serde_json::json!("new-site"));
-    let mut create_attrs = BTreeMap::new();
-    create_attrs.insert("name".to_string(), serde_json::json!("new-site"));
 
     let update_uid = Uid::new_v4();
-    let mut update_key = BTreeMap::new();
-    update_key.insert("name".to_string(), serde_json::json!("renamed"));
-    let mut update_attrs = BTreeMap::new();
-    update_attrs.insert("name".to_string(), serde_json::json!("renamed"));
 
     vec![
         Op::Create {
             uid: create_uid,
             type_name: TypeName::new("site".to_string()),
-            desired: alembic_core::Object {
-                uid: create_uid,
-                type_name: TypeName::new("site".to_string()),
-                key: Key::from(create_key),
-                attrs: create_attrs.into(),
-                source: None,
-            },
+            desired: node("site", create_uid, serde_json::json!({"name": "new-site"})),
         },
         Op::Update {
             uid: update_uid,
             type_name: TypeName::new("site".to_string()),
-            desired: alembic_core::Object {
-                uid: update_uid,
-                type_name: TypeName::new("site".to_string()),
-                key: Key::from(update_key),
-                attrs: update_attrs.into(),
-                source: None,
-            },
+            desired: node("site", update_uid, serde_json::json!({"name": "renamed"})),
             backend_id: Some(BackendId::Int(42)),
             changes: vec![],
         },
@@ -1137,12 +888,10 @@ fn site_write_ops() -> Vec<Op> {
 }
 
 fn delete_op(type_name: &str, key_name: &str, backend_id: Option<BackendId>) -> Op {
-    let mut key = BTreeMap::new();
-    key.insert("name".to_string(), serde_json::json!(key_name));
     Op::Delete {
         uid: Uid::new_v4(),
         type_name: TypeName::new(type_name.to_string()),
-        key: Key::from(key),
+        key: key(serde_json::json!({"name": key_name})),
         backend_id,
         refs: Default::default(),
     }
@@ -1215,37 +964,6 @@ async fn test_apply_delete_refusal_names_every_cause() {
 }
 
 #[tokio::test]
-async fn test_apply_update_missing_backend_id() {
-    let config = test_config("http://example.com");
-    let adapter = GenericAdapter::new(config).unwrap();
-    let schema = test_schema();
-
-    let uid = Uid::new_v4();
-    let mut key = BTreeMap::new();
-    key.insert("name".to_string(), serde_json::json!("test"));
-    let mut attrs = BTreeMap::new();
-    attrs.insert("name".to_string(), serde_json::json!("test"));
-
-    let ops = vec![Op::Update {
-        uid,
-        type_name: TypeName::new("site".to_string()),
-        desired: alembic_core::Object {
-            uid,
-            type_name: TypeName::new("site".to_string()),
-            key: Key::from(key),
-            attrs: attrs.into(),
-            source: None,
-        },
-        backend_id: None,
-        changes: vec![],
-    }];
-
-    let state = new_state_store();
-    let err = adapter.write(&schema, &ops, &state).await.unwrap_err();
-    assert!(err.to_string().contains("update requires backend id"));
-}
-
-#[tokio::test]
 async fn test_apply_create_string_id() {
     let server = MockServer::start();
     let mock = server.mock(|when, then| {
@@ -1260,21 +978,11 @@ async fn test_apply_create_string_id() {
     let schema = test_schema();
 
     let uid = Uid::new_v4();
-    let mut key = BTreeMap::new();
-    key.insert("name".to_string(), serde_json::json!("new-site"));
-    let mut attrs = BTreeMap::new();
-    attrs.insert("name".to_string(), serde_json::json!("new-site"));
 
     let ops = vec![Op::Create {
         uid,
         type_name: TypeName::new("site".to_string()),
-        desired: alembic_core::Object {
-            uid,
-            type_name: TypeName::new("site".to_string()),
-            key: Key::from(key),
-            attrs: attrs.into(),
-            source: None,
-        },
+        desired: node("site", uid, serde_json::json!({"name": "new-site"})),
     }];
 
     let state = new_state_store();
@@ -1293,21 +1001,11 @@ async fn test_apply_unknown_type() {
     let schema = test_schema();
 
     let uid = Uid::new_v4();
-    let mut key = BTreeMap::new();
-    key.insert("name".to_string(), serde_json::json!("test"));
-    let mut attrs = BTreeMap::new();
-    attrs.insert("name".to_string(), serde_json::json!("test"));
 
     let ops = vec![Op::Create {
         uid,
         type_name: TypeName::new("unknown".to_string()),
-        desired: alembic_core::Object {
-            uid,
-            type_name: TypeName::new("unknown".to_string()),
-            key: Key::from(key),
-            attrs: attrs.into(),
-            source: None,
-        },
+        desired: node("unknown", uid, serde_json::json!({"name": "test"})),
     }];
 
     let state = new_state_store();
@@ -1404,21 +1102,11 @@ async fn write_site_create_conflict() -> anyhow::Result<ApplyReport> {
     let schema = test_schema();
 
     let uid = Uid::new_v4();
-    let mut key = BTreeMap::new();
-    key.insert("name".to_string(), serde_json::json!("fra1"));
-    let mut attrs = BTreeMap::new();
-    attrs.insert("name".to_string(), serde_json::json!("fra1"));
 
     let ops = vec![Op::Create {
         uid,
         type_name: TypeName::new("site".to_string()),
-        desired: alembic_core::Object {
-            uid,
-            type_name: TypeName::new("site".to_string()),
-            key: Key::from(key),
-            attrs: attrs.into(),
-            source: None,
-        },
+        desired: node("site", uid, serde_json::json!({"name": "fra1"})),
     }];
 
     let mut state = new_state_store();
@@ -1460,21 +1148,11 @@ async fn test_apply_create_conflict_with_two_key_matches_is_refused() {
     let schema = test_schema();
 
     let uid = Uid::new_v4();
-    let mut key = BTreeMap::new();
-    key.insert("name".to_string(), serde_json::json!("fra1"));
-    let mut attrs = BTreeMap::new();
-    attrs.insert("name".to_string(), serde_json::json!("fra1"));
 
     let ops = vec![Op::Create {
         uid,
         type_name: TypeName::new("site".to_string()),
-        desired: alembic_core::Object {
-            uid,
-            type_name: TypeName::new("site".to_string()),
-            key: Key::from(key),
-            attrs: attrs.into(),
-            source: None,
-        },
+        desired: node("site", uid, serde_json::json!({"name": "fra1"})),
     }];
 
     let state = new_state_store();
@@ -1486,6 +1164,57 @@ async fn test_apply_create_conflict_with_two_key_matches_is_refused() {
     );
     assert!(chain.contains("backend ids 7, 9"), "{chain}");
     assert!(chain.contains("cannot pick one"), "{chain}");
+}
+
+#[tokio::test]
+async fn test_apply_create_conflict_recovers_a_ref_keyed_object() {
+    // the listed key holds the parent's backend id and the desired key its
+    // uid: they meet in backend ids, so the same name under another device is
+    // not a match.
+    let server = MockServer::start();
+    let create = server.mock(|when, then| {
+        when.method(POST)
+            .path("/api/interfaces")
+            .json_body(serde_json::json!({"device": 5, "name": "eth0"}));
+        then.status(409);
+    });
+    let lookup = server.mock(|when, then| {
+        when.method(GET).path("/api/interfaces");
+        then.status(200)
+            .header("content-type", "application/json")
+            .json_body(serde_json::json!([
+                {"id": 31, "name": "eth0", "device": 6},
+                {"id": 30, "name": "eth0", "device": 5},
+                {"id": 32, "name": "eth1", "device": 5}
+            ]));
+    });
+
+    let mut state = new_state_store();
+    let device_uid = Uid::new_v4();
+    state.set_backend_id(
+        TypeName::new("device".to_string()),
+        device_uid,
+        BackendId::Int(5),
+    );
+
+    let adapter = GenericAdapter::new(test_config(&server.base_url())).unwrap();
+    let uid = Uid::new_v4();
+    let ops = vec![Op::Create {
+        uid,
+        type_name: TypeName::new("interface".to_string()),
+        desired: node(
+            "interface",
+            uid,
+            serde_json::json!({"device": device_uid.to_string(), "name": "eth0"}),
+        ),
+    }];
+
+    let report = adapter.write(&test_schema(), &ops, &state).await.unwrap();
+    create.assert();
+    lookup.assert();
+    assert_eq!(report.applied.len(), 1);
+    assert_eq!(report.applied[0].backend_id, Some(BackendId::Int(30)));
+    assert!(report.applied[0].adopted);
 }
 
 #[tokio::test]
@@ -1503,13 +1232,11 @@ async fn test_apply_delete_tolerates_not_found() {
     let schema = test_schema();
 
     let uid = Uid::new_v4();
-    let mut key = BTreeMap::new();
-    key.insert("name".to_string(), serde_json::json!("to-delete"));
 
     let ops = vec![Op::Delete {
         uid,
         type_name: TypeName::new("device".to_string()),
-        key: Key::from(key),
+        key: key(serde_json::json!({"name": "to-delete"})),
         backend_id: Some(BackendId::Int(42)),
         refs: Default::default(),
     }];
@@ -1608,16 +1335,17 @@ fn paged_config(base_url: &str, next_path: &str) -> GenericConfig {
     config
 }
 
-fn observed_names(state: &ObservedState) -> Vec<String> {
+fn observed_names(state: &Observation) -> Vec<String> {
     let mut names: Vec<String> = state
         .objects()
-        .filter_map(|object| object.attrs.get("name")?.as_str().map(str::to_string))
+        .iter()
+        .filter_map(|object| object.fields.get("name")?.as_str().map(str::to_string))
         .collect();
     names.sort();
     names
 }
 
-async fn read_devices(config: GenericConfig) -> Result<ObservedState> {
+async fn read_devices(config: GenericConfig) -> Result<Observation> {
     let adapter = GenericAdapter::new(config)?;
     adapter
         .read(
@@ -1990,22 +1718,15 @@ async fn test_apply_create_conflict_recovers_across_a_page_boundary() {
     let adapter = GenericAdapter::new(paged_config(&server.base_url(), "next")).unwrap();
 
     let uid = Uid::new_v4();
-    let mut key = BTreeMap::new();
-    key.insert("name".to_string(), serde_json::json!("leaf02"));
-    let mut attrs = BTreeMap::new();
-    attrs.insert("name".to_string(), serde_json::json!("leaf02"));
-    attrs.insert("site".to_string(), serde_json::json!(site_uid.to_string()));
 
     let ops = vec![Op::Create {
         uid,
         type_name: TypeName::new("device".to_string()),
-        desired: alembic_core::Object {
+        desired: node(
+            "device",
             uid,
-            type_name: TypeName::new("device".to_string()),
-            key: Key::from(key),
-            attrs: attrs.into(),
-            source: None,
-        },
+            serde_json::json!({"name": "leaf02", "site": site_uid.to_string()}),
+        ),
     }];
 
     let report = adapter.write(&test_schema(), &ops, &state).await.unwrap();

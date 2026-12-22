@@ -1,18 +1,12 @@
 //! inventory file loading with include/import support.
 
-use crate::render::UidV5Spec;
-use crate::transform::resolve_ref_exprs;
-use crate::{
-    explain_parse_error, report_to_result_with_sources, validate, DocumentKind, InputError,
-};
-use alembic_core::ir::ParsedSchema;
-use alembic_core::{Inventory, Schema, Scope, SourceLocation, Uid};
+use crate::{explain_parse_error, DocumentKind, InputError};
+use alembic_core::authored::{Inventory, Object, Scope};
+use alembic_core::tree::UidExpr;
+use alembic_core::{Schema, SourceLocation, Tree, Uid};
 use anyhow::{anyhow, Context, Result};
-use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::Deserialize;
-use serde_json::Value as JsonValue;
 use std::collections::{BTreeSet, HashMap};
-use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -25,100 +19,16 @@ struct InventoryFile {
     #[serde(default)]
     imports: Vec<String>,
     #[serde(default)]
-    schema: Option<ParsedSchema>,
+    schema: Option<Schema>,
     #[serde(default)]
     scope: Option<Scope>,
     #[serde(default)]
-    objects: Vec<AuthoredObject>,
+    objects: Vec<Object>,
 }
 
-/// an object as written in an inventory file: its uid may be a `v5:` expression.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AuthoredObject {
-    uid: AuthoredUid,
-    #[serde(rename = "type", alias = "kind")]
-    type_name: alembic_core::TypeName,
-    key: alembic_core::Key,
-    #[serde(default)]
-    attrs: alembic_core::JsonMap,
-}
-
-/// a uuid string, or `{ v5: { type, stable } }` minted to `uid_v5(type, stable)`,
-/// the uid a map spec mints for the same pair.
-#[derive(Debug)]
-struct AuthoredUid(Uid);
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UidExpr {
-    v5: UidV5Spec,
-}
-
-impl UidExpr {
-    fn mint(&self) -> std::result::Result<Uid, &'static str> {
-        let UidV5Spec { type_name, stable } = &self.v5;
-        if type_name.trim().is_empty() || stable.trim().is_empty() {
-            return Err("uid v5 requires non-empty type and stable values");
-        }
-        Ok(alembic_core::uid_v5(type_name, stable))
-    }
-}
-
-// dispatched on the value's shape, like map's `EmitUid`, so a typo inside `v5:`
-// reports the field rather than "did not match any variant".
-impl<'de> Deserialize<'de> for AuthoredUid {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        struct AuthoredUidVisitor;
-
-        fn read_as_number<E: de::Error>() -> E {
-            E::custom("uid reads as a number; quote it")
-        }
-
-        impl<'de> Visitor<'de> for AuthoredUidVisitor {
-            type Value = AuthoredUid;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a uuid string or a `v5:` mapping")
-            }
-
-            fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<AuthoredUid, E> {
-                Uid::deserialize(de::value::StrDeserializer::<E>::new(value)).map(AuthoredUid)
-            }
-
-            // an unquoted uuid of only digits reads as a number, its text already
-            // lost: 32 digits as an integer, a leading zero or an `e` as a float.
-            fn visit_u128<E: de::Error>(self, _: u128) -> std::result::Result<AuthoredUid, E> {
-                Err(read_as_number())
-            }
-
-            fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<AuthoredUid, E> {
-                Err(read_as_number())
-            }
-
-            fn visit_map<A: MapAccess<'de>>(
-                self,
-                map: A,
-            ) -> std::result::Result<AuthoredUid, A::Error> {
-                let expr = UidExpr::deserialize(de::value::MapAccessDeserializer::new(map))?;
-                expr.mint().map(AuthoredUid).map_err(de::Error::custom)
-            }
-        }
-
-        deserializer.deserialize_any(AuthoredUidVisitor)
-    }
-}
-
-/// load a inventory file (yaml or json) and merge any includes.
-pub fn load_inventory(path: impl AsRef<Path>) -> Result<Inventory> {
-    let inventory = load_inventory_unvalidated(path)?;
-    report_to_result_with_sources(validate(&inventory), &inventory.objects)?;
-    Ok(inventory)
-}
-
-/// load and merge an inventory without validating it, for a caller that reports
-/// the validation errors itself rather than failing on the load.
-pub fn load_inventory_unvalidated(path: impl AsRef<Path>) -> Result<Inventory> {
+/// load an inventory file (yaml or json), merge any includes, and join it with
+/// its schema. [`InputError::Refused`] carries what validation reports.
+pub fn load_inventory(path: impl AsRef<Path>) -> Result<Tree> {
     let mut visited = BTreeSet::new();
     let mut objects = Vec::new();
     let mut schema: Option<Schema> = None;
@@ -127,21 +37,19 @@ pub fn load_inventory_unvalidated(path: impl AsRef<Path>) -> Result<Inventory> {
     load_recursive(path, &mut visited, &mut objects, &mut schema, &mut scope)?;
     let schema = schema
         .ok_or_else(|| InputError::Invalid("inventory is missing a schema block".to_string()))?;
-    for object in &mut objects {
-        resolve_ref_expressions(object, &schema)?;
-    }
-    Ok(Inventory {
+    let inventory = Inventory {
         schema,
         scope,
         objects,
-    })
+    };
+    Ok(Tree::join(inventory).map_err(InputError::Refused)?)
 }
 
 /// recursive loader with cycle-safe include handling.
 fn load_recursive(
     path: &Path,
     visited: &mut BTreeSet<PathBuf>,
-    objects: &mut Vec<alembic_core::Object>,
+    objects: &mut Vec<Object>,
     schema: &mut Option<Schema>,
     scope: &mut Option<Scope>,
 ) -> Result<()> {
@@ -178,95 +86,21 @@ fn load_recursive(
         load_recursive(&include_path, visited, objects, schema, scope)?;
     }
 
-    let expanded_schema = if let Some(parsed_schema) = inventory.schema {
-        Some(
-            ParsedSchema::expanded(parsed_schema, &canonical).with_context(|| {
-                InputError::Invalid(format!("parse schema: {}", canonical.display()))
-            })?,
-        )
-    } else {
-        None
-    };
-
-    merge_schema(schema, expanded_schema)?;
+    merge_schema(schema, inventory.schema)?;
     merge_scope(scope, inventory.scope)?;
 
     // set source location on each object from this file, with line numbers.
     // the uid->line index is built once per file (one pass), not rescanned per
     // object, so loading is linear in file size rather than objects x lines.
     let uid_lines = index_uid_lines(&content);
-    for object in inventory.objects {
-        let uid = object.uid.0;
-        let source = match uid_lines.get(&uid) {
+    for mut object in inventory.objects {
+        object.source = Some(match uid_lines.get(&object.uid) {
             Some(&n) => SourceLocation::file_line(&canonical, n),
             None => SourceLocation::file(&canonical),
-        };
-        objects.push(alembic_core::Object {
-            uid,
-            type_name: object.type_name,
-            key: object.key,
-            attrs: object.attrs,
-            source: Some(source),
         });
+        objects.push(object);
     }
 
-    Ok(())
-}
-
-/// resolve `v5:` expressions in an object's ref-typed key fields and attrs. it
-/// runs on the merged schema, which any included file may have declared; a json
-/// attr holding a `v5` key stays json.
-fn resolve_ref_expressions(object: &mut alembic_core::Object, schema: &Schema) -> Result<()> {
-    let Some(type_schema) = schema.types.get(object.type_name.as_str()) else {
-        // validation reports an undeclared type.
-        return Ok(());
-    };
-    let place = match &object.source {
-        Some(source) => format!("{source}: "),
-        None => String::new(),
-    };
-    let uid = object.uid;
-    let mut mint = |value: &JsonValue, context: &str| -> Result<Option<Uid>> {
-        if value.get("v5").is_none() {
-            // not an expression: validation reports it as a ref that is not a uuid.
-            return Ok(None);
-        }
-        serde_json::from_value::<UidExpr>(value.clone())
-            .map_err(|err| err.to_string())
-            .and_then(|expr| expr.mint().map(Some).map_err(str::to_string))
-            .map_err(|err| {
-                InputError::Invalid(format!(
-                    "{place}object {uid}: invalid uid expression in {context}: {err}"
-                ))
-                .into()
-            })
-    };
-    for (field, value) in object.key.0.iter_mut() {
-        if let Some(field_schema) = type_schema.key.get(field) {
-            resolve_ref_exprs(
-                &field_schema.r#type,
-                value,
-                &format!("key.{field}"),
-                &mut mint,
-            )?;
-        }
-    }
-    for (field, value) in object.attrs.0.iter_mut() {
-        let Some(field_schema) = type_schema
-            .fields
-            .get(field)
-            .or_else(|| type_schema.key.get(field))
-        else {
-            // validation reports undeclared attrs.
-            continue;
-        };
-        resolve_ref_exprs(
-            &field_schema.r#type,
-            value,
-            &format!("attrs.{field}"),
-            &mut mint,
-        )?;
-    }
     Ok(())
 }
 
@@ -379,22 +213,23 @@ fn merge_schema(current: &mut Option<Schema>, incoming: Option<Schema>) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::{index_uid_lines, load_inventory, load_inventory_unvalidated, merge_schema};
-    use alembic_core::{uid_v5, Schema, TypeSchema, Uid, ValidationError};
+    use super::{index_uid_lines, load_inventory, merge_schema};
+    use crate::InputError;
+    use alembic_core::{uid_v5, Ref, Schema, TypeSchema, Uid, Value};
     use std::collections::BTreeMap;
     use tempfile::tempdir;
 
     const SITE_AND_DEVICE: &str = r#"schema:
   types:
     dcim.site:
-      key:
-        slug: { type: slug }
+      key: [slug]
       fields:
+        slug: { type: slug }
         name: { type: string }
     dcim.device:
-      key:
-        name: { type: slug }
+      key: [name]
       fields:
+        name: { type: slug }
         site: { type: ref, target: dcim.site }
         peers: { type: list_ref, target: dcim.site }
         extra: { type: json }
@@ -412,15 +247,14 @@ mod tests {
         let (_dir, path) = write_inventory(
             r#"  - uid: { v5: { type: dcim.site, stable: fra1 } }
     type: dcim.site
-    key: { slug: fra1 }
-    attrs: { name: FRA1 }
+    fields: { slug: fra1, name: FRA1 }
   - uid:
       v5:
         type: dcim.device
         stable: leaf1
     type: dcim.device
-    key: { name: leaf1 }
-    attrs:
+    fields:
+      name: leaf1
       site: { v5: { type: dcim.site, stable: fra1 } }
       peers: [{ v5: { type: dcim.site, stable: fra1 } }]
       extra: { v5: { type: dcim.site, stable: fra1 } }
@@ -428,27 +262,25 @@ mod tests {
         );
         let inventory = load_inventory(&path).unwrap();
         let site_uid = uid_v5("dcim.site", "fra1");
-        let site = &inventory.objects[0];
-        let device = &inventory.objects[1];
+        let site = &inventory.nodes()[0];
+        let device = &inventory.nodes()[1];
         assert_eq!(site.uid, site_uid);
         assert_eq!(device.uid, uid_v5("dcim.device", "leaf1"));
-        assert_eq!(device.attrs.0["site"], site_uid.to_string());
+        let site_ref = Value::Ref(Ref::new("dcim.site", site_uid));
+        assert_eq!(device.fields["site"], site_ref);
+        assert_eq!(device.fields["peers"], Value::List(vec![site_ref]));
+        // a json field is not a ref, so its `v5` key is data.
         assert_eq!(
-            device.attrs.0["peers"],
-            serde_json::json!([site_uid.to_string()])
-        );
-        // a json attr is not a ref, so its `v5` key is data.
-        assert_eq!(
-            device.attrs.0["extra"],
-            serde_json::json!({ "v5": { "type": "dcim.site", "stable": "fra1" } })
+            device.fields["extra"],
+            Value::Json(serde_json::json!({ "v5": { "type": "dcim.site", "stable": "fra1" } }))
         );
         // both spellings, inline and block, keep their definition line.
         let lines: Vec<_> = inventory
-            .objects
+            .nodes()
             .iter()
             .map(|object| object.source.as_ref().and_then(|source| source.line))
             .collect();
-        assert_eq!(lines, vec![Some(16), Some(20)]);
+        assert_eq!(lines, vec![Some(16), Some(19)]);
     }
 
     #[test]
@@ -458,29 +290,29 @@ mod tests {
         let content = r#"schema:
   types:
     dcim.site:
-      key:
+      key: [slug]
+      fields:
         slug: { type: slug }
-      fields: {}
     dcim.rack:
-      key:
+      key: [site, name]
+      fields:
         site: { type: ref, target: dcim.site }
         name: { type: slug }
-      fields: {}
 objects:
   - uid: { v5: { type: dcim.site, stable: fra1 } }
     type: dcim.site
-    key: { slug: fra1 }
+    fields: { slug: fra1 }
   - uid: { v5: { type: dcim.rack, stable: fra1-r1 } }
     type: dcim.rack
-    key:
+    fields:
       site: { v5: { type: dcim.site, stable: fra1 } }
       name: r1
 "#;
         std::fs::write(&path, content).unwrap();
         let inventory = load_inventory(&path).unwrap();
         assert_eq!(
-            inventory.objects[1].key.0["site"],
-            uid_v5("dcim.site", "fra1").to_string()
+            inventory.nodes()[1].fields["site"],
+            Value::Ref(Ref::new("dcim.site", uid_v5("dcim.site", "fra1")))
         );
     }
 
@@ -489,21 +321,21 @@ objects:
         let dir = tempdir().unwrap();
         let path = dir.path().join("inv.json");
         let content = r#"{
-  "schema": { "types": { "dcim.site": { "key": { "slug": { "type": "slug" } }, "fields": {} } } },
+  "schema": { "types": { "dcim.site": { "key": ["slug"], "fields": { "slug": { "type": "slug" } } } } },
   "objects": [
     {
       "uid": {
         "v5": { "type": "dcim.site", "stable": "fra1" }
       },
       "type": "dcim.site",
-      "key": { "slug": "fra1" }
+      "fields": { "slug": "fra1" }
     }
   ]
 }
 "#;
         std::fs::write(&path, content).unwrap();
         let inventory = load_inventory(&path).unwrap();
-        let object = &inventory.objects[0];
+        let object = &inventory.nodes()[0];
         assert_eq!(object.uid, uid_v5("dcim.site", "fra1"));
         assert_eq!(
             object.source.as_ref().and_then(|source| source.line),
@@ -514,7 +346,7 @@ objects:
     #[test]
     fn a_malformed_v5_uid_names_the_file_and_line() {
         let (_dir, path) = write_inventory(
-            "  - uid: { v5: { type: dcim.site } }\n    type: dcim.site\n    key: { slug: fra1 }\n",
+            "  - uid: { v5: { type: dcim.site } }\n    type: dcim.site\n    fields: { slug: fra1 }\n",
         );
         let err = format!("{:#}", load_inventory(&path).unwrap_err());
         assert!(err.contains("inv.yaml"), "{err}");
@@ -522,36 +354,41 @@ objects:
         assert!(err.contains("line 16"), "{err}");
 
         let (_dir, path) = write_inventory(
-            "  - uid: { v5: { type: dcim.site, stable: \"\" } }\n    type: dcim.site\n    key: { slug: fra1 }\n",
+            "  - uid: { v5: { type: dcim.site, stable: \"\" } }\n    type: dcim.site\n    fields: { slug: fra1 }\n",
         );
         let err = format!("{:#}", load_inventory(&path).unwrap_err());
         assert!(err.contains("non-empty type and stable"), "{err}");
     }
 
     #[test]
-    fn a_malformed_v5_ref_names_the_file_object_and_field() {
+    fn a_malformed_v5_ref_names_the_file_line_and_field() {
         let (_dir, path) = write_inventory(
             r#"  - uid: "22222222-2222-2222-2222-222222222222"
     type: dcim.device
-    key: { name: leaf1 }
-    attrs:
+    fields:
+      name: leaf1
       site: { v5: { type: dcim.site, stable: fra1, extra: 1 } }
 "#,
         );
         let err = format!("{:#}", load_inventory(&path).unwrap_err());
-        assert!(err.contains("inv.yaml:16: object 22222222-2222-2222-2222-222222222222: invalid uid expression in attrs.site: unknown field `extra`"), "{err}");
+        assert!(
+            err.contains(
+                "inv.yaml:16: invalid uid expression in dcim.device.site: unknown field `extra`"
+            ),
+            "{err}"
+        );
 
         let (_dir, path) = write_inventory(
             r#"  - uid: "22222222-2222-2222-2222-222222222222"
     type: dcim.device
-    key: { name: leaf1 }
-    attrs:
+    fields:
+      name: leaf1
       site: { v5: { type: dcim.site, stable: fra1 }, name: fra1 }
 "#,
         );
         let err = format!("{:#}", load_inventory(&path).unwrap_err());
         assert!(
-            err.contains("invalid uid expression in attrs.site: unknown field `name`"),
+            err.contains("invalid uid expression in dcim.device.site: unknown field `name`"),
             "{err}"
         );
     }
@@ -563,67 +400,63 @@ objects:
         let content = r#"schema:
   types:
     dcim.site:
-      key:
-        slug: { type: slug }
-      fields: {}
-    dcim.device:
-      key:
-        name: { type: slug }
+      key: [slug]
       fields:
+        slug: { type: slug }
+    dcim.device:
+      key: [name]
+      fields:
+        name: { type: slug }
         site: { type: ref, target: dcim.site }
         peers: { type: list_ref, target: dcim.site }
         hops: { type: list, item: { type: ref, target: dcim.site } }
         by_role: { type: map, value: { type: ref, target: dcim.site } }
     dcim.rack:
-      key:
+      key: [site, name]
+      fields:
         site: { type: ref, target: dcim.site }
         name: { type: slug }
-      fields: {}
 objects:
   - uid: "22222222-2222-2222-2222-222222222222"
     type: dcim.device
-    key: { name: leaf1 }
-    attrs:
+    fields:
+      name: leaf1
       site: { name: fra1 }
       peers: [{ name: fra1 }]
       hops: [{ name: fra1 }]
       by_role: { spine: { name: fra1 } }
   - uid: "33333333-3333-3333-3333-333333333333"
     type: dcim.rack
-    key:
+    fields:
       site: { name: fra1 }
       name: r1
 "#;
         std::fs::write(&path, content).unwrap();
-        let inventory = load_inventory_unvalidated(&path).unwrap();
-        let mut invalid: Vec<_> = crate::validate(&inventory)
+        let err = load_inventory(&path).unwrap_err();
+        let Some(InputError::Refused(report)) = err.downcast_ref() else {
+            panic!("{err:#}");
+        };
+        let mut invalid: Vec<_> = report
             .errors
-            .into_iter()
-            .map(|error| match error {
-                ValidationError::InvalidValue {
-                    field,
-                    expected,
-                    actual,
-                } => format!("{field}: expected {expected}, got {actual}"),
-                other => panic!("{other}"),
-            })
+            .iter()
+            .map(|located| located.error.to_string())
             .collect();
         invalid.sort();
         assert_eq!(
             invalid,
             [
-                "dcim.device.by_role: expected uuid, got object",
-                "dcim.device.hops: expected uuid, got object",
-                "dcim.device.peers: expected uuid, got object",
-                "dcim.device.site: expected uuid, got object",
-                "dcim.rack.key.site: expected uuid, got object",
+                "invalid value for dcim.device.by_role: expected uuid, got object",
+                "invalid value for dcim.device.hops: expected uuid, got object",
+                "invalid value for dcim.device.peers: expected uuid, got object",
+                "invalid value for dcim.device.site: expected uuid, got object",
+                "invalid value for dcim.rack.site: expected uuid, got object",
             ]
         );
     }
 
     #[test]
     fn an_unquoted_all_digit_uid_says_to_quote_it() {
-        let object = "    type: dcim.site\n    key: { slug: fra1 }\n";
+        let object = "    type: dcim.site\n    fields: { slug: fra1 }\n";
         for uid in [
             "11111111111111111111111111111111",
             "12345678901234567890123456789e12",
@@ -642,7 +475,7 @@ objects:
             "  - uid: \"11111111111111111111111111111111\"\n{object}"
         ));
         assert_eq!(
-            load_inventory(&path).unwrap().objects[0].uid,
+            load_inventory(&path).unwrap().nodes()[0].uid,
             Uid::parse_str("11111111111111111111111111111111").unwrap()
         );
     }
@@ -653,18 +486,18 @@ objects:
         let root = dir.path().join("inv.yaml");
         std::fs::write(
             dir.path().join("other.yaml"),
-            "schema: { types: { dcim.device: { key: { name: { type: slug } }, fields: {} } } }\nscope: { dcim.device: {} }\n",
+            "schema: { types: { dcim.device: { key: [name], fields: { name: { type: slug } } } } }\nscope: { dcim.device: {} }\n",
         )
         .unwrap();
         std::fs::write(
             &root,
-            "include: [other.yaml]\nschema: { types: { dcim.site: { key: { slug: { type: slug } }, fields: {} } } }\nscope: { dcim.site: { slug: fra1 } }\n",
+            "include: [other.yaml]\nschema: { types: { dcim.site: { key: [slug], fields: { slug: { type: slug } } } } }\nscope: { dcim.site: { slug: fra1 } }\n",
         )
         .unwrap();
         let inventory = load_inventory(&root).unwrap();
-        let scope = inventory.scope.expect("scope loaded");
-        assert!(scope.entry("dcim.site").is_some());
-        assert!(scope.entry("dcim.device").is_some());
+        let scope = inventory.scope().expect("scope loaded");
+        let scoped: Vec<&String> = scope.0.keys().collect();
+        assert_eq!(scoped, ["dcim.device", "dcim.site"]);
     }
 
     #[test]
@@ -674,7 +507,7 @@ objects:
         std::fs::write(dir.path().join("other.yaml"), "scope: { dcim.site: {} }\n").unwrap();
         std::fs::write(
             &root,
-            "include: [other.yaml]\nschema: { types: { dcim.site: { key: { slug: { type: slug } }, fields: {} } } }\nscope: { dcim.site: { slug: fra1 } }\n",
+            "include: [other.yaml]\nschema: { types: { dcim.site: { key: [slug], fields: { slug: { type: slug } } } } }\nscope: { dcim.site: { slug: fra1 } }\n",
         )
         .unwrap();
         let err = format!("{:#}", load_inventory(&root).unwrap_err());
@@ -695,14 +528,14 @@ objects:
     fn locates_uid_definition_not_an_earlier_reference() {
         let content = r#"objects:
   - uid: "11111111-1111-1111-1111-111111111111"
-    attrs:
+    fields:
       site: "22222222-2222-2222-2222-222222222222"
   - uid: "22222222-2222-2222-2222-222222222222"
 "#;
         let index = index_uid_lines(content);
         let dev = Uid::parse_str("11111111-1111-1111-1111-111111111111").unwrap();
         let site = Uid::parse_str("22222222-2222-2222-2222-222222222222").unwrap();
-        // site resolves to its own `uid:` line (5), not the attr line (4) above it.
+        // site resolves to its own `uid:` line (5), not the field line (4) above it.
         assert_eq!(index.get(&site).copied(), Some(5));
         assert_eq!(index.get(&dev).copied(), Some(2));
     }
@@ -713,7 +546,7 @@ objects:
   "objects": [
     {
       "uid": "11111111-1111-1111-1111-111111111111",
-      "attrs": { "site": "22222222-2222-2222-2222-222222222222" }
+      "fields": { "site": "22222222-2222-2222-2222-222222222222" }
     },
     {
       "uid": "22222222-2222-2222-2222-222222222222"
@@ -735,41 +568,39 @@ objects:
         let content = r#"schema:
   types:
     dcim.site:
-      key:
+      key: [site]
+      fields:
         site:
           type: slug
-      fields:
         name:
           type: string
     dcim.rack:
-      key:
+      key: [rack]
+      fields:
         rack:
           type: slug
-      fields:
         name:
           type: string
 objects:
   - uid: "3F2504E0-4F89-11D3-9A0C-0305E82C3301"
     type: dcim.site
-    key:
+    fields:
       site: "fra1"
-    attrs:
       name: "FRA1"
       extra: "boom"
   - uid: "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
     type: dcim.rack
-    key:
+    fields:
       rack: "r1"
-    attrs:
       name: "R1"
       extra: "boom"
 "#;
         std::fs::write(&path, content).unwrap();
 
         let err = load_inventory(&path).unwrap_err().to_string();
-        // uppercase uid on line 18, lowercase control on line 25.
+        // uppercase uid on line 18, lowercase control on line 24.
         assert!(err.contains(":18:"), "uppercase uid lost its line: {err}");
-        assert!(err.contains(":25:"), "lowercase uid lost its line: {err}");
+        assert!(err.contains(":24:"), "lowercase uid lost its line: {err}");
     }
 
     fn schema_with_type(name: &str) -> Schema {
@@ -777,7 +608,7 @@ objects:
         schema.types.insert(
             name.to_string(),
             TypeSchema {
-                key: BTreeMap::new(),
+                key: Vec::new(),
                 fields: BTreeMap::new(),
             },
         );

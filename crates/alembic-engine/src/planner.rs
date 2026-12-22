@@ -4,11 +4,9 @@ use crate::pretty_printing::bullet_list;
 use crate::state::StateStore;
 use crate::types::{Adoption, BootstrapReport, MatchSummary, ObservedState, Plan, PlanSummary};
 use alembic_adapter_sdk::{FieldChange, Op};
-use alembic_core::{
-    key_string, uid_v5, FieldType, JsonMap, Key, Object, Schema, Scope, TypeName, TypeSchema, Uid,
-};
+use alembic_core::tree::Scope;
+use alembic_core::{Fields, Node, Schema, Uid, Value};
 use anyhow::{Context, Result};
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// build a deterministic plan from desired and observed state. `match_by_key`
@@ -23,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// objects inside it; without one, every observed object of a declared type.
 #[cfg(test)]
 pub(crate) fn plan(
-    desired: &[Object],
+    desired: &[Node],
     observed: &ObservedState,
     state: &StateStore,
     schema: &alembic_core::Schema,
@@ -48,7 +46,7 @@ pub(crate) fn plan(
 /// though its binding is in state by the time the planner reads it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_with_bootstrap(
-    desired: &[Object],
+    desired: &[Node],
     observed: &ObservedState,
     state: &StateStore,
     schema: &Schema,
@@ -74,7 +72,7 @@ pub(crate) fn plan_with_bootstrap(
 /// writes all of them at once and resolves no ref against a backend, so a
 /// reference cycle needs no deferred ref.
 pub(crate) fn plan_whole_creates(
-    desired: &[Object],
+    desired: &[Node],
     state: &StateStore,
     schema: &alembic_core::Schema,
     scope: Option<&Scope>,
@@ -101,7 +99,7 @@ pub(crate) fn plan_whole_creates(
 // the adoptions only `plan_with_bootstrap` passes.
 #[allow(clippy::too_many_arguments)]
 fn build(
-    desired: &[Object],
+    desired: &[Node],
     observed: &ObservedState,
     state: &StateStore,
     schema: &alembic_core::Schema,
@@ -119,30 +117,30 @@ fn build(
     let mut ops = Vec::new();
     let mut matched = BTreeSet::new();
 
-    let mut desired_sorted: Vec<&Object> = desired.iter().collect();
-    desired_sorted.sort_by_cached_key(|a| op_sort_key(&a.type_name, &a.key));
+    let mut desired_sorted: Vec<(&Node, String)> = desired
+        .iter()
+        .map(|node| (node, node.key().to_string()))
+        .collect();
+    desired_sorted.sort_by(|(a, a_key), (b, b_key)| {
+        (a.type_name().as_str(), a_key).cmp(&(b.type_name().as_str(), b_key))
+    });
 
-    for object in desired_sorted {
+    for (object, key) in desired_sorted {
+        let type_name = object.type_name();
         let state_match = state
-            .backend_id(object.type_name.clone(), object.uid)
-            .and_then(|id| observed.by_backend_id(&object.type_name, &id));
+            .backend_id(type_name.clone(), object.uid)
+            .and_then(|id| observed.by_backend_id(type_name, &id));
         let by_state = state_match.is_some();
         let observed_object = match state_match {
             Some(found) => Some(found),
             None if match_by_key => observed
-                .unique_by_key(&object.type_name, &key_string(&object.key))
-                .with_context(|| {
-                    format!(
-                        "cannot match {} {} by key",
-                        object.type_name,
-                        key_string(&object.key)
-                    )
-                })?,
+                .unique_by_key(type_name, &key)
+                .with_context(|| format!("cannot match {type_name} {key} by key"))?,
             None => None,
         };
 
         if let Some(obs) = observed_object {
-            if adopted.contains(&(object.type_name.clone(), object.uid)) {
+            if adopted.contains(&(type_name.clone(), object.uid)) {
                 matching.by_key += 1;
                 matching.adopted += 1;
             } else if by_state {
@@ -150,60 +148,46 @@ fn build(
             } else {
                 matching.by_key += 1;
             }
-            let type_schema = schema.types.get(object.type_name.as_str());
-            let changes = diff_object(obs, object, type_schema);
+            let changes = diff_fields(&obs.node.fields, &object.fields);
             if !changes.is_empty() {
                 ops.push(Op::Update {
                     uid: object.uid,
-                    type_name: object.type_name.clone(),
+                    type_name: type_name.clone(),
                     desired: object.clone(),
                     changes,
                     backend_id: obs.backend_id.clone(),
                 });
             }
             if let Some(backend_id) = &obs.backend_id {
-                matched.insert((object.type_name.clone(), backend_id.clone()));
+                matched.insert((type_name.clone(), backend_id.clone()));
             }
         } else {
             matching.to_create += 1;
             ops.push(Op::Create {
                 uid: object.uid,
-                type_name: object.type_name.clone(),
+                type_name: type_name.clone(),
                 desired: object.clone(),
             });
         }
     }
 
     if allow_delete {
-        let mut backend_to_uid = BTreeMap::new();
-        for (type_name, index) in state.backend_ids() {
-            for (backend_id, uid) in index {
-                backend_to_uid.insert((type_name.clone(), backend_id.clone()), *uid);
-            }
-        }
         for (type_name, backend_id, obs) in observed.backend_indexed() {
             if matched.contains(&(type_name.clone(), backend_id.clone())) {
                 continue;
             }
             if let Some(scope) = scope {
-                if !scope.contains(type_name.as_str(), &obs.key) {
+                if !scope.contains(type_name.as_str(), &obs.node.fields) {
                     continue;
                 }
             }
-            let uid = backend_to_uid
-                .get(&(type_name.clone(), backend_id.clone()))
-                .copied()
-                .unwrap_or_else(|| uid_v5(type_name.as_str(), &key_string(&obs.key)));
-            let mut refs = schema
-                .types
-                .get(type_name.as_str())
-                .map(|type_schema| collect_referenced_uids(type_schema, &obs.attrs))
-                .unwrap_or_default();
+            let uid = obs.node.uid;
+            let mut refs: BTreeSet<Uid> = obs.node.refs().map(|reference| reference.id).collect();
             refs.remove(&uid);
             ops.push(Op::Delete {
                 uid,
                 type_name: type_name.clone(),
-                key: obs.key.clone(),
+                key: obs.node.key(),
                 backend_id: Some(backend_id.clone()),
                 refs,
             });
@@ -211,7 +195,7 @@ fn build(
     }
 
     if defer_cycle_refs {
-        break_create_cycles(&mut ops, schema);
+        break_create_cycles(&mut ops);
     }
     ops.sort_by_cached_key(op_order_key);
 
@@ -230,111 +214,22 @@ fn build(
     Ok(plan)
 }
 
-/// compute field-level diffs for attrs. `type_schema` drives type-aware value
-/// comparison so a field's representation (int vs float, numeric string) does
-/// not produce a spurious update; an unknown field falls back to raw equality.
-fn diff_attrs(
-    existing: &JsonMap,
-    desired: &JsonMap,
-    type_schema: Option<&TypeSchema>,
-) -> Vec<FieldChange> {
-    let mut changes = Vec::new();
-    let null = Value::Null; // borrowed for absent fields; no per-field allocation
-    for (field, to) in desired.iter() {
-        let from = existing.get(field).unwrap_or(&null);
-        let field_type = type_schema.and_then(|ts| {
-            ts.fields
-                .get(field)
-                .or_else(|| ts.key.get(field))
-                .map(|fs| &fs.r#type)
-        });
-        if !field_values_equal(field_type, from, to) {
-            changes.push(FieldChange {
+/// the fields `desired` holds that `existing` holds differently or not at
+/// all. a field only the backend holds is left alone. both sides were read by
+/// the field's type, so a value's spelling (`1`, `1.0`, `"1"` for an int) is
+/// no difference.
+fn diff_fields(existing: &Fields, desired: &Fields) -> Vec<FieldChange> {
+    desired
+        .iter()
+        .filter_map(|(field, to)| {
+            let from = existing.get(field).unwrap_or(&Value::Null);
+            (from != to).then(|| FieldChange {
                 field: field.clone(),
                 from: from.clone(),
                 to: to.clone(),
-            });
-        }
-    }
-    changes
-}
-
-fn diff_object(
-    existing: &crate::types::ObservedObject,
-    desired: &Object,
-    type_schema: Option<&TypeSchema>,
-) -> Vec<FieldChange> {
-    diff_attrs(&existing.attrs, &desired.attrs, type_schema)
-}
-
-/// whether observed and desired values are equal for a field of the given
-/// declared type. numeric fields compare by value, so a backend that returns
-/// `1.0` (or `"1"`) for an int the inventory writes as `1` does not produce a
-/// perpetual update; list/map fields compare elementwise under the item/value
-/// type. every other type, and an unknown field, compares structurally.
-fn field_values_equal(field_type: Option<&FieldType>, from: &Value, to: &Value) -> bool {
-    match field_type {
-        Some(FieldType::Int) => match (value_as_int(from), value_as_int(to)) {
-            (Some(a), Some(b)) => a == b,
-            _ => from == to,
-        },
-        Some(FieldType::Float) => match (value_as_float(from), value_as_float(to)) {
-            (Some(a), Some(b)) => a == b,
-            _ => from == to,
-        },
-        Some(FieldType::List { item }) => match (from, to) {
-            (Value::Array(a), Value::Array(b)) => {
-                a.len() == b.len()
-                    && a.iter()
-                        .zip(b)
-                        .all(|(x, y)| field_values_equal(Some(item), x, y))
-            }
-            _ => from == to,
-        },
-        Some(FieldType::Map { value }) => match (from, to) {
-            (Value::Object(a), Value::Object(b)) => {
-                a.len() == b.len()
-                    && a.iter().all(|(k, x)| {
-                        b.get(k)
-                            .is_some_and(|y| field_values_equal(Some(value), x, y))
-                    })
-            }
-            _ => from == to,
-        },
-        _ => from == to,
-    }
-}
-
-/// interpret a value as an integer (json number or numeric string). `i128`
-/// covers the full `u64`/`i64` range exactly, unlike an `f64` round-trip.
-fn value_as_int(value: &Value) -> Option<i128> {
-    match value {
-        Value::Number(n) => n
-            .as_u64()
-            .map(i128::from)
-            .or_else(|| n.as_i64().map(i128::from))
-            .or_else(|| {
-                n.as_f64()
-                    .filter(|f| f.is_finite() && f.fract() == 0.0)
-                    .map(|f| f as i128)
-            }),
-        Value::String(s) => s.trim().parse::<i128>().ok(),
-        _ => None,
-    }
-}
-
-/// interpret a value as a float (json number or numeric string).
-fn value_as_float(value: &Value) -> Option<f64> {
-    match value {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.trim().parse::<f64>().ok(),
-        _ => None,
-    }
-}
-
-/// stable sort key for desired objects.
-fn op_sort_key(type_name: &TypeName, key: &Key) -> (String, String) {
-    (type_name.as_str().to_string(), key_string(key))
+            })
+        })
+        .collect()
 }
 
 /// deterministic ordering key for a plan op: (type name, op weight, key string).
@@ -345,17 +240,17 @@ fn op_order_key(op: &Op) -> OrderKey {
     let (type_name, key, weight) = match op {
         Op::Create {
             type_name, desired, ..
-        } => (type_name, key_string(&desired.key), 0u8),
+        } => (type_name, desired.key().to_string(), 0u8),
         Op::Update {
             type_name, desired, ..
-        } => (type_name, key_string(&desired.key), 1u8),
-        Op::Delete { type_name, key, .. } => (type_name, key_string(key), 2u8),
+        } => (type_name, desired.key().to_string(), 1u8),
+        Op::Delete { type_name, key, .. } => (type_name, key.to_string(), 2u8),
     };
     (type_name.as_str().to_string(), weight, key)
 }
 
 /// a create's dependency on another create in the same plan, and whether it can
-/// wait: it can when every attr carrying it is an optional non-key field, so the
+/// wait: it can when every field carrying it is an optional non-key field, so the
 /// create may go out without it and an update set it afterwards.
 struct CreateDep {
     deferrable: bool,
@@ -368,7 +263,7 @@ struct CreateDep {
 /// goes out without it, and an update for the same uid, with no backend id since
 /// the object does not exist yet, sets it once the targets exist. a cycle held
 /// together by key or required refs alone is left as it is.
-fn break_create_cycles(ops: &mut Vec<Op>, schema: &Schema) {
+fn break_create_cycles(ops: &mut Vec<Op>) {
     let creates: Vec<usize> = ops
         .iter()
         .enumerate()
@@ -382,7 +277,7 @@ fn break_create_cycles(ops: &mut Vec<Op>, schema: &Schema) {
         .collect();
     let mut deps: Vec<BTreeMap<usize, CreateDep>> = creates
         .iter()
-        .map(|&i| create_deps(&ops[i], schema, &node_of))
+        .map(|&i| create_deps(&ops[i], &node_of))
         .collect();
 
     let deferred = deferred_fields(&mut deps, &creates, ops);
@@ -394,7 +289,7 @@ fn break_create_cycles(ops: &mut Vec<Op>, schema: &Schema) {
         let changes = fields
             .iter()
             .filter_map(|field| {
-                desired.attrs.remove(field).map(|to| FieldChange {
+                desired.fields.remove(field).map(|to| FieldChange {
                     field: field.clone(),
                     from: Value::Null,
                     to,
@@ -403,7 +298,7 @@ fn break_create_cycles(ops: &mut Vec<Op>, schema: &Schema) {
             .collect();
         ops.push(Op::Update {
             uid: full.uid,
-            type_name: full.type_name.clone(),
+            type_name: full.type_name().clone(),
             desired: full,
             changes,
             backend_id: None,
@@ -411,49 +306,24 @@ fn break_create_cycles(ops: &mut Vec<Op>, schema: &Schema) {
     }
 }
 
-/// the creates `op` references, by node, with the attrs that carry each ref.
-fn create_deps(
-    op: &Op,
-    schema: &Schema,
-    node_of: &BTreeMap<Uid, usize>,
-) -> BTreeMap<usize, CreateDep> {
+/// the creates `op` references, by node, with the fields that carry each ref.
+fn create_deps(op: &Op, node_of: &BTreeMap<Uid, usize>) -> BTreeMap<usize, CreateDep> {
     let mut deps: BTreeMap<usize, CreateDep> = BTreeMap::new();
-    let (Op::Create { desired, .. }, Some(type_schema)) =
-        (op, schema.types.get(op.type_name().as_str()))
-    else {
+    let Op::Create { desired, .. } = op else {
         return deps;
     };
-    let mut add = |uids: BTreeSet<Uid>, field: &str, deferrable: bool| {
-        for uid in uids {
-            if let Some(&node) = node_of.get(&uid) {
+    for (field, value) in &desired.fields {
+        let deferrable = !desired.ty.is_key(field) && !desired.ty.requires(field);
+        value.for_each_ref(&mut |reference| {
+            if let Some(&node) = node_of.get(&reference.id) {
                 let dep = deps.entry(node).or_insert(CreateDep {
                     deferrable: true,
                     fields: BTreeSet::new(),
                 });
                 dep.deferrable &= deferrable;
-                dep.fields.insert(field.to_string());
+                dep.fields.insert(field.clone());
             }
-        }
-    };
-    for (field, value) in desired.key.iter() {
-        if let Some(field_schema) = type_schema.key.get(field) {
-            let mut uids = BTreeSet::new();
-            collect_refs_in_value(&field_schema.r#type, value, &mut uids);
-            add(uids, field, false);
-        }
-    }
-    for (field, value) in desired.attrs.iter() {
-        let Some(field_schema) = type_schema
-            .fields
-            .get(field)
-            .or_else(|| type_schema.key.get(field))
-        else {
-            continue;
-        };
-        let mut uids = BTreeSet::new();
-        collect_refs_in_value(&field_schema.r#type, value, &mut uids);
-        let deferrable = !type_schema.key.contains_key(field) && !field_schema.required;
-        add(uids, field, deferrable);
+        });
     }
     deps
 }
@@ -461,7 +331,7 @@ fn create_deps(
 /// walk the creates in dependency order. when the walk stalls, every node left
 /// waits on a cycle; pick the first node, by plan order, that sits in a cycle and
 /// can defer all its refs into it, drop those edges, and carry on. returns the
-/// attrs each chosen node defers.
+/// fields each chosen node defers.
 fn deferred_fields(
     deps: &mut [BTreeMap<usize, CreateDep>],
     creates: &[usize],
@@ -576,95 +446,21 @@ fn strongly_connected(next: &[Vec<usize>], placed: &[bool]) -> Vec<usize> {
     component
 }
 
-/// collect the referenced uids carried by a value, recursing through list and
-/// map containers, using the field's schema to know where refs live.
-fn collect_refs_in_value(field_type: &FieldType, value: &Value, out: &mut BTreeSet<Uid>) {
-    match field_type {
-        FieldType::Ref { .. } => {
-            if let Some(uid) = value.as_str().and_then(|raw| Uid::parse_str(raw).ok()) {
-                out.insert(uid);
-            }
-        }
-        FieldType::ListRef { .. } => {
-            if let Value::Array(items) = value {
-                for item in items {
-                    if let Some(uid) = item.as_str().and_then(|raw| Uid::parse_str(raw).ok()) {
-                        out.insert(uid);
-                    }
-                }
-            }
-        }
-        FieldType::List { item } => {
-            if let Value::Array(items) = value {
-                for item_value in items {
-                    collect_refs_in_value(item, item_value, out);
-                }
-            }
-        }
-        FieldType::Map { value: inner } => {
-            if let Value::Object(map) = value {
-                for entry in map.values() {
-                    collect_refs_in_value(inner, entry, out);
-                }
-            }
-        }
-        // scalar leaves carry no refs; enumerated explicitly so a new
-        // ref-bearing FieldType variant forces a compile error here.
-        FieldType::String
-        | FieldType::Text
-        | FieldType::Int
-        | FieldType::Float
-        | FieldType::Bool
-        | FieldType::Uuid
-        | FieldType::Date
-        | FieldType::Datetime
-        | FieldType::Time
-        | FieldType::Json
-        | FieldType::IpAddress
-        | FieldType::Cidr
-        | FieldType::Prefix
-        | FieldType::Mac
-        | FieldType::Slug
-        | FieldType::Enum { .. } => {}
-    }
-}
-
-/// collect every uid referenced by an object's attrs (or key) given its schema.
-/// fields are looked up in `fields` first, falling back to `key` so that
-/// reference-typed key components are picked up too.
-fn collect_referenced_uids(
-    type_schema: &TypeSchema,
-    attrs: &BTreeMap<String, Value>,
-) -> BTreeSet<Uid> {
-    let mut uids = BTreeSet::new();
-    for (field, value) in attrs {
-        if let Some(field_schema) = type_schema
-            .fields
-            .get(field)
-            .or_else(|| type_schema.key.get(field))
-        {
-            collect_refs_in_value(&field_schema.r#type, value, &mut uids);
-        }
-    }
-    uids
-}
-
-/// the uids an op depends on. creates/updates draw refs from the desired attrs
-/// and key; a delete from its key and the `refs` the planner recorded from the
+/// the uids an op depends on. creates and updates draw them from the desired
+/// fields; a delete from its key and the `refs` the planner recorded from the
 /// object it deletes.
-fn op_referenced_uids(op: &Op, schema: &Schema) -> BTreeSet<Uid> {
-    let Some(type_schema) = schema.types.get(op.type_name().as_str()) else {
-        return BTreeSet::new();
-    };
+fn op_referenced_uids(op: &Op) -> BTreeSet<Uid> {
     match op {
         Op::Create { desired, .. } | Op::Update { desired, .. } => {
-            let mut uids = collect_referenced_uids(type_schema, &desired.attrs);
-            uids.extend(collect_referenced_uids(type_schema, &desired.key));
-            uids
+            desired.refs().map(|reference| reference.id).collect()
         }
         Op::Delete { key, refs, .. } => {
-            let mut uids = collect_referenced_uids(type_schema, key);
-            uids.extend(refs.iter().copied());
+            let mut uids = refs.clone();
+            for (_, value) in key.iter() {
+                value.for_each_ref(&mut |reference| {
+                    uids.insert(reference.id);
+                });
+            }
             uids
         }
     }
@@ -736,7 +532,7 @@ fn stable_toposort(ops: &[&Op], edges: &[BTreeSet<usize>]) -> Vec<usize> {
 /// an op is placed after the ops that create the uids it references; when true
 /// (deletes) an op is placed before the ops it references, so an object is
 /// removed only after everything referencing it.
-fn ordered_by_refs(ops: &[&Op], schema: &Schema, reverse: bool) -> Vec<Op> {
+fn ordered_by_refs(ops: &[&Op], reverse: bool) -> Vec<Op> {
     // a uid both created and updated is a create with a deferred ref
     // (`break_create_cycles`): refs to it wait for the create, and the update
     // runs after it.
@@ -756,7 +552,7 @@ fn ordered_by_refs(ops: &[&Op], schema: &Schema, reverse: bool) -> Vec<Op> {
         }
     }
     for (i, &op) in ops.iter().enumerate() {
-        for referenced in op_referenced_uids(op, schema) {
+        for referenced in op_referenced_uids(op) {
             let Some(&j) = uid_to_node.get(&referenced) else {
                 continue;
             };
@@ -781,12 +577,12 @@ fn ordered_by_refs(ops: &[&Op], schema: &Schema, reverse: bool) -> Vec<Op> {
 /// referenced objects are created before the objects that reference them),
 /// then deletes (reverse-toposorted so an object is deleted only after
 /// everything referencing it). reference cycles fall back to a stable order.
-pub fn sort_ops_for_apply(ops: &[Op], schema: &Schema) -> Vec<Op> {
+pub fn sort_ops_for_apply(ops: &[Op]) -> Vec<Op> {
     let (non_deletes, deletes): (Vec<&Op>, Vec<&Op>) =
         ops.iter().partition(|op| !matches!(op, Op::Delete { .. }));
 
-    let mut result = ordered_by_refs(&non_deletes, schema, false);
-    result.extend(ordered_by_refs(&deletes, schema, true));
+    let mut result = ordered_by_refs(&non_deletes, false);
+    result.extend(ordered_by_refs(&deletes, true));
     result
 }
 
@@ -796,7 +592,7 @@ pub fn sort_ops_for_apply(ops: &[Op], schema: &Schema) -> Vec<Op> {
 /// a uid the ops do not hold and a selection that would leave a selected op
 /// without one it depends on: a create or update referencing a planned create
 /// left out, or a delete of an object whose referrer's delete is left out.
-pub fn select_ops(ops: &[Op], schema: &Schema, only: &BTreeSet<Uid>) -> Result<(Vec<Op>, Vec<Op>)> {
+pub fn select_ops(ops: &[Op], only: &BTreeSet<Uid>) -> Result<(Vec<Op>, Vec<Op>)> {
     let planned: BTreeSet<Uid> = ops.iter().map(Op::uid).collect();
     let unknown: Vec<&Uid> = only.difference(&planned).collect();
     if !unknown.is_empty() {
@@ -827,7 +623,7 @@ pub fn select_ops(ops: &[Op], schema: &Schema, only: &BTreeSet<Uid>) -> Result<(
     let mut missing = BTreeSet::new();
     for op in ops {
         let selected = only.contains(&op.uid());
-        for referenced in op_referenced_uids(op, schema) {
+        for referenced in op_referenced_uids(op) {
             let needs = match op {
                 // the referenced object has to exist before this one is written
                 Op::Create { .. } | Op::Update { .. } => {
@@ -870,37 +666,69 @@ pub fn select_ops(ops: &[Op], schema: &Schema, only: &BTreeSet<Uid>) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lift::lift;
     use crate::state::StateStore;
-    use crate::types::{ObservedObject, ObservedState};
+    use crate::types::{Observation, ObservedObject, ObservedState};
     use alembic_adapter_sdk::{BackendId, StateData};
+    use alembic_core::authored::Inventory;
+    use alembic_core::tree::read_value;
     use alembic_core::{
-        FieldSchema, FieldType, JsonMap, Key, Object, Schema, TypeName, TypeSchema, Uid,
+        uid_v5, FieldSchema, FieldType, Key, Observed, Ref, Schema, Tree, Type, TypeName,
+        TypeSchema, Uid,
     };
     use serde_json::json;
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     fn make_key(slug: &str) -> Key {
-        let mut k = BTreeMap::new();
-        k.insert("slug".to_string(), json!(slug));
-        Key::from(k)
+        Key(make_attrs(&[("slug", Value::str(slug))]))
     }
 
-    fn make_attrs(pairs: &[(&str, serde_json::Value)]) -> JsonMap {
-        let mut m = BTreeMap::new();
-        for (k, v) in pairs {
-            m.insert(k.to_string(), v.clone());
-        }
-        JsonMap::from(m)
+    fn make_attrs<I: Clone>(pairs: &[(&str, Value<I>)]) -> Fields<I> {
+        pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.clone()))
+            .collect()
     }
 
-    fn make_object(uid: u128, type_name: &str, slug: &str, attrs: JsonMap) -> Object {
-        Object::new(
+    /// a node keyed by `slug`, holding `attrs` beside it.
+    fn make_object(uid: u128, type_name: &str, slug: &str, mut attrs: Fields) -> Node {
+        attrs.insert("slug".to_string(), Value::str(slug));
+        Node::new(
             Uid::from_u128(uid),
-            TypeName::new(type_name),
-            make_key(slug),
+            Arc::new(Type::new(type_name, ["slug"])),
             attrs,
         )
-        .unwrap()
+    }
+
+    /// an object a backend holds that state does not bind: it answers to the
+    /// uid its key derives.
+    fn seen(type_name: &str, slug: &str, attrs: Fields, id: u64) -> ObservedObject {
+        let mut node = make_object(0, type_name, slug, attrs);
+        node.uid = uid_v5(type_name, &node.key().to_string());
+        ObservedObject {
+            node,
+            backend_id: Some(BackendId::Int(id)),
+        }
+    }
+
+    /// an object as a read returns it, keyed by `slug`.
+    fn read(type_name: &str, slug: &str, attrs: Fields<BackendId>, id: u64) -> Observed {
+        let mut fields = attrs;
+        fields.insert("slug".to_string(), Value::str(slug));
+        Observed {
+            ty: Arc::new(Type::new(type_name, ["slug"])),
+            backend_id: Some(BackendId::Int(id)),
+            fields,
+        }
+    }
+
+    /// what a read of `objects` lifts to under `state`.
+    fn lifted(state: &StateStore, objects: Vec<Observed>) -> ObservedState {
+        lift(&Observation::from_objects(objects).unwrap(), state)
+            .unwrap()
+            .identified()
+            .unwrap()
     }
 
     fn empty_schema() -> Schema {
@@ -913,86 +741,76 @@ mod tests {
         StateStore::new(None, StateData::default())
     }
 
-    // --- diff_attrs ---
+    // --- diff_fields ---
 
+    /// both sides are read by the field's type, so only what the type tells
+    /// apart is a change.
     #[test]
-    fn diff_attrs_compares_by_field_type() {
+    fn diff_fields_compares_values_as_their_type_reads_them() {
         let list_of_int = FieldType::List {
             item: Box::new(FieldType::Int),
         };
         let map_of_int = FieldType::Map {
             value: Box::new(FieldType::Int),
         };
+        let uuid = |uid: u128| json!(Uid::from_u128(uid).to_string());
         // (field type, observed, desired, whether it is a change)
-        let cases: Vec<(
-            Option<FieldType>,
-            serde_json::Value,
-            serde_json::Value,
-            bool,
-        )> = vec![
-            (None, json!("FRA1"), json!("FRA1"), false),
-            (Some(FieldType::Int), json!(3.0), json!(3), false),
-            (Some(FieldType::Int), json!("3"), json!(3), false),
-            (Some(FieldType::Int), json!(3), json!(4), true),
-            // no type info: 3.0 vs 3 differ structurally.
-            (None, json!(3.0), json!(3), true),
-            (Some(FieldType::Float), json!(2), json!(2.0), false),
+        let cases: Vec<(FieldType, serde_json::Value, serde_json::Value, bool)> = vec![
+            (FieldType::String, json!("FRA1"), json!("FRA1"), false),
+            (FieldType::Int, json!(1.0), json!(1), false),
+            (FieldType::Int, json!("1"), json!(1), false),
+            (FieldType::Int, json!(1), json!(1), false),
+            (FieldType::Int, json!(3), json!(4), true),
+            // a json field holds what was written: 3.0 and 3 differ.
+            (FieldType::Json, json!(3.0), json!(3), true),
+            (FieldType::Float, json!(2), json!(2.0), false),
+            (list_of_int.clone(), json!([1.0, 2.0]), json!([1, 2]), false),
+            (list_of_int, json!([1.0, 2.0]), json!([1, 9]), true),
             (
-                Some(list_of_int.clone()),
-                json!([1.0, 2.0]),
-                json!([1, 2]),
-                false,
-            ),
-            (Some(list_of_int), json!([1.0, 2.0]), json!([1, 9]), true),
-            (
-                Some(map_of_int.clone()),
+                map_of_int.clone(),
                 json!({"a": 1, "b": 2}),
                 json!({"a": 1.0, "b": 2}),
                 false,
             ),
             (
-                Some(map_of_int.clone()),
+                map_of_int.clone(),
                 json!({"a": 1, "b": 2}),
                 json!({"a": 1}),
                 true,
             ),
             // same length, differing key set.
             (
-                Some(map_of_int),
+                map_of_int,
                 json!({"a": 1, "b": 2}),
                 json!({"a": 1, "c": 2}),
                 true,
             ),
-            (Some(ref_t()), uref(7), uref(7), false),
-            (Some(ref_t()), uref(7), uref(8), true),
+            (ref_t(), uuid(7), uuid(7), false),
+            (ref_t(), uuid(7), uuid(8), true),
             (
-                Some(list_ref_t()),
-                json!([uref(7), uref(8)]),
-                json!([uref(7), uref(8)]),
+                list_ref_t(),
+                json!([uuid(7), uuid(8)]),
+                json!([uuid(7), uuid(8)]),
                 false,
             ),
             (
-                Some(list_ref_t()),
-                json!([uref(7), uref(8)]),
-                json!([uref(7), uref(9)]),
+                list_ref_t(),
+                json!([uuid(7), uuid(8)]),
+                json!([uuid(7), uuid(9)]),
                 true,
             ),
             (
-                Some(FieldType::Json),
+                FieldType::Json,
                 json!({"nested": true}),
                 json!({"nested": false}),
                 true,
             ),
         ];
         for (r#type, existing, desired, changed) in cases {
-            let ts = r#type.clone().map(|r#type| TypeSchema {
-                key: BTreeMap::new(),
-                fields: BTreeMap::from([("f".to_string(), field(r#type))]),
-            });
-            let changes = diff_attrs(
-                &make_attrs(&[("f", existing.clone())]),
-                &make_attrs(&[("f", desired.clone())]),
-                ts.as_ref(),
+            let typed = |raw: &serde_json::Value| read_value(&r#type, raw);
+            let changes = diff_fields(
+                &make_attrs(&[("f", typed(&existing))]),
+                &make_attrs(&[("f", typed(&desired))]),
             );
             assert_eq!(
                 changes.len(),
@@ -1003,44 +821,92 @@ mod tests {
     }
 
     #[test]
-    fn diff_attrs_field_changed() {
-        let existing = make_attrs(&[("name", json!("FRA1"))]);
-        let desired = make_attrs(&[("name", json!("FRA2"))]);
-        let changes = diff_attrs(&existing, &desired, None);
-        assert_eq!(changes.len(), 1);
-        assert_eq!(changes[0].field, "name");
-        assert_eq!(changes[0].from, json!("FRA1"));
-        assert_eq!(changes[0].to, json!("FRA2"));
-    }
-
-    #[test]
-    fn diff_attrs_field_added() {
+    fn diff_fields_field_added() {
         let existing = make_attrs(&[]);
-        let desired = make_attrs(&[("name", json!("FRA1"))]);
-        let changes = diff_attrs(&existing, &desired, None);
+        let desired = make_attrs(&[("name", Value::str("FRA1"))]);
+        let changes = diff_fields(&existing, &desired);
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].field, "name");
-        assert_eq!(changes[0].from, json!(null));
-        assert_eq!(changes[0].to, json!("FRA1"));
+        assert_eq!(changes[0].from, Value::Null);
+        assert_eq!(changes[0].to, Value::str("FRA1"));
     }
 
     #[test]
-    fn diff_attrs_field_removed_in_desired_is_ignored() {
-        let existing = make_attrs(&[("name", json!("FRA1")), ("extra", json!(true))]);
-        let desired = make_attrs(&[("name", json!("FRA1"))]);
-        let changes = diff_attrs(&existing, &desired, None);
+    fn diff_fields_leaves_a_backend_only_field_alone() {
+        let existing = make_attrs(&[("name", Value::str("FRA1")), ("extra", Value::Bool(true))]);
+        let desired = make_attrs(&[("name", Value::str("FRA1"))]);
+        let changes = diff_fields(&existing, &desired);
         assert!(changes.is_empty());
     }
 
+    /// an inventory of sites keyed by `slug` with an int `asn`, joined.
+    fn asn_tree(asn: serde_json::Value) -> Tree {
+        let inventory: Inventory = serde_json::from_value(json!({
+            "schema": { "types": { "dcim.site": {
+                "key": ["slug"],
+                "fields": { "slug": { "type": "slug" }, "asn": { "type": "int" } },
+            } } },
+            "objects": [{
+                "uid": Uid::from_u128(1).to_string(),
+                "type": "dcim.site",
+                "fields": { "slug": "fra1", "asn": asn },
+            }],
+        }))
+        .unwrap();
+        Tree::join(inventory).unwrap()
+    }
+
+    /// what a backend returns for the site of `asn_tree`, read by the schema.
+    fn asn_read(tree: &Tree, raw: serde_json::Value) -> ObservedState {
+        let observed = Observed::read(
+            &tree.nodes()[0].ty,
+            &tree.schema().types["dcim.site"],
+            Some(BackendId::Int(100)),
+            &serde_json::from_value(raw).unwrap(),
+        );
+        lifted(&empty_state(), vec![observed])
+    }
+
+    /// however the backend spells an int, the plan sees the int.
     #[test]
-    fn diff_attrs_multiple_changes() {
-        let existing = make_attrs(&[("a", json!(1)), ("b", json!(2))]);
-        let desired = make_attrs(&[("a", json!(10)), ("b", json!(20))]);
-        let changes = diff_attrs(&existing, &desired, None);
-        assert_eq!(changes.len(), 2);
-        let fields: Vec<&str> = changes.iter().map(|c| c.field.as_str()).collect();
-        assert!(fields.contains(&"a"));
-        assert!(fields.contains(&"b"));
+    fn plan_reads_an_int_as_its_type_however_the_backend_spells_it() {
+        let tree = asn_tree(json!(1));
+        for spelled in [json!(1), json!(1.0), json!("1")] {
+            let observed = asn_read(&tree, json!({ "slug": "fra1", "asn": spelled }));
+            let result = plan(
+                tree.nodes(),
+                &observed,
+                &empty_state(),
+                tree.schema(),
+                None,
+                false,
+                true,
+            )
+            .unwrap();
+            assert!(result.ops.is_empty(), "{spelled}: {:?}", result.ops);
+        }
+        let observed = asn_read(&tree, json!({ "slug": "fra1", "asn": 2 }));
+        let result = plan(
+            tree.nodes(),
+            &observed,
+            &empty_state(),
+            tree.schema(),
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+        let [Op::Update { changes, .. }] = result.ops.as_slice() else {
+            panic!("expected one update, got {:?}", result.ops);
+        };
+        assert_eq!(
+            changes,
+            &vec![FieldChange {
+                field: "asn".to_string(),
+                from: Value::int(2),
+                to: Value::int(1),
+            }]
+        );
     }
 
     // --- plan() ---
@@ -1051,7 +917,7 @@ mod tests {
             1,
             "dcim.site",
             "fra1",
-            make_attrs(&[("name", json!("FRA1"))]),
+            make_attrs(&[("name", Value::str("FRA1"))]),
         )];
         let observed = ObservedState::default();
         let result = plan(
@@ -1079,16 +945,16 @@ mod tests {
             1,
             "dcim.site",
             "fra1",
-            make_attrs(&[("name", json!("FRA2"))]),
+            make_attrs(&[("name", Value::str("FRA2"))]),
         )];
         let mut observed = ObservedState::default();
         observed
-            .insert(ObservedObject {
-                type_name: TypeName::new("dcim.site"),
-                key: make_key("fra1"),
-                attrs: make_attrs(&[("name", json!("FRA1"))]),
-                backend_id: Some(BackendId::Int(100)),
-            })
+            .insert(seen(
+                "dcim.site",
+                "fra1",
+                make_attrs(&[("name", Value::str("FRA1"))]),
+                100,
+            ))
             .unwrap();
         let result = plan(
             &desired,
@@ -1122,20 +988,12 @@ mod tests {
         let mut observed = ObservedState::default();
         for (slug, id) in [("fra1", 100), ("ams1", 101)] {
             observed
-                .insert(ObservedObject {
-                    type_name: TypeName::new("dcim.site"),
-                    key: make_key(slug),
-                    attrs: make_attrs(&[]),
-                    backend_id: Some(BackendId::Int(id)),
-                })
+                .insert(seen("dcim.site", slug, make_attrs(&[]), id))
                 .unwrap();
         }
         let scope = Scope(BTreeMap::from([(
             "dcim.site".to_string(),
-            BTreeMap::from([(
-                "slug".to_string(),
-                alembic_core::ScopeValues::One(json!("fra1")),
-            )]),
+            BTreeMap::from([("slug".to_string(), vec![Value::str("fra1")])]),
         )]));
         let result = plan(
             &[],
@@ -1163,20 +1021,10 @@ mod tests {
     fn plan_scope_entry_presence_decides_the_type() {
         let mut observed = ObservedState::default();
         observed
-            .insert(ObservedObject {
-                type_name: TypeName::new("dcim.site"),
-                key: make_key("fra1"),
-                attrs: make_attrs(&[]),
-                backend_id: Some(BackendId::Int(100)),
-            })
+            .insert(seen("dcim.site", "fra1", make_attrs(&[]), 100))
             .unwrap();
         observed
-            .insert(ObservedObject {
-                type_name: TypeName::new("dcim.device"),
-                key: make_key("leaf01"),
-                attrs: make_attrs(&[]),
-                backend_id: Some(BackendId::Int(200)),
-            })
+            .insert(seen("dcim.device", "leaf01", make_attrs(&[]), 200))
             .unwrap();
         let scope = Scope(BTreeMap::from([(
             "dcim.device".to_string(),
@@ -1204,12 +1052,12 @@ mod tests {
         let desired = vec![];
         let mut observed = ObservedState::default();
         observed
-            .insert(ObservedObject {
-                type_name: TypeName::new("dcim.site"),
-                key: make_key("fra1"),
-                attrs: make_attrs(&[("name", json!("FRA1"))]),
-                backend_id: Some(BackendId::Int(100)),
-            })
+            .insert(seen(
+                "dcim.site",
+                "fra1",
+                make_attrs(&[("name", Value::str("FRA1"))]),
+                100,
+            ))
             .unwrap();
         let result = plan(
             &desired,
@@ -1232,24 +1080,19 @@ mod tests {
             1,
             "dcim.site",
             "fra1",
-            make_attrs(&[("name", json!("FRA1"))]),
+            make_attrs(&[("name", Value::str("FRA1"))]),
         )];
         let mut observed = ObservedState::default();
         observed
-            .insert(ObservedObject {
-                type_name: TypeName::new("dcim.site"),
-                key: make_key("fra1"),
-                attrs: make_attrs(&[("name", json!("FRA1"))]),
-                backend_id: Some(BackendId::Int(100)),
-            })
+            .insert(seen(
+                "dcim.site",
+                "fra1",
+                make_attrs(&[("name", Value::str("FRA1"))]),
+                100,
+            ))
             .unwrap();
         observed
-            .insert(ObservedObject {
-                type_name: TypeName::new("dcim.device"),
-                key: make_key("leaf01"),
-                attrs: make_attrs(&[]),
-                backend_id: Some(BackendId::Int(100)),
-            })
+            .insert(seen("dcim.device", "leaf01", make_attrs(&[]), 100))
             .unwrap();
         let result = plan(
             &desired,
@@ -1280,31 +1123,31 @@ mod tests {
                 1,
                 "dcim.site",
                 "fra1",
-                make_attrs(&[("name", json!("FRA1-new"))]),
+                make_attrs(&[("name", Value::str("FRA1-new"))]),
             ),
             make_object(
                 2,
                 "dcim.site",
                 "ams1",
-                make_attrs(&[("name", json!("AMS1"))]),
+                make_attrs(&[("name", Value::str("AMS1"))]),
             ),
         ];
         let mut observed = ObservedState::default();
         observed
-            .insert(ObservedObject {
-                type_name: TypeName::new("dcim.site"),
-                key: make_key("fra1"),
-                attrs: make_attrs(&[("name", json!("FRA1"))]),
-                backend_id: Some(BackendId::Int(100)),
-            })
+            .insert(seen(
+                "dcim.site",
+                "fra1",
+                make_attrs(&[("name", Value::str("FRA1"))]),
+                100,
+            ))
             .unwrap();
         observed
-            .insert(ObservedObject {
-                type_name: TypeName::new("dcim.site"),
-                key: make_key("lhr1"),
-                attrs: make_attrs(&[("name", json!("LHR1"))]),
-                backend_id: Some(BackendId::Int(200)),
-            })
+            .insert(seen(
+                "dcim.site",
+                "lhr1",
+                make_attrs(&[("name", Value::str("LHR1"))]),
+                200,
+            ))
             .unwrap();
         let result = plan(
             &desired,
@@ -1356,17 +1199,17 @@ mod tests {
             1,
             "dcim.site",
             "fra1-renamed",
-            make_attrs(&[("name", json!("FRA2"))]),
+            make_attrs(&[("name", Value::str("FRA2"))]),
         )];
-        let mut observed = ObservedState::default();
-        observed
-            .insert(ObservedObject {
-                type_name: TypeName::new("dcim.site"),
-                key: make_key("fra1-old"),
-                attrs: make_attrs(&[("name", json!("FRA1"))]),
-                backend_id: Some(BackendId::Int(100)),
-            })
-            .unwrap();
+        let observed = lifted(
+            &state,
+            vec![read(
+                "dcim.site",
+                "fra1-old",
+                make_attrs(&[("name", Value::str("FRA1"))]),
+                100,
+            )],
+        );
         let result = plan(
             &desired,
             &observed,
@@ -1377,14 +1220,20 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(result.ops.len(), 1);
-        assert!(matches!(
-            &result.ops[0],
-            Op::Update {
-                backend_id: Some(BackendId::Int(100)),
-                ..
-            }
-        ));
+        // the key moved with the rename, so it is part of the update.
+        let [Op::Update {
+            backend_id: Some(BackendId::Int(100)),
+            changes,
+            ..
+        }] = result.ops.as_slice()
+        else {
+            panic!("expected one update, got {:?}", result.ops);
+        };
+        let changed: Vec<&str> = changes.iter().map(|c| c.field.as_str()).collect();
+        assert_eq!(changed, ["name", "slug"]);
+        let slug = changes.iter().find(|c| c.field == "slug").unwrap();
+        assert_eq!(slug.from, Value::str("fra1-old"));
+        assert_eq!(slug.to, Value::str("fra1-renamed"));
     }
 
     #[test]
@@ -1397,22 +1246,17 @@ mod tests {
             .insert(Uid::from_u128(42), BackendId::Int(100));
         let state = StateStore::new(None, state_data);
 
-        let mut observed = ObservedState::default();
-        observed
-            .insert(ObservedObject {
-                type_name: TypeName::new("dcim.site"),
-                key: make_key("fra1"),
-                attrs: make_attrs(&[]),
-                backend_id: Some(BackendId::Int(100)),
-            })
-            .unwrap();
+        let observed = lifted(
+            &state,
+            vec![read("dcim.site", "fra1", make_attrs(&[]), 100)],
+        );
 
         let result = plan(&[], &observed, &state, &empty_schema(), None, true, true).unwrap();
         assert_eq!(result.ops.len(), 1);
         match &result.ops[0] {
             Op::Delete { uid, .. } => {
                 assert_eq!(*uid, Uid::from_u128(42));
-                assert_ne!(*uid, uid_v5("dcim.site", &key_string(&make_key("fra1"))));
+                assert_ne!(*uid, uid_v5("dcim.site", &make_key("fra1").to_string()));
             }
             other => panic!("expected delete, got {other:?}"),
         }
@@ -1423,15 +1267,10 @@ mod tests {
         // no state mapping (empty_state): the delete uid falls back to the
         // deterministic key-derived v5 uid. the untracked twin of
         // plan_delete_uses_tracked_uid.
-        let mut observed = ObservedState::default();
-        observed
-            .insert(ObservedObject {
-                type_name: TypeName::new("dcim.site"),
-                key: make_key("fra1"),
-                attrs: make_attrs(&[]),
-                backend_id: Some(BackendId::Int(100)),
-            })
-            .unwrap();
+        let observed = lifted(
+            &empty_state(),
+            vec![read("dcim.site", "fra1", make_attrs(&[]), 100)],
+        );
 
         let result = plan(
             &[],
@@ -1475,7 +1314,7 @@ mod tests {
                 desired: make_object(1, "dcim.site", "zzz1", make_attrs(&[])),
             },
         ];
-        let sorted = sort_ops_for_apply(&ops, &empty_schema());
+        let sorted = sort_ops_for_apply(&ops);
         assert!(matches!(&sorted[0], Op::Create { .. }));
         assert!(matches!(&sorted[1], Op::Update { .. }));
     }
@@ -1511,25 +1350,24 @@ mod tests {
         for (name, ty) in fields {
             field_map.insert(name.to_string(), field(ty.clone()));
         }
-        let mut key = BTreeMap::new();
-        key.insert("slug".to_string(), field(FieldType::Slug));
+        field_map.insert("slug".to_string(), field(FieldType::Slug));
         let mut types = BTreeMap::new();
         types.insert(
             "node".to_string(),
             TypeSchema {
-                key,
+                key: vec!["slug".to_string()],
                 fields: field_map,
             },
         );
         Schema { types }
     }
 
-    /// a uuid string ref value for the given uid.
-    fn uref(uid: u128) -> serde_json::Value {
-        json!(Uid::from_u128(uid).to_string())
+    /// a ref to the `node` with the given uid.
+    fn uref(uid: u128) -> Value {
+        Value::Ref(Ref::new("node", Uid::from_u128(uid)))
     }
 
-    fn create_node(uid: u128, slug: &str, attrs: JsonMap) -> Op {
+    fn create_node(uid: u128, slug: &str, attrs: Fields) -> Op {
         Op::Create {
             uid: Uid::from_u128(uid),
             type_name: TypeName::new("node"),
@@ -1546,13 +1384,12 @@ mod tests {
 
     #[test]
     fn toposort_linear_ref_chain() {
-        let schema = node_schema(&[("next", ref_t())]);
         let ops = vec![
             create_node(1, "a", make_attrs(&[("next", uref(2))])),
             create_node(2, "b", make_attrs(&[("next", uref(3))])),
             create_node(3, "c", make_attrs(&[])),
         ];
-        let sorted = sort_ops_for_apply(&ops, &schema);
+        let sorted = sort_ops_for_apply(&ops);
         // referenced objects are created before the objects referencing them.
         assert!(order_index(&sorted, 3) < order_index(&sorted, 2));
         assert!(order_index(&sorted, 2) < order_index(&sorted, 1));
@@ -1562,14 +1399,13 @@ mod tests {
     /// not depend on each other stay together for an adapter to batch.
     #[test]
     fn toposort_places_a_level_at_a_time() {
-        let schema = node_schema(&[("next", ref_t())]);
         let ops = vec![
             create_node(1, "a", make_attrs(&[("next", uref(3))])),
             create_node(2, "b", make_attrs(&[("next", uref(4))])),
             create_node(3, "c", make_attrs(&[])),
             create_node(4, "d", make_attrs(&[])),
         ];
-        let sorted = sort_ops_for_apply(&ops, &schema);
+        let sorted = sort_ops_for_apply(&ops);
         let uids: Vec<u128> = sorted.iter().map(|op| op.uid().as_u128()).collect();
         assert_eq!(uids, [3, 4, 1, 2]);
     }
@@ -1577,13 +1413,12 @@ mod tests {
     /// a node depending on a cycle waits for the whole cycle, whatever its key.
     #[test]
     fn toposort_places_a_cycle_before_what_depends_on_it() {
-        let schema = node_schema(&[("next", ref_t())]);
         let ops = vec![
             create_node(1, "m", make_attrs(&[("next", uref(2))])),
             create_node(2, "n", make_attrs(&[("next", uref(1))])),
             create_node(3, "a", make_attrs(&[("next", uref(1))])),
         ];
-        let sorted = sort_ops_for_apply(&ops, &schema);
+        let sorted = sort_ops_for_apply(&ops);
         assert!(order_index(&sorted, 1) < order_index(&sorted, 3));
         assert!(order_index(&sorted, 2) < order_index(&sorted, 3));
     }
@@ -1601,9 +1436,8 @@ mod tests {
     /// a delete goes before the deletes of what it references outside its key.
     #[test]
     fn a_delete_precedes_the_deletes_of_its_refs() {
-        let schema = node_schema(&[("next", ref_t())]);
         let ops = vec![delete_node(1, "a", &[]), delete_node(2, "z", &[1])];
-        let sorted = sort_ops_for_apply(&ops, &schema);
+        let sorted = sort_ops_for_apply(&ops);
         assert!(order_index(&sorted, 2) < order_index(&sorted, 1));
     }
 
@@ -1613,20 +1447,15 @@ mod tests {
         let mut state = empty_state();
         state.set_backend_id(TypeName::new("node"), Uid::from_u128(1), BackendId::Int(1));
         state.set_backend_id(TypeName::new("node"), Uid::from_u128(2), BackendId::Int(2));
-        let mut observed = ObservedState::default();
-        for (id, slug, attrs) in [
-            (1, "role", make_attrs(&[])),
-            (2, "device", make_attrs(&[("next", uref(1))])),
-        ] {
-            observed
-                .insert(ObservedObject {
-                    type_name: TypeName::new("node"),
-                    key: make_key(slug),
-                    attrs,
-                    backend_id: Some(BackendId::Int(id)),
-                })
-                .unwrap();
-        }
+        // the backend names the role by its own id; the lift gives the uid.
+        let role = Value::Ref(Ref::new("node", BackendId::Int(1)));
+        let observed = lifted(
+            &state,
+            vec![
+                read("node", "role", make_attrs(&[]), 1),
+                read("node", "device", make_attrs(&[("next", role)]), 2),
+            ],
+        );
 
         let plan = plan(&[], &observed, &state, &schema, None, true, true).unwrap();
 
@@ -1647,14 +1476,13 @@ mod tests {
 
     #[test]
     fn toposort_diamond_shared_dep() {
-        let schema = node_schema(&[("parent", ref_t()), ("left", ref_t()), ("right", ref_t())]);
         let ops = vec![
             create_node(1, "d", make_attrs(&[("left", uref(2)), ("right", uref(3))])),
             create_node(2, "b", make_attrs(&[("parent", uref(4))])),
             create_node(3, "c", make_attrs(&[("parent", uref(4))])),
             create_node(4, "a", make_attrs(&[])),
         ];
-        let sorted = sort_ops_for_apply(&ops, &schema);
+        let sorted = sort_ops_for_apply(&ops);
         let (a, b, c, d) = (
             order_index(&sorted, 4),
             order_index(&sorted, 2),
@@ -1667,18 +1495,17 @@ mod tests {
 
     #[test]
     fn toposort_list_ref_fan_out() {
-        let schema = node_schema(&[("members", list_ref_t())]);
         let ops = vec![
             create_node(
                 1,
                 "a",
-                make_attrs(&[("members", json!([uref(2), uref(3), uref(4)]))]),
+                make_attrs(&[("members", Value::List(vec![uref(2), uref(3), uref(4)]))]),
             ),
             create_node(2, "b", make_attrs(&[])),
             create_node(3, "c", make_attrs(&[])),
             create_node(4, "d", make_attrs(&[])),
         ];
-        let sorted = sort_ops_for_apply(&ops, &schema);
+        let sorted = sort_ops_for_apply(&ops);
         let a = order_index(&sorted, 1);
         assert!(order_index(&sorted, 2) < a);
         assert!(order_index(&sorted, 3) < a);
@@ -1687,33 +1514,22 @@ mod tests {
 
     #[test]
     fn toposort_refs_nested_in_list_and_map() {
-        let schema = node_schema(&[
-            (
-                "group",
-                FieldType::List {
-                    item: Box::new(ref_t()),
-                },
-            ),
-            (
-                "lookup",
-                FieldType::Map {
-                    value: Box::new(ref_t()),
-                },
-            ),
-        ]);
         let ops = vec![
             create_node(
                 1,
                 "a",
                 make_attrs(&[
-                    ("group", json!([uref(2)])),
-                    ("lookup", json!({ "k": uref(3) })),
+                    ("group", Value::List(vec![uref(2)])),
+                    (
+                        "lookup",
+                        Value::Map(BTreeMap::from([("k".to_string(), uref(3))])),
+                    ),
                 ]),
             ),
             create_node(2, "b", make_attrs(&[])),
             create_node(3, "c", make_attrs(&[])),
         ];
-        let sorted = sort_ops_for_apply(&ops, &schema);
+        let sorted = sort_ops_for_apply(&ops);
         let a = order_index(&sorted, 1);
         assert!(order_index(&sorted, 2) < a, "ref nested in list");
         assert!(order_index(&sorted, 3) < a, "ref nested in map");
@@ -1721,12 +1537,11 @@ mod tests {
 
     #[test]
     fn toposort_reference_cycle_falls_back_to_stable_order() {
-        let schema = node_schema(&[("next", ref_t())]);
         let ops = vec![
             create_node(1, "aaa", make_attrs(&[("next", uref(2))])),
             create_node(2, "bbb", make_attrs(&[("next", uref(1))])),
         ];
-        let sorted = sort_ops_for_apply(&ops, &schema);
+        let sorted = sort_ops_for_apply(&ops);
         // a cycle still yields a total order without panicking or dropping ops.
         assert_eq!(sorted.len(), 2);
         // the cyclic remainder is emitted in stable op_order_key (slug) order.
@@ -1738,32 +1553,10 @@ mod tests {
     fn reverse_toposort_deletes_child_before_parent() {
         // `child` is keyed by a reference to `node`, so deleting the parent
         // node must wait until the referencing child is gone.
-        let mut node_key = BTreeMap::new();
-        node_key.insert("slug".to_string(), field(FieldType::Slug));
-        let mut child_key = BTreeMap::new();
-        child_key.insert("parent".to_string(), field(ref_t()));
-        child_key.insert("slug".to_string(), field(FieldType::Slug));
-        let mut types = BTreeMap::new();
-        types.insert(
-            "node".to_string(),
-            TypeSchema {
-                key: node_key,
-                fields: BTreeMap::new(),
-            },
-        );
-        types.insert(
-            "child".to_string(),
-            TypeSchema {
-                key: child_key,
-                fields: BTreeMap::new(),
-            },
-        );
-        let schema = Schema { types };
-
-        let parent_key = Key::from(BTreeMap::from([("slug".to_string(), json!("p"))]));
-        let child_key_val = Key::from(BTreeMap::from([
-            ("parent".to_string(), uref(1)),
-            ("slug".to_string(), json!("c")),
+        let parent_key = make_key("p");
+        let child_key_val = Key(make_attrs(&[
+            ("parent", uref(1)),
+            ("slug", Value::str("c")),
         ]));
         let ops = vec![
             Op::Delete {
@@ -1781,7 +1574,7 @@ mod tests {
                 refs: Default::default(),
             },
         ];
-        let sorted = sort_ops_for_apply(&ops, &schema);
+        let sorted = sort_ops_for_apply(&ops);
         assert!(
             order_index(&sorted, 2) < order_index(&sorted, 1),
             "child deleted before the parent it references"
@@ -1791,7 +1584,6 @@ mod tests {
 
     #[test]
     fn toposort_keeps_deletes_after_creates_and_updates() {
-        let schema = node_schema(&[("next", ref_t())]);
         let ops = vec![
             Op::Delete {
                 uid: Uid::from_u128(9),
@@ -1803,7 +1595,7 @@ mod tests {
             create_node(1, "a", make_attrs(&[("next", uref(2))])),
             create_node(2, "b", make_attrs(&[])),
         ];
-        let sorted = sort_ops_for_apply(&ops, &schema);
+        let sorted = sort_ops_for_apply(&ops);
         let non_delete_count = sorted
             .iter()
             .filter(|op| !matches!(op, Op::Delete { .. }))
@@ -1820,59 +1612,35 @@ mod tests {
 
     // --- select_ops (issue #468) ---
 
-    /// an interface keyed by its device.
-    fn device_interface_schema() -> Schema {
-        let device = TypeSchema {
-            key: BTreeMap::from([("name".to_string(), field(FieldType::String))]),
-            fields: BTreeMap::from([("name".to_string(), field(FieldType::String))]),
-        };
-        let interface = TypeSchema {
-            key: BTreeMap::from([
-                ("device".to_string(), field(ref_to("dcim.device"))),
-                ("name".to_string(), field(FieldType::String)),
-            ]),
-            fields: BTreeMap::from([("name".to_string(), field(FieldType::String))]),
-        };
-        Schema {
-            types: BTreeMap::from([
-                ("dcim.device".to_string(), device),
-                ("dcim.interface".to_string(), interface),
-            ]),
-        }
-    }
-
     fn device_op(uid: u128, delete: bool) -> Op {
-        let key = Key::from(BTreeMap::from([("name".to_string(), json!("leaf1"))]));
-        selection_op(uid, "dcim.device", key, delete)
+        let fields = make_attrs(&[("name", Value::str("leaf1"))]);
+        selection_op(uid, Type::new("dcim.device", ["name"]), fields, delete)
     }
 
+    /// an interface keyed by its device.
     fn interface_op(uid: u128, device: u128, delete: bool) -> Op {
-        let key = Key::from(BTreeMap::from([
-            (
-                "device".to_string(),
-                json!(Uid::from_u128(device).to_string()),
-            ),
-            ("name".to_string(), json!("eth0")),
-        ]));
-        selection_op(uid, "dcim.interface", key, delete)
+        let device = Value::Ref(Ref::new("dcim.device", Uid::from_u128(device)));
+        let fields = make_attrs(&[("device", device), ("name", Value::str("eth0"))]);
+        let ty = Type::new("dcim.interface", ["device", "name"]);
+        selection_op(uid, ty, fields, delete)
     }
 
-    fn selection_op(uid: u128, type_name: &str, key: Key, delete: bool) -> Op {
+    fn selection_op(uid: u128, ty: Type, fields: Fields, delete: bool) -> Op {
         let uid = Uid::from_u128(uid);
-        let type_name = TypeName::new(type_name);
+        let type_name = ty.name.clone();
         if delete {
             return Op::Delete {
                 uid,
                 type_name,
-                key,
+                key: ty.key_of(&fields),
                 backend_id: None,
                 refs: Default::default(),
             };
         }
         Op::Create {
             uid,
-            type_name: type_name.clone(),
-            desired: Object::new(uid, type_name, key, JsonMap::default()).unwrap(),
+            type_name,
+            desired: Node::new(uid, Arc::new(ty), fields),
         }
     }
 
@@ -1887,8 +1655,7 @@ mod tests {
             interface_op(2, 1, false),
             device_op(3, false),
         ];
-        let (selected, skipped) =
-            select_ops(&ops, &device_interface_schema(), &only(&[1, 2])).unwrap();
+        let (selected, skipped) = select_ops(&ops, &only(&[1, 2])).unwrap();
         let uids = |ops: &[Op]| ops.iter().map(|op| op.uid().as_u128()).collect::<Vec<_>>();
         assert_eq!(uids(&selected), vec![1, 2]);
         assert_eq!(uids(&skipped), vec![3]);
@@ -1897,7 +1664,7 @@ mod tests {
     #[test]
     fn select_ops_refuses_a_create_whose_planned_ref_is_left_out() {
         let ops = vec![device_op(1, false), interface_op(2, 1, false)];
-        let err = select_ops(&ops, &device_interface_schema(), &only(&[2])).unwrap_err();
+        let err = select_ops(&ops, &only(&[2])).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains(&format!(
@@ -1912,7 +1679,7 @@ mod tests {
     #[test]
     fn select_ops_refuses_a_delete_whose_referrers_delete_is_left_out() {
         let ops = vec![device_op(1, true), interface_op(2, 1, true)];
-        let err = select_ops(&ops, &device_interface_schema(), &only(&[1])).unwrap_err();
+        let err = select_ops(&ops, &only(&[1])).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains(&format!(
@@ -1923,13 +1690,13 @@ mod tests {
             "{msg}"
         );
         // the referrer alone is fine: it goes first anyway
-        select_ops(&ops, &device_interface_schema(), &only(&[2])).unwrap();
+        select_ops(&ops, &only(&[2])).unwrap();
     }
 
     #[test]
     fn select_ops_refuses_a_uid_the_plan_does_not_hold() {
         let ops = vec![device_op(1, false)];
-        let err = select_ops(&ops, &device_interface_schema(), &only(&[1, 9])).unwrap_err();
+        let err = select_ops(&ops, &only(&[1, 9])).unwrap_err();
         assert!(
             err.to_string().contains(&Uid::from_u128(9).to_string()),
             "{err}"
@@ -1944,36 +1711,40 @@ mod tests {
         }
     }
 
+    fn keyed(key: &[&str], fields: &[(&str, FieldType)]) -> TypeSchema {
+        TypeSchema {
+            key: key.iter().map(|name| name.to_string()).collect(),
+            fields: fields
+                .iter()
+                .map(|(name, r#type)| (name.to_string(), field(r#type.clone())))
+                .collect(),
+        }
+    }
+
     /// netbox's primary_ip4 cycle: a device names its primary ip, the ip is
     /// assigned to an interface, and the interface is keyed by the device.
     fn device_ip_schema() -> Schema {
-        let device = TypeSchema {
-            key: BTreeMap::from([("name".to_string(), field(FieldType::String))]),
-            fields: BTreeMap::from([
-                ("name".to_string(), field(FieldType::String)),
-                ("primary_ip4".to_string(), field(ref_to("ipam.ip_address"))),
-            ]),
-        };
-        let interface = TypeSchema {
-            key: BTreeMap::from([
-                ("device".to_string(), field(ref_to("dcim.device"))),
-                ("name".to_string(), field(FieldType::String)),
-            ]),
-            fields: BTreeMap::from([
-                ("device".to_string(), field(ref_to("dcim.device"))),
-                ("name".to_string(), field(FieldType::String)),
-            ]),
-        };
-        let ip = TypeSchema {
-            key: BTreeMap::from([("address".to_string(), field(FieldType::String))]),
-            fields: BTreeMap::from([
-                ("address".to_string(), field(FieldType::String)),
-                (
-                    "assigned_object".to_string(),
-                    field(ref_to("dcim.interface")),
-                ),
-            ]),
-        };
+        let device = keyed(
+            &["name"],
+            &[
+                ("name", FieldType::String),
+                ("primary_ip4", ref_to("ipam.ip_address")),
+            ],
+        );
+        let interface = keyed(
+            &["device", "name"],
+            &[
+                ("device", ref_to("dcim.device")),
+                ("name", FieldType::String),
+            ],
+        );
+        let ip = keyed(
+            &["address"],
+            &[
+                ("address", FieldType::String),
+                ("assigned_object", ref_to("dcim.interface")),
+            ],
+        );
         Schema {
             types: BTreeMap::from([
                 ("dcim.device".to_string(), device),
@@ -1983,41 +1754,42 @@ mod tests {
         }
     }
 
-    fn device_ip_objects() -> Vec<Object> {
-        let device = Object::new(
-            Uid::from_u128(1),
-            TypeName::new("dcim.device"),
-            Key::from(BTreeMap::from([("name".to_string(), json!("leaf01"))])),
-            make_attrs(&[("name", json!("leaf01")), ("primary_ip4", uref(3))]),
-        )
-        .unwrap();
-        let interface = Object::new(
-            Uid::from_u128(2),
-            TypeName::new("dcim.interface"),
-            Key::from(BTreeMap::from([
-                ("device".to_string(), uref(1)),
-                ("name".to_string(), json!("eth0")),
-            ])),
-            make_attrs(&[("device", uref(1)), ("name", json!("eth0"))]),
-        )
-        .unwrap();
-        let ip = Object::new(
-            Uid::from_u128(3),
-            TypeName::new("ipam.ip_address"),
-            Key::from(BTreeMap::from([(
-                "address".to_string(),
-                json!("10.0.0.10/24"),
-            )])),
-            make_attrs(&[
-                ("address", json!("10.0.0.10/24")),
-                ("assigned_object", uref(2)),
-            ]),
-        )
-        .unwrap();
-        vec![device, interface, ip]
+    fn device_ip_objects() -> Vec<Node> {
+        let to = |target: &str, uid: u128| Value::Ref(Ref::new(target, Uid::from_u128(uid)));
+        let schema = device_ip_schema();
+        let node = |uid: u128, type_name: &str, fields: Fields| {
+            let ty = Type::of(type_name, &schema.types[type_name]);
+            Node::new(Uid::from_u128(uid), ty, fields)
+        };
+        vec![
+            node(
+                1,
+                "dcim.device",
+                make_attrs(&[
+                    ("name", Value::str("leaf01")),
+                    ("primary_ip4", to("ipam.ip_address", 3)),
+                ]),
+            ),
+            node(
+                2,
+                "dcim.interface",
+                make_attrs(&[
+                    ("device", to("dcim.device", 1)),
+                    ("name", Value::str("eth0")),
+                ]),
+            ),
+            node(
+                3,
+                "ipam.ip_address",
+                make_attrs(&[
+                    ("address", Value::str("10.0.0.10/24")),
+                    ("assigned_object", to("dcim.interface", 2)),
+                ]),
+            ),
+        ]
     }
 
-    fn plan_new(desired: &[Object], schema: &Schema) -> Plan {
+    fn plan_new(desired: &[Node], schema: &Schema) -> Plan {
         plan(
             desired,
             &ObservedState::default(),
@@ -2030,13 +1802,26 @@ mod tests {
         .unwrap()
     }
 
-    fn create_attrs(plan: &Plan, uid: u128) -> &JsonMap {
+    /// `nodes` under the types `schema` declares for them, as the join hands
+    /// them over.
+    fn typed(schema: &Schema, nodes: Vec<Node>) -> Vec<Node> {
+        let types = alembic_core::tree::types(schema);
+        nodes
+            .into_iter()
+            .map(|mut node| {
+                node.ty = Arc::clone(&types[node.type_name().as_str()]);
+                node
+            })
+            .collect()
+    }
+
+    fn create_attrs(plan: &Plan, uid: u128) -> &Fields {
         plan.ops
             .iter()
             .find_map(|op| match op {
                 Op::Create {
                     uid: u, desired, ..
-                } if u.as_u128() == uid => Some(&desired.attrs),
+                } if u.as_u128() == uid => Some(&desired.fields),
                 _ => None,
             })
             .expect("create present")
@@ -2049,7 +1834,10 @@ mod tests {
 
         // the device is created without the ref that closes the cycle...
         assert!(!create_attrs(&plan, 1).contains_key("primary_ip4"));
-        assert_eq!(create_attrs(&plan, 1).get("name"), Some(&json!("leaf01")));
+        assert_eq!(
+            create_attrs(&plan, 1).get("name"),
+            Some(&Value::str("leaf01"))
+        );
         // ...the key ref and the ip's assignment stay on their creates...
         assert!(create_attrs(&plan, 2).contains_key("device"));
         assert!(create_attrs(&plan, 3).contains_key("assigned_object"));
@@ -2071,13 +1859,14 @@ mod tests {
             unreachable!()
         };
         assert_eq!(uid.as_u128(), 1);
-        assert_eq!(desired.attrs.get("primary_ip4"), Some(&uref(3)));
+        let primary = Value::Ref(Ref::new("ipam.ip_address", Uid::from_u128(3)));
+        assert_eq!(desired.fields.get("primary_ip4"), Some(&primary));
         assert_eq!(
             changes,
             &vec![FieldChange {
                 field: "primary_ip4".to_string(),
                 from: Value::Null,
-                to: uref(3),
+                to: primary,
             }]
         );
         assert!(backend_id.is_none());
@@ -2087,7 +1876,7 @@ mod tests {
     fn apply_order_runs_the_completing_update_after_the_cycle() {
         let schema = device_ip_schema();
         let plan = plan_new(&device_ip_objects(), &schema);
-        let sorted = sort_ops_for_apply(&plan.ops, &schema);
+        let sorted = sort_ops_for_apply(&plan.ops);
 
         let pos = |want_update: bool, uid: u128| {
             sorted
@@ -2122,7 +1911,7 @@ mod tests {
             make_object(1, "node", "a", make_attrs(&[("next", uref(2))])),
             make_object(2, "node", "b", make_attrs(&[("back", uref(1))])),
         ];
-        let plan = plan_new(&desired, &schema);
+        let plan = plan_new(&typed(&schema, desired), &schema);
 
         assert!(create_attrs(&plan, 1).contains_key("next"));
         assert!(!create_attrs(&plan, 2).contains_key("back"));
@@ -2149,7 +1938,7 @@ mod tests {
             make_object(1, "node", "a", make_attrs(&[("next", uref(2))])),
             make_object(2, "node", "b", make_attrs(&[("next", uref(1))])),
         ];
-        let plan = plan_new(&desired, &schema);
+        let plan = plan_new(&typed(&schema, desired), &schema);
 
         assert_eq!(plan.ops.len(), 2);
         assert!(plan.ops.iter().all(|op| matches!(op, Op::Create { .. })));

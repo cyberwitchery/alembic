@@ -7,9 +7,7 @@ schema:
 objects:
   - uid: "11111111-1111-1111-1111-111111111111"
     type: dcim.site
-    key:
-      slug: "fra1"
-    attrs:
+    fields:
       name: "FRA1"
       slug: "fra1"
       description: "primary site"

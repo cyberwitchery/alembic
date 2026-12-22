@@ -4,7 +4,6 @@ mod client;
 mod mapping;
 mod ops;
 mod registry;
-mod state;
 
 use anyhow::Result;
 
@@ -31,7 +30,9 @@ impl NetBoxAdapter {
 mod tests {
     use super::*;
     use alembic_adapter_sdk::{BackendId, FieldChange, Op, StateData};
-    use alembic_core::{key_string, JsonMap, Key, TypeName, Uid};
+    use alembic_core::tree::read_value;
+    use alembic_core::{Key, Node, Ref, Schema, Type, TypeName, Uid, Value};
+    use alembic_engine::{lift, ObservedState};
     use httpmock::Method::{GET, PATCH, POST};
     use httpmock::{Mock, MockServer};
     use serde_json::json;
@@ -42,23 +43,33 @@ mod tests {
         Uuid::from_u128(value)
     }
 
-    fn attrs_map(value: serde_json::Value) -> JsonMap {
-        let serde_json::Value::Object(map) = value else {
-            panic!("attrs must be a json object");
+    /// a one-field key holding text.
+    fn key(field: &str, value: &str) -> Key {
+        Key(std::collections::BTreeMap::from([(
+            field.to_string(),
+            Value::str(value),
+        )]))
+    }
+
+    /// an object of `type_name` holding `fields`, each read as `schema` types it.
+    fn obj(schema: &Schema, uid: Uid, type_name: &str, fields: serde_json::Value) -> Node {
+        let type_schema = &schema.types[type_name];
+        let serde_json::Value::Object(map) = fields else {
+            panic!("fields must be a json object");
         };
-        map.into_iter()
-            .collect::<std::collections::BTreeMap<_, _>>()
-            .into()
+        let fields = map
+            .iter()
+            .map(|(name, raw)| {
+                let field = &type_schema.fields[name];
+                (name.clone(), read_value(&field.r#type, raw))
+            })
+            .collect();
+        Node::new(uid, Type::of(type_name, type_schema), fields)
     }
 
-    fn key(field: &str, value: serde_json::Value) -> Key {
-        let mut map = std::collections::BTreeMap::new();
-        map.insert(field.to_string(), value);
-        Key::from(map)
-    }
-
-    fn obj(uid: Uid, type_name: &str, key: Key, attrs: serde_json::Value) -> alembic_core::Object {
-        alembic_core::Object::new(uid, TypeName::new(type_name), key, attrs_map(attrs)).unwrap()
+    /// what a read returned, in uid space under `state`.
+    fn lifted(observation: &alembic_engine::Observation, state: &StateStore) -> ObservedState {
+        lift(observation, state).unwrap().identified().unwrap()
     }
 
     fn page(results: serde_json::Value) -> serde_json::Value {
@@ -133,7 +144,8 @@ mod tests {
             types: std::collections::BTreeMap::from([(
                 "dcim.site".to_string(),
                 alembic_core::TypeSchema {
-                    key: std::collections::BTreeMap::from([(
+                    key: vec!["name".to_string()],
+                    fields: std::collections::BTreeMap::from([(
                         "name".to_string(),
                         alembic_core::FieldSchema {
                             r#type: alembic_core::FieldType::String,
@@ -144,7 +156,6 @@ mod tests {
                             pattern: None,
                         },
                     )]),
-                    fields: std::collections::BTreeMap::new(),
                 },
             )]),
         };
@@ -190,7 +201,8 @@ mod tests {
             types: std::collections::BTreeMap::from([(
                 "dcim.site".to_string(),
                 alembic_core::TypeSchema {
-                    key: std::collections::BTreeMap::from([(
+                    key: vec!["name".to_string()],
+                    fields: std::collections::BTreeMap::from([(
                         "name".to_string(),
                         alembic_core::FieldSchema {
                             r#type: alembic_core::FieldType::String,
@@ -201,7 +213,6 @@ mod tests {
                             pattern: None,
                         },
                     )]),
-                    fields: std::collections::BTreeMap::new(),
                 },
             )]),
         };
@@ -304,24 +315,40 @@ mod tests {
                 (
                     "dcim.device".to_string(),
                     alembic_core::TypeSchema {
-                        key: std::collections::BTreeMap::from([(
-                            "name".to_string(),
-                            alembic_core::FieldSchema {
-                                r#type: alembic_core::FieldType::String,
-                                required: true,
-                                nullable: false,
-                                description: None,
-                                format: None,
-                                pattern: None,
-                            },
-                        )]),
-                        fields: std::collections::BTreeMap::new(),
+                        key: vec!["name".to_string()],
+                        fields: std::collections::BTreeMap::from([
+                            (
+                                "name".to_string(),
+                                alembic_core::FieldSchema {
+                                    r#type: alembic_core::FieldType::String,
+                                    required: true,
+                                    nullable: false,
+                                    description: None,
+                                    format: None,
+                                    pattern: None,
+                                },
+                            ),
+                            (
+                                "site".to_string(),
+                                alembic_core::FieldSchema {
+                                    r#type: alembic_core::FieldType::Ref {
+                                        target: "dcim.site".to_string(),
+                                    },
+                                    required: false,
+                                    nullable: true,
+                                    description: None,
+                                    format: None,
+                                    pattern: None,
+                                },
+                            ),
+                        ]),
                     },
                 ),
                 (
                     "dcim.site".to_string(),
                     alembic_core::TypeSchema {
-                        key: std::collections::BTreeMap::from([(
+                        key: vec!["name".to_string()],
+                        fields: std::collections::BTreeMap::from([(
                             "name".to_string(),
                             alembic_core::FieldSchema {
                                 r#type: alembic_core::FieldType::String,
@@ -332,7 +359,6 @@ mod tests {
                                 pattern: None,
                             },
                         )]),
-                        fields: std::collections::BTreeMap::new(),
                     },
                 ),
             ]),
@@ -342,21 +368,25 @@ mod tests {
             .await
             .unwrap();
 
+        // the read names the site by its netbox id; state binds that id to a uid.
+        let raw = &observed.objects()[0];
+        assert_eq!(
+            raw.fields["site"],
+            Value::Ref(Ref::new("dcim.site", BackendId::Int(1)))
+        );
+
+        let observed = lifted(&observed, &state);
         let device = observed
             .unique_by_key(
                 &TypeName::new("dcim.device"),
-                &key_string(&key("name", json!("leaf01"))),
+                &key("name", "leaf01").to_string(),
             )
             .unwrap()
             .unwrap();
-        let site_uid = uid(1).to_string();
+        assert_eq!(device.node.fields["name"], Value::str("leaf01"));
         assert_eq!(
-            device.attrs.get("name").and_then(|v| v.as_str()),
-            Some("leaf01")
-        );
-        assert_eq!(
-            device.attrs.get("site").and_then(|v| v.as_str()),
-            Some(site_uid.as_str())
+            device.node.fields["site"],
+            Value::Ref(Ref::new("dcim.site", uid(1)))
         );
     }
 
@@ -368,10 +398,7 @@ mod tests {
                 (
                     "dcim.device".to_string(),
                     alembic_core::TypeSchema {
-                        key: std::collections::BTreeMap::from([(
-                            "name".to_string(),
-                            string_field(true),
-                        )]),
+                        key: vec!["name".to_string()],
                         fields: std::collections::BTreeMap::from([
                             ("name".to_string(), string_field(true)),
                             (
@@ -393,13 +420,10 @@ mod tests {
                 (
                     "dcim.site".to_string(),
                     alembic_core::TypeSchema {
-                        key: std::collections::BTreeMap::from([(
-                            site_key.to_string(),
-                            string_field(true),
-                        )]),
+                        key: vec![site_key.to_string()],
                         fields: std::collections::BTreeMap::from([
+                            (site_key.to_string(), string_field(true)),
                             ("name".to_string(), string_field(true)),
-                            // the key field's `fields:` twin must carry the same schema.
                             ("slug".to_string(), string_field(site_key == "slug")),
                         ]),
                     },
@@ -468,32 +492,22 @@ mod tests {
             .await
             .unwrap();
 
-        let validation = alembic_core::validate_inventory(&report.inventory);
-        assert!(
-            validation.errors.is_empty(),
-            "imported inventory must validate: {:?}",
-            validation.errors
-        );
-
         let device = report
-            .inventory
-            .objects
+            .nodes()
             .iter()
-            .find(|object| object.type_name.as_str() == "dcim.device")
+            .find(|object| object.type_name().as_str() == "dcim.device")
             .unwrap();
-        let canonical_site = alembic_core::uid_v5("dcim.site", &key_string(&site_key)).to_string();
+        let canonical_site = alembic_core::uid_v5("dcim.site", &site_key.to_string());
         assert_eq!(
-            device.attrs.get("site").and_then(|v| v.as_str()),
-            Some(canonical_site.as_str())
+            device.fields.get("site").and_then(|site| site.as_ref()),
+            Some(&alembic_core::Ref::new("dcim.site", canonical_site))
         );
     }
 
     #[tokio::test]
     async fn import_resolves_a_ref_whose_brief_omits_a_key_field() {
-        // `resolve_nested_ref_uid` needs the target's whole declared key for its
-        // canonical fallback, so a brief missing one field leaves the ref a bare
-        // backend id once state is out of the picture. the index bootstrapped
-        // from the observation resolves it anyway.
+        // a ref is read as the backend id its brief carries and resolved through
+        // the site as the read returned it, so the brief need not hold the key.
         let server = MockServer::start();
         let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
         let _mocks = mock_import_backend(
@@ -505,43 +519,149 @@ mod tests {
             }),
         );
 
-        assert_import_resolves_site(&adapter, &import_schema("slug"), key("slug", json!("fra1")))
-            .await;
+        assert_import_resolves_site(&adapter, &import_schema("slug"), key("slug", "fra1")).await;
+    }
+
+    /// a backend holding `listings`, each `(app_label, model, endpoint, rows)`,
+    /// with no custom fields and no tags.
+    fn mock_backend<'a>(
+        server: &'a MockServer,
+        listings: &[(&str, &str, &'a str, serde_json::Value)],
+    ) -> Vec<Mock<'a>> {
+        let object_types: Vec<serde_json::Value> = listings
+            .iter()
+            .map(|(app_label, model, endpoint, _)| {
+                json!({
+                    "app_label": app_label,
+                    "model": model,
+                    "rest_api_endpoint": endpoint,
+                    "features": ["custom-fields", "tags"]
+                })
+            })
+            .collect();
+        let mut mocks = vec![
+            mock_list(server, "/api/core/object-types/", json!(object_types)),
+            server.mock(|when, then| {
+                when.method(GET).path("/api/extras/custom-fields/");
+                then.status(200).json_body(page(json!([])));
+            }),
+            mock_list(server, "/api/extras/tags/", json!([])),
+        ];
+        for (_, _, endpoint, rows) in listings {
+            mocks.push(mock_list(server, endpoint, rows.clone()));
+        }
+        mocks
     }
 
     #[tokio::test]
-    async fn plan_refuses_a_ref_brief_that_reads_back_as_a_backend_id() {
-        // site 7 is neither in state nor observed, and its brief omits the `slug`
-        // key, so the read leaves `site` as netbox's integer id.
+    async fn a_generic_fk_to_a_declared_type_reads_as_that_objects_uid() {
+        // an address assigned to interface 4, which state binds to a uid, and a
+        // cable ending on interface 5, which answers to the uid its key derives.
         let server = MockServer::start();
         let dir = tempdir().unwrap();
         let mut state = StateStore::load(dir.path().join("state.json")).unwrap();
+        state.set_backend_id(TypeName::new("dcim.interface"), uid(4), BackendId::Int(4));
         let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
-        let _mocks = mock_import_backend(
+        let _mocks = mock_backend(
             &server,
-            json!({
-                "id": 7,
-                "url": "https://netbox.example.com/api/dcim/sites/7/",
-                "display": "AMS1",
-                "name": "AMS1"
-            }),
+            &[
+                (
+                    "dcim",
+                    "interface",
+                    "/api/dcim/interfaces/",
+                    json!([{ "id": 4, "name": "eth0" }, { "id": 5, "name": "eth1" }]),
+                ),
+                (
+                    "ipam",
+                    "ipaddress",
+                    "/api/ipam/ip-addresses/",
+                    json!([{
+                        "id": 8,
+                        "address": "10.0.0.1/32",
+                        "assigned_object_type": "dcim.interface",
+                        "assigned_object_id": 4,
+                        "assigned_object": {
+                            "id": 4,
+                            "url": "https://netbox.example.com/api/dcim/interfaces/4/",
+                            "name": "eth0"
+                        }
+                    }]),
+                ),
+                (
+                    "dcim",
+                    "cable",
+                    "/api/dcim/cables/",
+                    json!([{
+                        "id": 3,
+                        "label": "cable01",
+                        "a_terminations": [
+                            { "object_type": "dcim.interface", "object_id": 5 },
+                            { "object_type": "circuits.circuittermination", "object_id": 77 }
+                        ]
+                    }]),
+                ),
+            ],
         );
-        let inventory = alembic_core::Inventory {
-            schema: import_schema("slug"),
-            scope: None,
-            objects: Vec::new(),
-        };
+        let schema: Schema = serde_json::from_value(json!({
+            "types": {
+                "dcim.interface": {
+                    "key": ["name"],
+                    "fields": { "name": { "type": "string" } }
+                },
+                "ipam.ipaddress": {
+                    "key": ["address"],
+                    "fields": {
+                        "address": { "type": "string" },
+                        "assigned_object": { "type": "ref", "target": "dcim.interface" }
+                    }
+                },
+                "dcim.cable": {
+                    "key": ["label"],
+                    "fields": {
+                        "label": { "type": "string" },
+                        "a_terminations": { "type": "list_ref", "target": "dcim.interface" }
+                    }
+                }
+            }
+        }))
+        .unwrap();
 
-        let err = alembic_engine::build_plan(&adapter, &inventory, &mut state, true, false)
-            .await
-            .unwrap_err()
-            .to_string();
-
-        assert!(
-            err.contains("reported 1 reference(s) as backend ids"),
-            "{err}"
+        let observation = adapter.read(&schema, &[], &state).await.unwrap();
+        let address = observation
+            .objects()
+            .iter()
+            .find(|object| object.ty.name.as_str() == "ipam.ipaddress")
+            .unwrap();
+        assert_eq!(
+            address.fields["assigned_object"],
+            Value::Ref(Ref::new("dcim.interface", BackendId::Int(4)))
         );
-        assert!(err.contains("dcim.device.site -> dcim.site 7"), "{err}");
+        // the split pair is the ref, and is not read a second time as fields.
+        assert!(!address.fields.contains_key("assigned_object_type"));
+        assert!(!address.fields.contains_key("assigned_object_id"));
+
+        let observed = lifted(&observation, &state);
+        let address = observed
+            .by_backend_id(&TypeName::new("ipam.ipaddress"), &BackendId::Int(8))
+            .unwrap();
+        assert_eq!(
+            address.node.fields["assigned_object"],
+            Value::Ref(Ref::new("dcim.interface", uid(4)))
+        );
+
+        let eth1 = observed
+            .by_backend_id(&TypeName::new("dcim.interface"), &BackendId::Int(5))
+            .unwrap()
+            .node
+            .uid;
+        let cable = observed
+            .by_backend_id(&TypeName::new("dcim.cable"), &BackendId::Int(3))
+            .unwrap();
+        // the circuit termination is of a type the schema does not declare.
+        assert_eq!(
+            cable.node.fields["a_terminations"],
+            Value::List(vec![Value::Ref(Ref::new("dcim.interface", eth1))])
+        );
     }
 
     #[tokio::test]
@@ -588,48 +708,12 @@ mod tests {
                 .json_body(json!({ "id": 2, "name": "leaf01" }));
         });
 
-        let ops = vec![
-            Op::Create {
-                uid: uid(2),
-                type_name: TypeName::new("dcim.device"),
-                desired: obj(
-                    uid(2),
-                    "dcim.device",
-                    key("name", json!("leaf01")),
-                    json!({
-                        "name": "leaf01",
-                        "site": uid(1).to_string()
-                    }),
-                ),
-            },
-            Op::Create {
-                uid: uid(1),
-                type_name: TypeName::new("dcim.site"),
-                desired: obj(
-                    uid(1),
-                    "dcim.site",
-                    key("name", json!("fra1")),
-                    json!({ "name": "FRA1", "slug": "fra1" }),
-                ),
-            },
-        ];
-
         let schema = alembic_core::Schema {
             types: std::collections::BTreeMap::from([
                 (
                     "dcim.device".to_string(),
                     alembic_core::TypeSchema {
-                        key: std::collections::BTreeMap::from([(
-                            "name".to_string(),
-                            alembic_core::FieldSchema {
-                                r#type: alembic_core::FieldType::String,
-                                required: true,
-                                nullable: false,
-                                description: None,
-                                format: None,
-                                pattern: None,
-                            },
-                        )]),
+                        key: vec!["name".to_string()],
                         fields: std::collections::BTreeMap::from([
                             (
                                 "name".to_string(),
@@ -661,17 +745,7 @@ mod tests {
                 (
                     "dcim.site".to_string(),
                     alembic_core::TypeSchema {
-                        key: std::collections::BTreeMap::from([(
-                            "name".to_string(),
-                            alembic_core::FieldSchema {
-                                r#type: alembic_core::FieldType::String,
-                                required: true,
-                                nullable: false,
-                                description: None,
-                                format: None,
-                                pattern: None,
-                            },
-                        )]),
+                        key: vec!["name".to_string()],
                         fields: std::collections::BTreeMap::from([
                             (
                                 "name".to_string(),
@@ -700,6 +774,31 @@ mod tests {
                 ),
             ]),
         };
+        let ops = vec![
+            Op::Create {
+                uid: uid(2),
+                type_name: TypeName::new("dcim.device"),
+                desired: obj(
+                    &schema,
+                    uid(2),
+                    "dcim.device",
+                    json!({
+                        "name": "leaf01",
+                        "site": uid(1).to_string()
+                    }),
+                ),
+            },
+            Op::Create {
+                uid: uid(1),
+                type_name: TypeName::new("dcim.site"),
+                desired: obj(
+                    &schema,
+                    uid(1),
+                    "dcim.site",
+                    json!({ "name": "FRA1", "slug": "fra1" }),
+                ),
+            },
+        ];
         let report = adapter.write(&schema, &ops, &state).await.unwrap();
         assert_eq!(report.applied.len(), 2);
     }
@@ -718,7 +817,7 @@ mod tests {
             types: std::collections::BTreeMap::from([(
                 "dcim.site".to_string(),
                 alembic_core::TypeSchema {
-                    key: std::collections::BTreeMap::from([("name".to_string(), field(true))]),
+                    key: vec!["name".to_string()],
                     fields: std::collections::BTreeMap::from([
                         ("name".to_string(), field(true)),
                         ("slug".to_string(), field(true)),
@@ -731,8 +830,8 @@ mod tests {
     #[tokio::test]
     async fn create_conflict_surfaces_lookup_failure() {
         // a create conflict whose recovery lookup itself fails (here the list
-        // returns 500) must surface the lookup failure, not mask it as the
-        // conflict, so the operator chases the real blocker.
+        // returns 500) fails with the lookup failure, the conflict as what led
+        // to it, so the operator chases the real blocker.
         let server = MockServer::start();
         let dir = tempdir().unwrap();
         let state = StateStore::load(dir.path().join("state.json")).unwrap();
@@ -764,32 +863,11 @@ mod tests {
             then.status(500).body("boom");
         });
 
-        let ops = vec![Op::Create {
-            uid: uid(1),
-            type_name: TypeName::new("dcim.site"),
-            desired: obj(
-                uid(1),
-                "dcim.site",
-                key("name", json!("FRA1")),
-                json!({ "name": "FRA1", "slug": "fra1" }),
-            ),
-        }];
-
         let schema = alembic_core::Schema {
             types: std::collections::BTreeMap::from([(
                 "dcim.site".to_string(),
                 alembic_core::TypeSchema {
-                    key: std::collections::BTreeMap::from([(
-                        "name".to_string(),
-                        alembic_core::FieldSchema {
-                            r#type: alembic_core::FieldType::String,
-                            required: true,
-                            nullable: false,
-                            description: None,
-                            format: None,
-                            pattern: None,
-                        },
-                    )]),
+                    key: vec!["name".to_string()],
                     fields: std::collections::BTreeMap::from([
                         (
                             "name".to_string(),
@@ -817,16 +895,26 @@ mod tests {
                 },
             )]),
         };
+        let ops = vec![Op::Create {
+            uid: uid(1),
+            type_name: TypeName::new("dcim.site"),
+            desired: obj(
+                &schema,
+                uid(1),
+                "dcim.site",
+                json!({ "name": "FRA1", "slug": "fra1" }),
+            ),
+        }];
 
         let err = adapter.write(&schema, &ops, &state).await.unwrap_err();
-        let chain = format!("{err:#}");
         assert!(
-            chain.contains("500"),
-            "expected the lookup (list) failure to surface, got: {chain}"
+            err.root_cause().to_string().contains("500"),
+            "expected the lookup (list) failure to surface, got: {err:#}"
         );
         assert!(
-            !chain.contains("already exists"),
-            "the conflict must not mask the lookup failure, got: {chain}"
+            err.to_string()
+                .starts_with("look up the existing dcim.site after its create failed"),
+            "the conflict is what led to the lookup, not the error, got: {err:#}"
         );
     }
 
@@ -866,17 +954,17 @@ mod tests {
             ])));
         });
 
+        let schema = site_name_schema();
         let ops = vec![Op::Create {
             uid: uid(1),
             type_name: TypeName::new("dcim.site"),
             desired: obj(
+                &schema,
                 uid(1),
                 "dcim.site",
-                key("name", json!("FRA1")),
                 json!({ "name": "FRA1", "slug": "fra1" }),
             ),
         }];
-        let schema = site_name_schema();
 
         state.set_adopt_by_key(true);
         adapter.write(&schema, &ops, &state).await
@@ -929,17 +1017,17 @@ mod tests {
             ])));
         });
 
+        let schema = site_name_schema();
         let ops = vec![Op::Create {
             uid: uid(1),
             type_name: TypeName::new("dcim.site"),
             desired: obj(
+                &schema,
                 uid(1),
                 "dcim.site",
-                key("name", json!("FRA1")),
                 json!({ "name": "FRA1", "slug": "fra1" }),
             ),
         }];
-        let schema = site_name_schema();
 
         let err = adapter.write(&schema, &ops, &state).await.unwrap_err();
         let chain = format!("{err:#}");
@@ -1007,63 +1095,12 @@ mod tests {
             }));
         });
 
-        let ops = vec![
-            Op::Create {
-                uid: uid(1),
-                type_name: TypeName::new("dcim.interface"),
-                desired: obj(
-                    uid(1),
-                    "dcim.interface",
-                    key("name", json!("eth01")),
-                    json!({
-                        "name": "eth01",
-                    }),
-                ),
-            },
-            Op::Create {
-                uid: uid(2),
-                type_name: TypeName::new("dcim.interface"),
-                desired: obj(
-                    uid(2),
-                    "dcim.interface",
-                    key("name", json!("eth02")),
-                    json!({
-                        "name": "eth02",
-                    }),
-                ),
-            },
-            Op::Create {
-                uid: uid(3),
-                type_name: TypeName::new("dcim.cable"),
-                desired: obj(
-                    uid(3),
-                    "dcim.cable",
-                    key("label", json!("cable01")),
-                    json!({
-                        "label": "cable01",
-                        "a_terminations": json!([uid(1)]),
-                        "b_terminations": json!([uid(2)]),
-                    }),
-                ),
-            },
-        ];
-
         let schema = alembic_core::Schema {
             types: std::collections::BTreeMap::from([
                 (
                     "dcim.cable".to_string(),
                     alembic_core::TypeSchema {
-                        key: std::collections::BTreeMap::from([(
-                            "label".to_string(),
-                            alembic_core::FieldSchema {
-                                r#type: alembic_core::FieldType::Slug,
-                                required: true,
-                                nullable: false,
-                                description: None,
-                                format: None,
-                                pattern: None,
-                            },
-                        )]),
+                        key: vec!["label".to_string()],
                         fields: std::collections::BTreeMap::from([
                             (
                                 "label".to_string(),
@@ -1108,17 +1145,7 @@ mod tests {
                 (
                     "dcim.interface".to_string(),
                     alembic_core::TypeSchema {
-                        key: std::collections::BTreeMap::from([(
-                            "name".to_string(),
-                            alembic_core::FieldSchema {
-                                r#type: alembic_core::FieldType::String,
-                                required: true,
-                                nullable: false,
-                                description: None,
-                                format: None,
-                                pattern: None,
-                            },
-                        )]),
+                        key: vec!["name".to_string()],
                         fields: std::collections::BTreeMap::from([(
                             "name".to_string(),
                             alembic_core::FieldSchema {
@@ -1134,6 +1161,46 @@ mod tests {
                 ),
             ]),
         };
+        let ops = vec![
+            Op::Create {
+                uid: uid(1),
+                type_name: TypeName::new("dcim.interface"),
+                desired: obj(
+                    &schema,
+                    uid(1),
+                    "dcim.interface",
+                    json!({
+                        "name": "eth01",
+                    }),
+                ),
+            },
+            Op::Create {
+                uid: uid(2),
+                type_name: TypeName::new("dcim.interface"),
+                desired: obj(
+                    &schema,
+                    uid(2),
+                    "dcim.interface",
+                    json!({
+                        "name": "eth02",
+                    }),
+                ),
+            },
+            Op::Create {
+                uid: uid(3),
+                type_name: TypeName::new("dcim.cable"),
+                desired: obj(
+                    &schema,
+                    uid(3),
+                    "dcim.cable",
+                    json!({
+                        "label": "cable01",
+                        "a_terminations": json!([uid(1)]),
+                        "b_terminations": json!([uid(2)]),
+                    }),
+                ),
+            },
+        ];
         let report = adapter.write(&schema, &ops, &state).await.unwrap();
         assert_eq!(report.applied.len(), 3);
     }
@@ -1151,7 +1218,7 @@ mod tests {
             types: std::collections::BTreeMap::from([(
                 "dcim.site".to_string(),
                 alembic_core::TypeSchema {
-                    key: std::collections::BTreeMap::new(),
+                    key: vec!["name".to_string()],
                     fields: std::collections::BTreeMap::from([
                         ("name".to_string(), string_field(true)),
                         ("slug".to_string(), string_field(true)),
@@ -1175,20 +1242,15 @@ mod tests {
     }
 
     fn tagged_site_ops(tags: serde_json::Value) -> Vec<Op> {
-        let mut attrs = std::collections::BTreeMap::new();
-        attrs.insert("name".to_string(), json!("FRA1"));
-        attrs.insert("slug".to_string(), json!("fra1"));
-        attrs.insert("tags".to_string(), tags);
         vec![Op::Create {
             uid: uid(1),
             type_name: TypeName::new("dcim.site"),
-            desired: alembic_core::Object {
-                uid: uid(1),
-                type_name: TypeName::new("dcim.site"),
-                key: Key::default(),
-                attrs: alembic_core::JsonMap::from(attrs),
-                source: None,
-            },
+            desired: obj(
+                &tagged_site_schema(),
+                uid(1),
+                "dcim.site",
+                json!({ "name": "FRA1", "slug": "fra1", "tags": tags }),
+            ),
         }]
     }
 
@@ -1345,7 +1407,8 @@ mod tests {
             types: std::collections::BTreeMap::from([(
                 "dcim.site".to_string(),
                 alembic_core::TypeSchema {
-                    key: std::collections::BTreeMap::from([(
+                    key: vec!["name".to_string()],
+                    fields: std::collections::BTreeMap::from([(
                         "name".to_string(),
                         alembic_core::FieldSchema {
                             r#type: alembic_core::FieldType::String,
@@ -1356,7 +1419,6 @@ mod tests {
                             pattern: None,
                         },
                     )]),
-                    fields: std::collections::BTreeMap::new(),
                 },
             )]),
         };
@@ -1368,6 +1430,7 @@ mod tests {
 
         let ids: std::collections::BTreeSet<BackendId> = observed
             .objects()
+            .iter()
             .filter_map(|object| object.backend_id.clone())
             .collect();
         assert_eq!(ids, (1..=5).map(BackendId::Int).collect());
@@ -1400,63 +1463,60 @@ mod tests {
         let site_update = server.mock(|when, then| {
             when.method(PATCH)
                 .path("/api/dcim/sites/1/")
-                .json_body(json!({ "name": "FRA1-Updated" }));
+                .json_body(json!({ "name": "FRA1-Updated", "slug": "fra1" }));
             then.status(200)
                 .json_body(json!({ "id": 1, "name": "FRA1-Updated", "slug": "fra1" }));
         });
-
-        let mut key = std::collections::BTreeMap::new();
-        key.insert("slug".to_string(), json!("fra1"));
-        let mut attrs = std::collections::BTreeMap::new();
-        attrs.insert("name".to_string(), json!("FRA1-Updated"));
-
-        let ops = vec![Op::Update {
-            uid: uid(1),
-            type_name: TypeName::new("dcim.site"),
-            backend_id: Some(BackendId::Int(1)),
-            desired: alembic_core::Object {
-                uid: uid(1),
-                type_name: TypeName::new("dcim.site"),
-                key: alembic_core::Key::from(key),
-                attrs: alembic_core::JsonMap::from(attrs),
-                source: None,
-            },
-            changes: vec![FieldChange {
-                field: "name".to_string(),
-                from: json!("FRA1"),
-                to: json!("FRA1-Updated"),
-            }],
-        }];
 
         let schema = alembic_core::Schema {
             types: std::collections::BTreeMap::from([(
                 "dcim.site".to_string(),
                 alembic_core::TypeSchema {
-                    key: std::collections::BTreeMap::from([(
-                        "slug".to_string(),
-                        alembic_core::FieldSchema {
-                            r#type: alembic_core::FieldType::String,
-                            required: true,
-                            nullable: false,
-                            description: None,
-                            format: None,
-                            pattern: None,
-                        },
-                    )]),
-                    fields: std::collections::BTreeMap::from([(
-                        "name".to_string(),
-                        alembic_core::FieldSchema {
-                            r#type: alembic_core::FieldType::String,
-                            required: true,
-                            nullable: false,
-                            description: None,
-                            format: None,
-                            pattern: None,
-                        },
-                    )]),
+                    key: vec!["slug".to_string()],
+                    fields: std::collections::BTreeMap::from([
+                        (
+                            "slug".to_string(),
+                            alembic_core::FieldSchema {
+                                r#type: alembic_core::FieldType::String,
+                                required: true,
+                                nullable: false,
+                                description: None,
+                                format: None,
+                                pattern: None,
+                            },
+                        ),
+                        (
+                            "name".to_string(),
+                            alembic_core::FieldSchema {
+                                r#type: alembic_core::FieldType::String,
+                                required: true,
+                                nullable: false,
+                                description: None,
+                                format: None,
+                                pattern: None,
+                            },
+                        ),
+                    ]),
                 },
             )]),
         };
+        let ops = vec![Op::Update {
+            uid: uid(1),
+            type_name: TypeName::new("dcim.site"),
+            backend_id: Some(BackendId::Int(1)),
+            desired: obj(
+                &schema,
+                uid(1),
+                "dcim.site",
+                json!({ "slug": "fra1", "name": "FRA1-Updated" }),
+            ),
+            changes: vec![FieldChange {
+                field: "name".to_string(),
+                from: Value::str("FRA1"),
+                to: Value::str("FRA1-Updated"),
+            }],
+        }];
+
         let report = adapter.write(&schema, &ops, &state).await.unwrap();
         assert_eq!(report.applied.len(), 1);
         site_update.assert_calls(1);
@@ -1485,9 +1545,9 @@ mod tests {
             uid: uid(n),
             type_name: TypeName::new("dcim.site"),
             desired: obj(
+                &site_name_schema(),
                 uid(n),
                 "dcim.site",
-                key("name", json!(slug)),
                 json!({ "slug": slug, "name": slug }),
             ),
         }
@@ -1580,7 +1640,7 @@ mod tests {
         Op::Delete {
             uid: uid(n),
             type_name: TypeName::new("dcim.site"),
-            key: key("name", json!(format!("s{n}"))),
+            key: key("name", &format!("s{n}")),
             backend_id: Some(BackendId::Int(n as u64)),
             refs: Default::default(),
         }
@@ -1648,7 +1708,7 @@ mod tests {
         let ops = vec![Op::Delete {
             uid: uid(1),
             type_name: TypeName::new("dcim.site"),
-            key: key("slug", json!("fra1")),
+            key: key("slug", "fra1"),
             backend_id: Some(BackendId::Int(1)),
             refs: Default::default(),
         }];
@@ -1657,7 +1717,8 @@ mod tests {
             types: std::collections::BTreeMap::from([(
                 "dcim.site".to_string(),
                 alembic_core::TypeSchema {
-                    key: std::collections::BTreeMap::from([(
+                    key: vec!["slug".to_string()],
+                    fields: std::collections::BTreeMap::from([(
                         "slug".to_string(),
                         alembic_core::FieldSchema {
                             r#type: alembic_core::FieldType::String,
@@ -1668,7 +1729,6 @@ mod tests {
                             pattern: None,
                         },
                     )]),
-                    fields: std::collections::BTreeMap::new(),
                 },
             )]),
         };
@@ -1694,28 +1754,31 @@ mod tests {
             types: std::collections::BTreeMap::from([(
                 "dcim.site".to_string(),
                 alembic_core::TypeSchema {
-                    key: std::collections::BTreeMap::from([(
-                        "slug".to_string(),
-                        alembic_core::FieldSchema {
-                            r#type: alembic_core::FieldType::String,
-                            required: true,
-                            nullable: false,
-                            description: None,
-                            format: None,
-                            pattern: None,
-                        },
-                    )]),
-                    fields: std::collections::BTreeMap::from([(
-                        "name".to_string(),
-                        alembic_core::FieldSchema {
-                            r#type: alembic_core::FieldType::String,
-                            required: true,
-                            nullable: false,
-                            description: None,
-                            format: None,
-                            pattern: None,
-                        },
-                    )]),
+                    key: vec!["slug".to_string()],
+                    fields: std::collections::BTreeMap::from([
+                        (
+                            "slug".to_string(),
+                            alembic_core::FieldSchema {
+                                r#type: alembic_core::FieldType::String,
+                                required: true,
+                                nullable: false,
+                                description: None,
+                                format: None,
+                                pattern: None,
+                            },
+                        ),
+                        (
+                            "name".to_string(),
+                            alembic_core::FieldSchema {
+                                r#type: alembic_core::FieldType::String,
+                                required: true,
+                                nullable: false,
+                                description: None,
+                                format: None,
+                                pattern: None,
+                            },
+                        ),
+                    ]),
                 },
             )]),
         };
@@ -1724,16 +1787,16 @@ mod tests {
                 uid: uid(1),
                 type_name: TypeName::new("dcim.site"),
                 desired: obj(
+                    &site_schema,
                     uid(1),
                     "dcim.site",
-                    key("slug", json!("fra1")),
-                    json!({ "name": "FRA1" }),
+                    json!({ "slug": "fra1", "name": "FRA1" }),
                 ),
             },
             Op::Delete {
                 uid: uid(2),
                 type_name: TypeName::new("dcim.site"),
-                key: key("slug", json!("ber1")),
+                key: key("slug", "ber1"),
                 backend_id: Some(BackendId::Int(2)),
                 refs: Default::default(),
             },
@@ -1853,144 +1916,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_resumed_run_resolves_refs_into_what_the_interrupted_run_created() {
-        let dir = tempdir().unwrap();
-        let state = StateStore::load(dir.path().join("state.json"))
-            .unwrap()
-            .with_journal_dir(dir.path().to_path_buf());
-        let field = |r#type| alembic_core::FieldSchema {
-            r#type,
-            required: true,
-            nullable: false,
-            description: None,
-            format: None,
-            pattern: None,
-        };
-        let string = || field(alembic_core::FieldType::String);
-        let schema = alembic_core::Schema {
-            types: std::collections::BTreeMap::from([
-                (
-                    "dcim.site".to_string(),
-                    alembic_core::TypeSchema {
-                        key: std::collections::BTreeMap::from([("name".to_string(), string())]),
-                        fields: std::collections::BTreeMap::from([
-                            ("name".to_string(), string()),
-                            ("slug".to_string(), string()),
-                        ]),
-                    },
-                ),
-                (
-                    "dcim.device".to_string(),
-                    alembic_core::TypeSchema {
-                        key: std::collections::BTreeMap::from([("name".to_string(), string())]),
-                        fields: std::collections::BTreeMap::from([
-                            ("name".to_string(), string()),
-                            (
-                                "site".to_string(),
-                                field(alembic_core::FieldType::Ref {
-                                    target: "dcim.site".to_string(),
-                                }),
-                            ),
-                        ]),
-                    },
-                ),
-            ]),
-        };
-        let ops = vec![
-            Op::Create {
-                uid: uid(1),
-                type_name: TypeName::new("dcim.site"),
-                desired: obj(
-                    uid(1),
-                    "dcim.site",
-                    key("name", json!("fra1")),
-                    json!({ "name": "FRA1", "slug": "fra1" }),
-                ),
-            },
-            Op::Create {
-                uid: uid(2),
-                type_name: TypeName::new("dcim.device"),
-                desired: obj(
-                    uid(2),
-                    "dcim.device",
-                    key("name", json!("leaf01")),
-                    json!({ "name": "leaf01", "site": uid(1).to_string() }),
-                ),
-            },
-        ];
-        let backend = || {
-            let server = MockServer::start();
-            mock_list(
-                &server,
-                "/api/core/object-types/",
-                json!([
-                    {
-                        "app_label": "dcim",
-                        "model": "site",
-                        "rest_api_endpoint": "/api/dcim/sites/",
-                        "features": ["custom-fields", "tags"]
-                    },
-                    {
-                        "app_label": "dcim",
-                        "model": "device",
-                        "rest_api_endpoint": "/api/dcim/devices/",
-                        "features": ["custom-fields", "tags"]
-                    }
-                ]),
-            );
-            server.mock(|when, then| {
-                when.method(GET).path("/api/extras/custom-fields/");
-                then.status(200).json_body(page(json!([])));
-            });
-            server
-        };
-
-        // run 1 creates the site, then the backend refuses the device.
-        let first = backend();
-        first.mock(|when, then| {
-            when.method(POST).path("/api/dcim/sites/");
-            then.status(201)
-                .json_body(json!({ "id": 7, "name": "FRA1", "slug": "fra1" }));
-        });
-        first.mock(|when, then| {
-            when.method(POST).path("/api/dcim/devices/");
-            then.status(400).json_body(json!({ "detail": "refused" }));
-        });
-        NetBoxAdapter::new(&first.base_url(), "token")
-            .unwrap()
-            .write(&schema, &ops, &state)
-            .await
-            .expect_err("the device create fails");
-
-        // run 2 skips the site and posts the device with the site's id from run 1.
-        let second = backend();
-        let site_create = second.mock(|when, then| {
-            when.method(POST).path("/api/dcim/sites/");
-            then.status(201)
-                .json_body(json!({ "id": 9, "name": "FRA1", "slug": "fra1" }));
-        });
-        let device_create = second.mock(|when, then| {
-            when.method(POST)
-                .path("/api/dcim/devices/")
-                .json_body(json!({ "name": "leaf01", "site": 7 }));
-            then.status(201)
-                .json_body(json!({ "id": 8, "name": "leaf01" }));
-        });
-        let report = NetBoxAdapter::new(&second.base_url(), "token")
-            .unwrap()
-            .write(&schema, &ops, &state)
-            .await
-            .unwrap();
-
-        site_create.assert_calls(0);
-        device_create.assert_calls(1);
-        assert_eq!(
-            report.resumed.iter().map(|op| op.uid).collect::<Vec<_>>(),
-            vec![uid(1)],
-        );
-    }
-
-    #[tokio::test]
     async fn observe_handles_empty_types_list() {
         let server = MockServer::start();
         let dir = tempdir().unwrap();
@@ -2032,7 +1957,8 @@ mod tests {
             types: std::collections::BTreeMap::from([(
                 "dcim.site".to_string(),
                 alembic_core::TypeSchema {
-                    key: std::collections::BTreeMap::from([(
+                    key: vec!["slug".to_string()],
+                    fields: std::collections::BTreeMap::from([(
                         "slug".to_string(),
                         alembic_core::FieldSchema {
                             r#type: alembic_core::FieldType::String,
@@ -2043,7 +1969,6 @@ mod tests {
                             pattern: None,
                         },
                     )]),
-                    fields: std::collections::BTreeMap::new(),
                 },
             )]),
         };
@@ -2107,18 +2032,21 @@ mod tests {
             types: std::collections::BTreeMap::from([(
                 "dcim.site".to_string(),
                 alembic_core::TypeSchema {
-                    key: std::collections::BTreeMap::from([("slug".to_string(), key_field)]),
-                    fields: std::collections::BTreeMap::from([(
-                        "asset_tag".to_string(),
-                        alembic_core::FieldSchema {
-                            r#type: alembic_core::FieldType::String,
-                            required,
-                            nullable: !required,
-                            description: description.map(str::to_string),
-                            format: None,
-                            pattern: pattern.map(str::to_string),
-                        },
-                    )]),
+                    key: vec!["slug".to_string()],
+                    fields: std::collections::BTreeMap::from([
+                        ("slug".to_string(), key_field),
+                        (
+                            "asset_tag".to_string(),
+                            alembic_core::FieldSchema {
+                                r#type: alembic_core::FieldType::String,
+                                required,
+                                nullable: !required,
+                                description: description.map(str::to_string),
+                                format: None,
+                                pattern: pattern.map(str::to_string),
+                            },
+                        ),
+                    ]),
                 },
             )]),
         }
@@ -2326,8 +2254,11 @@ mod tests {
             pattern: None,
         };
         let type_schema = |pattern: &str| alembic_core::TypeSchema {
-            key: std::collections::BTreeMap::from([("slug".to_string(), key_field.clone())]),
-            fields: std::collections::BTreeMap::from([("asset_tag".to_string(), field(pattern))]),
+            key: vec!["slug".to_string()],
+            fields: std::collections::BTreeMap::from([
+                ("slug".to_string(), key_field.clone()),
+                ("asset_tag".to_string(), field(pattern)),
+            ]),
         };
         alembic_core::Schema {
             types: std::collections::BTreeMap::from([
@@ -2579,8 +2510,8 @@ mod tests {
 
     // ipaddress is a multi-word model at `ipam/ip-addresses/`. the tests below
     // guard custom-field lookup and `object_types` posting, which netbox keys
-    // by the django content type `ipam.ipaddress`. `fields` holds only the
-    // non-key fields under test.
+    // by the django content type `ipam.ipaddress`. `fields` names the fields
+    // under test beside the `address` key.
     fn ip_address_schema(fields: &[&str]) -> alembic_core::Schema {
         let string_field = || alembic_core::FieldSchema {
             r#type: alembic_core::FieldType::String,
@@ -2592,16 +2523,14 @@ mod tests {
         };
         let field_map: std::collections::BTreeMap<String, alembic_core::FieldSchema> = fields
             .iter()
+            .chain(&["address"])
             .map(|name| (name.to_string(), string_field()))
             .collect();
         alembic_core::Schema {
             types: std::collections::BTreeMap::from([(
                 "ipam.ipaddress".to_string(),
                 alembic_core::TypeSchema {
-                    key: std::collections::BTreeMap::from([(
-                        "address".to_string(),
-                        string_field(),
-                    )]),
+                    key: vec!["address".to_string()],
                     fields: field_map,
                 },
             )]),
@@ -2650,9 +2579,9 @@ mod tests {
             uid: uid(1),
             type_name: TypeName::new("ipam.ipaddress"),
             desired: obj(
+                &ip_address_schema(&["criticality"]),
                 uid(1),
                 "ipam.ipaddress",
-                key("address", json!("10.0.0.1/32")),
                 json!({ "address": "10.0.0.1/32", "criticality": "high" }),
             ),
         }];
@@ -2773,28 +2702,31 @@ mod tests {
             types: std::collections::BTreeMap::from([(
                 "custom.asset".to_string(),
                 alembic_core::TypeSchema {
-                    key: std::collections::BTreeMap::from([(
-                        "name".to_string(),
-                        alembic_core::FieldSchema {
-                            r#type: alembic_core::FieldType::String,
-                            required: true,
-                            nullable: false,
-                            description: None,
-                            format: None,
-                            pattern: None,
-                        },
-                    )]),
-                    fields: std::collections::BTreeMap::from([(
-                        "owner".to_string(),
-                        alembic_core::FieldSchema {
-                            r#type: alembic_core::FieldType::String,
-                            required,
-                            nullable: !required,
-                            description: description.map(str::to_string),
-                            format: None,
-                            pattern: pattern.map(str::to_string),
-                        },
-                    )]),
+                    key: vec!["name".to_string()],
+                    fields: std::collections::BTreeMap::from([
+                        (
+                            "name".to_string(),
+                            alembic_core::FieldSchema {
+                                r#type: alembic_core::FieldType::String,
+                                required: true,
+                                nullable: false,
+                                description: None,
+                                format: None,
+                                pattern: None,
+                            },
+                        ),
+                        (
+                            "owner".to_string(),
+                            alembic_core::FieldSchema {
+                                r#type: alembic_core::FieldType::String,
+                                required,
+                                nullable: !required,
+                                description: description.map(str::to_string),
+                                format: None,
+                                pattern: pattern.map(str::to_string),
+                            },
+                        ),
+                    ]),
                 },
             )]),
         }
@@ -2848,28 +2780,31 @@ mod tests {
             types: std::collections::BTreeMap::from([(
                 type_name.to_string(),
                 alembic_core::TypeSchema {
-                    key: std::collections::BTreeMap::from([(
-                        "name".to_string(),
-                        alembic_core::FieldSchema {
-                            r#type: alembic_core::FieldType::String,
-                            required: true,
-                            nullable: false,
-                            description: None,
-                            format: None,
-                            pattern: None,
-                        },
-                    )]),
-                    fields: std::collections::BTreeMap::from([(
-                        "owner".to_string(),
-                        alembic_core::FieldSchema {
-                            r#type: alembic_core::FieldType::String,
-                            required: false,
-                            nullable: true,
-                            description: None,
-                            format: None,
-                            pattern: pattern.map(str::to_string),
-                        },
-                    )]),
+                    key: vec!["name".to_string()],
+                    fields: std::collections::BTreeMap::from([
+                        (
+                            "name".to_string(),
+                            alembic_core::FieldSchema {
+                                r#type: alembic_core::FieldType::String,
+                                required: true,
+                                nullable: false,
+                                description: None,
+                                format: None,
+                                pattern: None,
+                            },
+                        ),
+                        (
+                            "owner".to_string(),
+                            alembic_core::FieldSchema {
+                                r#type: alembic_core::FieldType::String,
+                                required: false,
+                                nullable: true,
+                                description: None,
+                                format: None,
+                                pattern: pattern.map(str::to_string),
+                            },
+                        ),
+                    ]),
                 },
             )]),
         }
@@ -2959,28 +2894,31 @@ mod tests {
     /// two custom types, each with a `name` key and an `owner` field carrying a `pattern:`.
     fn two_custom_types(a: &str, b: &str) -> alembic_core::Schema {
         let type_schema = |pattern: &str| alembic_core::TypeSchema {
-            key: std::collections::BTreeMap::from([(
-                "name".to_string(),
-                alembic_core::FieldSchema {
-                    r#type: alembic_core::FieldType::String,
-                    required: true,
-                    nullable: false,
-                    description: None,
-                    format: None,
-                    pattern: None,
-                },
-            )]),
-            fields: std::collections::BTreeMap::from([(
-                "owner".to_string(),
-                alembic_core::FieldSchema {
-                    r#type: alembic_core::FieldType::String,
-                    required: false,
-                    nullable: true,
-                    description: None,
-                    format: None,
-                    pattern: Some(pattern.to_string()),
-                },
-            )]),
+            key: vec!["name".to_string()],
+            fields: std::collections::BTreeMap::from([
+                (
+                    "name".to_string(),
+                    alembic_core::FieldSchema {
+                        r#type: alembic_core::FieldType::String,
+                        required: true,
+                        nullable: false,
+                        description: None,
+                        format: None,
+                        pattern: None,
+                    },
+                ),
+                (
+                    "owner".to_string(),
+                    alembic_core::FieldSchema {
+                        r#type: alembic_core::FieldType::String,
+                        required: false,
+                        nullable: true,
+                        description: None,
+                        format: None,
+                        pattern: Some(pattern.to_string()),
+                    },
+                ),
+            ]),
         };
         alembic_core::Schema {
             types: std::collections::BTreeMap::from([
@@ -3066,6 +3004,7 @@ mod tests {
     /// a create for `type_name`, with the endpoint it posts to mocked.
     fn create_custom_object(
         server: &MockServer,
+        schema: &Schema,
         id: u128,
         type_name: &str,
         custom_name: &str,
@@ -3080,10 +3019,10 @@ mod tests {
             uid: uid(id),
             type_name: TypeName::new(type_name),
             desired: obj(
+                schema,
                 uid(id),
                 type_name,
-                key("name", json!("only-one-row")),
-                json!({"owner": "ops-1"}),
+                json!({"name": "only-one-row", "owner": "ops-1"}),
             ),
         }
     }
@@ -3129,8 +3068,8 @@ mod tests {
         racks.assert_calls(1);
 
         let ops = vec![
-            create_custom_object(&server, 1, "custom.asset", "custom_asset"),
-            create_custom_object(&server, 2, "custom.rack", "custom_rack"),
+            create_custom_object(&server, &schema, 1, "custom.asset", "custom_asset"),
+            create_custom_object(&server, &schema, 2, "custom.rack", "custom_rack"),
         ];
         let report = adapter.write(&schema, &ops, &state).await.unwrap();
         assert_eq!(report.applied.len(), 2);
@@ -3318,28 +3257,31 @@ mod tests {
             types: std::collections::BTreeMap::from([(
                 "custom.asset".to_string(),
                 alembic_core::TypeSchema {
-                    key: std::collections::BTreeMap::from([(
-                        "name".to_string(),
-                        alembic_core::FieldSchema {
-                            r#type: alembic_core::FieldType::String,
-                            required: true,
-                            nullable: false,
-                            description: None,
-                            format: None,
-                            pattern: None,
-                        },
-                    )]),
-                    fields: std::collections::BTreeMap::from([(
-                        "mgmt-vlan".to_string(),
-                        alembic_core::FieldSchema {
-                            r#type: alembic_core::FieldType::String,
-                            required: false,
-                            nullable: true,
-                            description: None,
-                            format: None,
-                            pattern: None,
-                        },
-                    )]),
+                    key: vec!["name".to_string()],
+                    fields: std::collections::BTreeMap::from([
+                        (
+                            "name".to_string(),
+                            alembic_core::FieldSchema {
+                                r#type: alembic_core::FieldType::String,
+                                required: true,
+                                nullable: false,
+                                description: None,
+                                format: None,
+                                pattern: None,
+                            },
+                        ),
+                        (
+                            "mgmt-vlan".to_string(),
+                            alembic_core::FieldSchema {
+                                r#type: alembic_core::FieldType::String,
+                                required: false,
+                                nullable: true,
+                                description: None,
+                                format: None,
+                                pattern: None,
+                            },
+                        ),
+                    ]),
                 },
             )]),
         };
@@ -3378,13 +3320,14 @@ mod tests {
 
     fn simple_type_schema(key: &[&str], fields: &[&str]) -> alembic_core::TypeSchema {
         alembic_core::TypeSchema {
-            key: key
-                .iter()
-                .map(|name| (name.to_string(), string_field(true)))
-                .collect(),
+            key: key.iter().map(|name| name.to_string()).collect(),
             fields: fields
                 .iter()
                 .map(|name| (name.to_string(), string_field(false)))
+                .chain(
+                    key.iter()
+                        .map(|name| (name.to_string(), string_field(true))),
+                )
                 .collect(),
         }
     }
@@ -3586,14 +3529,14 @@ mod tests {
         serde_json::from_value(json!({
             "types": {
                 "ipam.prefix": {
-                    "key": { "prefix": { "type": "prefix" } },
+                    "key": ["prefix"],
                     "fields": {
                         "prefix": { "type": "prefix" },
                         "site": { "type": "ref", "target": "dcim.site" }
                     }
                 },
                 "dcim.site": {
-                    "key": { "slug": { "type": "slug" } },
+                    "key": ["slug"],
                     "fields": { "slug": { "type": "slug" } }
                 }
             }
@@ -3734,7 +3677,7 @@ mod tests {
         let schema: alembic_core::Schema = serde_json::from_value(json!({
             "types": {
                 "ipam.prefix": {
-                    "key": { "prefix": { "type": "prefix" } },
+                    "key": ["prefix"],
                     "fields": {
                         "prefix": { "type": "prefix" },
                         "comments": { "type": "string" },
@@ -3758,7 +3701,7 @@ mod tests {
         serde_json::from_value(json!({
             "types": {
                 "ipam.prefix": {
-                    "key": { "prefix": { "type": "prefix" } },
+                    "key": ["prefix"],
                     "fields": {
                         "prefix": { "type": "prefix" },
                         "device": { "type": "string" }
@@ -3880,7 +3823,7 @@ mod tests {
         let schema: alembic_core::Schema = serde_json::from_value(json!({
             "types": {
                 "ipam.prefix": {
-                    "key": { "prefix": { "type": "prefix" } },
+                    "key": ["prefix"],
                     "fields": {
                         "prefix": { "type": "prefix" },
                         "tier": { "type": "string" }
@@ -3903,8 +3846,8 @@ mod tests {
                 (
                     type_name.to_string(),
                     json!({
-                        "key": { "slug": { "type": "string" } },
-                        "fields": { "tier": tier }
+                        "key": ["slug"],
+                        "fields": { "slug": { "type": "string" }, "tier": tier }
                     }),
                 )
             })
@@ -4206,8 +4149,9 @@ mod tests {
         let schema: alembic_core::Schema = serde_json::from_value(json!({
             "types": {
                 "dcim.site": {
-                    "key": { "slug": { "type": "string" } },
+                    "key": ["slug"],
                     "fields": {
+                        "slug": { "type": "string" },
                         "tier": tier_enum(&["core", "edge"]),
                         "plane": tier_enum(&["data", "control"]),
                     }

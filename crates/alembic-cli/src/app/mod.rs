@@ -9,9 +9,9 @@ mod version;
 
 use alembic_adapter_registry::{create_backend, Plugin};
 use alembic_engine::{
-    guard_drift_report, guard_unprovisioned_schema, load_inventory, load_inventory_unvalidated,
-    render_plan, run_apply, run_plan, select_ops, DriftReport, InputError, Plan, SchemaPreview,
-    StateLock, StateSettings, StateStore,
+    guard_drift_report, guard_unprovisioned_schema, load_inventory, render_plan, run_apply,
+    run_plan, select_ops, DriftReport, InputError, Plan, SchemaPreview, StateLock, StateSettings,
+    StateStore,
 };
 use anyhow::{anyhow, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
@@ -26,7 +26,7 @@ use self::io::{
 };
 use self::state::{load_state, load_state_with_context, print_state_context};
 use crate::app::config::AppConfig;
-use alembic_core::{TypeName, Uid};
+use alembic_core::{TypeName, Uid, ValidationReport};
 use std::collections::BTreeSet;
 
 #[cfg(test)]
@@ -367,24 +367,27 @@ pub(crate) async fn run(
     }
     match cli.command {
         Command::Validate { file, output } => {
-            // the only command that loads without the loader's own validation
-            // gate: it reports the errors rather than failing on the load, which
-            // is what leaves a report to write.
-            let inventory = load_inventory_unvalidated(&file)?;
-            let report = alembic_engine::validate(&inventory);
-            let located = report.clone().located(&inventory.objects);
+            let loaded = load_inventory(&file);
+            // only what validation refuses makes a report; a file that does
+            // not parse fails here.
+            let report = match &loaded {
+                Ok(_) => ValidationReport::default(),
+                Err(err) => match err.downcast_ref::<InputError>() {
+                    Some(InputError::Refused(report)) => report.clone(),
+                    Some(InputError::Usage(_) | InputError::Invalid(_)) | None => {
+                        return loaded.map(|_| ExitCode::SUCCESS);
+                    }
+                },
+            };
             // written on both outcomes: a ci gate wants an artifact either way,
             // and an absent file would be indistinguishable from a crash.
             if let Some(output) = &output {
-                write_validation_report(output, &located)?;
+                write_validation_report(output, &report)?;
                 announce_written(output, "validation report")?;
             }
             // after the write, so `ok` means the whole command succeeded
-            if located.errors.is_empty() {
-                println!("ok");
-            }
-            // the human half stays the loader's own error, verbatim
-            alembic_engine::report_to_result_with_sources(report, &inventory.objects)?;
+            loaded?;
+            println!("ok");
         }
         Command::Plan {
             file,
@@ -396,7 +399,7 @@ pub(crate) async fn run(
             allow_delete,
             no_adopt,
         } => {
-            let inventory = load_inventory(&file)?;
+            let tree = load_inventory(&file)?;
             let plugins = search_for_plugins(&config)?;
             let (backend, backend_identity) =
                 create_backend(&plugins, backend.as_deref(), backend_config)?;
@@ -416,7 +419,7 @@ pub(crate) async fn run(
             }
             let (plan, bootstrap) = run_plan(
                 &backend,
-                &inventory,
+                &tree,
                 &mut state,
                 state_context,
                 should_detect_deletes(allow_delete, report),
@@ -499,26 +502,18 @@ pub(crate) async fn run(
                         backend.emitter()?.preview_schema(&plan.schema).await?,
                     )?;
                 }
-                let ordered = alembic_engine::sort_ops_for_apply(&plan.ops, &plan.schema);
+                let ordered = alembic_engine::sort_ops_for_apply(&plan.ops);
                 let mut approved = Vec::new();
                 for op in ordered {
                     let description = match &op {
                         Op::Create {
                             type_name, desired, ..
-                        } => format!(
-                            "create {} {}",
-                            type_name,
-                            alembic_core::key_string(&desired.key)
-                        ),
+                        } => format!("create {} {}", type_name, desired.key()),
                         Op::Update {
                             type_name, desired, ..
-                        } => format!(
-                            "update {} {}",
-                            type_name,
-                            alembic_core::key_string(&desired.key)
-                        ),
+                        } => format!("update {} {}", type_name, desired.key()),
                         Op::Delete { type_name, key, .. } => {
-                            format!("delete {} {}", type_name, alembic_core::key_string(key))
+                            format!("delete {} {}", type_name, key)
                         }
                     };
                     if confirm(&description)? {
@@ -538,7 +533,7 @@ pub(crate) async fn run(
             };
             let (plan, skipped) = match &only {
                 Some(only) => {
-                    let (selected, skipped) = select_ops(&plan.ops, &plan.schema, only)?;
+                    let (selected, skipped) = select_ops(&plan.ops, only)?;
                     let plan = Plan {
                         ops: selected,
                         summary: None,
@@ -613,8 +608,8 @@ pub(crate) async fn run(
                 };
                 let input = load_inventory(&file)?;
                 let spec = alembic_engine::load_map_spec(&spec)?;
-                let inventory = alembic_engine::compile_map(&input, &spec)?;
-                write_inventory(&output, &inventory)?;
+                let mapped = alembic_engine::compile_map(&input, &spec)?;
+                write_inventory(&output, &mapped)?;
                 announce_written(&output, "ir")?;
             }
         },
@@ -639,15 +634,12 @@ pub(crate) async fn run(
             } else {
                 load_state(settings, root, StateLock::Shared, &backend_identity).await?
             };
-            let types: Vec<TypeName> = inventory.schema.types.keys().map(TypeName::new).collect();
-            let report = alembic_engine::import_inventory(
-                backend.observer()?,
-                &inventory.schema,
-                &types,
-                &state,
-            )
-            .await?;
-            write_inventory(&output, &report.inventory)?;
+            let schema = inventory.schema();
+            let types: Vec<TypeName> = schema.types.keys().map(TypeName::new).collect();
+            let imported =
+                alembic_engine::import_inventory(backend.observer()?, schema, &types, &state)
+                    .await?;
+            write_inventory(&output, &imported)?;
             announce_written(&output, "inventory")?;
         }
         // no backend, no state, no inventory: the text is in the binary
@@ -686,9 +678,7 @@ fn print_bootstrap(report: &alembic_engine::BootstrapReport) {
         for adoption in report.adoptions.iter().take(MAX_LISTED) {
             eprintln!(
                 "  {} {} -> backend id {}",
-                adoption.type_name,
-                alembic_core::key_string(&adoption.key),
-                adoption.backend_id
+                adoption.type_name, adoption.key, adoption.backend_id
             );
         }
         if report.adoptions.len() > MAX_LISTED {
@@ -745,7 +735,7 @@ fn apply_adoption_lines(report: &ApplyReport, plan: &Plan) -> Vec<String> {
             .iter()
             .find_map(|op| match op {
                 Op::Create { uid, desired, .. } if *uid == applied.uid => {
-                    Some(alembic_core::key_string(&desired.key))
+                    Some(desired.key().to_string())
                 }
                 _ => None,
             })
