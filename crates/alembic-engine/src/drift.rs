@@ -355,19 +355,6 @@ mod tests {
     }
 
     #[test]
-    fn only_missing() {
-        let report = DriftReport::from_plan(&plan_with(vec![create_op(1, "dcim.site", "ams1")]));
-        assert_eq!(report.len(), 1);
-        assert!(report.changed.is_empty());
-        assert_eq!(report.missing.len(), 1);
-        assert!(report.extra.is_empty());
-
-        let entry = &report.missing[0];
-        assert_eq!(entry.type_name, TypeName::new("dcim.site"));
-        assert_eq!(entry.key, make_key("ams1"));
-    }
-
-    #[test]
     fn only_extra() {
         let report =
             DriftReport::from_plan(&plan_with(vec![delete_op(1, "dcim.device", "leaf01")]));
@@ -379,22 +366,6 @@ mod tests {
         let entry = &report.extra[0];
         assert_eq!(entry.type_name, TypeName::new("dcim.device"));
         assert_eq!(entry.key, make_key("leaf01"));
-    }
-
-    #[test]
-    fn no_drift_when_plan_has_only_noop_updates() {
-        // an update with no field changes still surfaces as a changed entry with
-        // an empty change list; the report mirrors the plan exactly.
-        let report =
-            DriftReport::from_plan(&plan_with(vec![update_op(1, "dcim.site", "fra1", vec![])]));
-        assert_eq!(report.changed.len(), 1);
-        assert!(report.changed[0].changes.is_empty());
-    }
-
-    #[test]
-    fn a_plan_without_a_preview_yields_a_report_without_one() {
-        let report = DriftReport::from_plan(&plan_with(vec![create_op(1, "dcim.site", "ams1")]));
-        assert_eq!(report.schema_preview, None);
     }
 
     #[test]

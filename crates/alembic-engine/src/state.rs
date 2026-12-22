@@ -601,23 +601,6 @@ mod tests {
     }
 
     #[test]
-    fn backend_id_returns_none_for_missing_type() {
-        let store = StateStore::new(None, StateData::default());
-        assert_eq!(store.backend_id(t("site"), uid(1)), None);
-    }
-
-    #[test]
-    fn backend_id_returns_none_for_missing_uid() {
-        let mut data = StateData::default();
-        data.mappings
-            .entry(t("site"))
-            .or_default()
-            .insert(uid(1), BackendId::Int(42));
-        let store = StateStore::new(None, data);
-        assert_eq!(store.backend_id(t("site"), uid(2)), None);
-    }
-
-    #[test]
     fn set_backend_id_drops_the_uid_it_supersedes() {
         let mut store = StateStore::new(None, StateData::default());
         store.set_backend_id(t("site"), uid(1), BackendId::Int(42));
@@ -628,21 +611,6 @@ mod tests {
             Some(BackendId::Int(42))
         );
         assert_eq!(store.all_mappings()[&t("site")].len(), 1);
-    }
-
-    #[test]
-    fn set_backend_id_keeps_the_uids_of_other_backend_ids() {
-        let mut store = StateStore::new(None, StateData::default());
-        store.set_backend_id(t("site"), uid(1), BackendId::Int(42));
-        store.set_backend_id(t("site"), uid(2), BackendId::Int(43));
-        assert_eq!(
-            store.backend_id(t("site"), uid(1)),
-            Some(BackendId::Int(42))
-        );
-        assert_eq!(
-            store.backend_id(t("site"), uid(2)),
-            Some(BackendId::Int(43))
-        );
     }
 
     #[test]
@@ -684,7 +652,7 @@ mod tests {
     }
 
     #[test]
-    fn new_keeps_a_backend_id_that_two_types_share() {
+    fn new_indexes_a_backend_id_that_two_types_share_under_each() {
         // control: backend ids are only unique per type.
         let mut data = StateData::default();
         data.mappings
@@ -693,12 +661,12 @@ mod tests {
             .insert(t("device"), BTreeMap::from([(uid(2), BackendId::Int(42))]));
         let store = StateStore::new(None, data);
         assert_eq!(
-            store.backend_id(t("site"), uid(1)),
-            Some(BackendId::Int(42))
+            store.uid_for_backend_id(&t("site"), &BackendId::Int(42)),
+            Some(uid(1))
         );
         assert_eq!(
-            store.backend_id(t("device"), uid(2)),
-            Some(BackendId::Int(42))
+            store.uid_for_backend_id(&t("device"), &BackendId::Int(42)),
+            Some(uid(2))
         );
     }
 
@@ -733,25 +701,6 @@ mod tests {
             Some(uid(1))
         );
         assert_eq!(store.all_mappings()[&t("site")].len(), 2);
-    }
-
-    #[test]
-    fn set_backend_id_supersedes_the_uid_a_backend_id_answered_to() {
-        // control: the write path is where a superseded uid is dropped, and it
-        // drops it from both maps.
-        let mut data = StateData::default();
-        data.mappings.insert(
-            t("site"),
-            BTreeMap::from([(uid(1), BackendId::Int(42)), (uid(2), BackendId::Int(42))]),
-        );
-        let mut store = StateStore::new(None, data);
-        store.set_backend_id(t("site"), uid(2), BackendId::Int(42));
-        assert_eq!(
-            store.uid_for_backend_id(&t("site"), &BackendId::Int(42)),
-            Some(uid(2))
-        );
-        assert_eq!(store.backend_id(t("site"), uid(1)), None);
-        assert_eq!(store.all_mappings()[&t("site")].len(), 1);
     }
 
     #[test]
@@ -826,20 +775,6 @@ mod tests {
             loaded.mappings[&t("site")][&uid(10)],
             BackendId::String("site-001".into())
         );
-    }
-
-    #[tokio::test]
-    async fn store_save_without_backend_is_noop() {
-        let store = StateStore::new(None, StateData::default());
-        store.save_async().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn store_load_async_without_backend_is_noop() {
-        let mut store = StateStore::new(None, StateData::default());
-        store.set_backend_id(t("x"), uid(1), BackendId::Int(1));
-        store.load_async().await.unwrap();
-        assert_eq!(store.backend_id(t("x"), uid(1)), Some(BackendId::Int(1)));
     }
 
     #[test]

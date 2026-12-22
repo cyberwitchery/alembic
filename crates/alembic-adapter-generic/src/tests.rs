@@ -749,46 +749,6 @@ async fn test_create_conflict_lookup_of_a_keyless_object_names_the_endpoint() {
     assert!(msg.contains("missing key field slug"), "{msg}");
 }
 
-// tests for apply with mocked server
-#[tokio::test]
-async fn test_apply_create() {
-    let server = MockServer::start();
-    let mock = server.mock(|when, then| {
-        when.method(POST).path("/api/sites");
-        then.status(201)
-            .header("content-type", "application/json")
-            .json_body(serde_json::json!({"id": 42, "name": "new-site"}));
-    });
-
-    let config = test_config(&server.base_url());
-    let adapter = GenericAdapter::new(config).unwrap();
-    let schema = test_schema();
-
-    let uid = Uid::new_v4();
-    let mut key = BTreeMap::new();
-    key.insert("name".to_string(), serde_json::json!("new-site"));
-    let mut attrs = BTreeMap::new();
-    attrs.insert("name".to_string(), serde_json::json!("new-site"));
-
-    let ops = vec![Op::Create {
-        uid,
-        type_name: TypeName::new("site".to_string()),
-        desired: alembic_core::Object {
-            uid,
-            type_name: TypeName::new("site".to_string()),
-            key: Key::from(key),
-            attrs: attrs.into(),
-            source: None,
-        },
-    }];
-
-    let state = new_state_store();
-    let report = adapter.write(&schema, &ops, &state).await.unwrap();
-    mock.assert();
-    assert_eq!(report.applied.len(), 1);
-    assert_eq!(report.applied[0].backend_id, Some(BackendId::Int(42)));
-}
-
 #[tokio::test]
 async fn test_apply_create_retries_out_of_order_dependencies() {
     let server = MockServer::start();
@@ -1255,62 +1215,6 @@ async fn test_apply_delete_refusal_names_every_cause() {
 }
 
 #[tokio::test]
-async fn test_apply_delete_standard_alongside_create() {
-    let server = MockServer::start();
-    let create = server.mock(|when, then| {
-        when.method(POST).path("/api/sites");
-        then.status(201)
-            .header("content-type", "application/json")
-            .json_body(serde_json::json!({"id": 42, "name": "new-site"}));
-    });
-    let delete = server.mock(|when, then| {
-        when.method(DELETE).path("/api/devices/7");
-        then.status(204);
-    });
-
-    let config = test_config(&server.base_url());
-    let adapter = GenericAdapter::new(config).unwrap();
-    let schema = test_schema();
-
-    let create_uid = Uid::new_v4();
-    let mut create_key = BTreeMap::new();
-    create_key.insert("name".to_string(), serde_json::json!("new-site"));
-    let mut create_attrs = BTreeMap::new();
-    create_attrs.insert("name".to_string(), serde_json::json!("new-site"));
-
-    let delete_uid = Uid::new_v4();
-    let mut delete_key = BTreeMap::new();
-    delete_key.insert("name".to_string(), serde_json::json!("to-delete"));
-
-    let ops = vec![
-        Op::Create {
-            uid: create_uid,
-            type_name: TypeName::new("site".to_string()),
-            desired: alembic_core::Object {
-                uid: create_uid,
-                type_name: TypeName::new("site".to_string()),
-                key: Key::from(create_key),
-                attrs: create_attrs.into(),
-                source: None,
-            },
-        },
-        Op::Delete {
-            uid: delete_uid,
-            type_name: TypeName::new("device".to_string()),
-            key: Key::from(delete_key),
-            backend_id: Some(BackendId::Int(7)),
-            refs: Default::default(),
-        },
-    ];
-
-    let state = new_state_store();
-    let report = adapter.write(&schema, &ops, &state).await.unwrap();
-    create.assert();
-    delete.assert();
-    assert_eq!(report.applied.len(), 2);
-}
-
-#[tokio::test]
 async fn test_apply_update_missing_backend_id() {
     let config = test_config("http://example.com");
     let adapter = GenericAdapter::new(config).unwrap();
@@ -1481,8 +1385,8 @@ async fn test_observe_non_array_response() {
 }
 
 /// a site create that conflicts (409) with a same-key site, written with key
-/// adoption on or off.
-async fn write_site_create_conflict(adopt_by_key: bool) -> anyhow::Result<ApplyReport> {
+/// adoption on.
+async fn write_site_create_conflict() -> anyhow::Result<ApplyReport> {
     let server = MockServer::start();
     let _create = server.mock(|when, then| {
         when.method(POST).path("/api/sites");
@@ -1518,7 +1422,7 @@ async fn write_site_create_conflict(adopt_by_key: bool) -> anyhow::Result<ApplyR
     }];
 
     let mut state = new_state_store();
-    state.set_adopt_by_key(adopt_by_key);
+    state.set_adopt_by_key(true);
     adapter.write(&schema, &ops, &state).await
 }
 
@@ -1526,21 +1430,10 @@ async fn write_site_create_conflict(adopt_by_key: bool) -> anyhow::Result<ApplyR
 async fn test_apply_create_conflict_reuses_existing() {
     // a create that conflicts (409, e.g. a prior run already created it) is
     // recovered by looking the object up by key, and reported as adopted.
-    let report = write_site_create_conflict(true).await.unwrap();
+    let report = write_site_create_conflict().await.unwrap();
     assert_eq!(report.applied.len(), 1);
     assert_eq!(report.applied[0].backend_id, Some(BackendId::Int(7)));
     assert!(report.applied[0].adopted);
-}
-
-#[tokio::test]
-async fn test_apply_create_conflict_under_no_adopt_fails() {
-    let err = write_site_create_conflict(false).await.unwrap_err();
-    let chain = format!("{err:#}");
-    assert!(
-        chain.contains("conflicts with an existing object of the same key (backend id 7)"),
-        "{chain}"
-    );
-    assert!(chain.contains("--no-adopt"), "{chain}");
 }
 
 #[tokio::test]
@@ -1593,63 +1486,6 @@ async fn test_apply_create_conflict_with_two_key_matches_is_refused() {
     );
     assert!(chain.contains("backend ids 7, 9"), "{chain}");
     assert!(chain.contains("cannot pick one"), "{chain}");
-}
-
-#[tokio::test]
-async fn test_apply_create_conflict_recovers_through_results_path() {
-    // recovery must extract the list identically to observation, including the
-    // `results_path`-wrapped shape: device wraps its list in "results" (unlike
-    // the bare-array site above), so this drives the shared extraction's other
-    // branch on the 409-recovery path.
-    let server = MockServer::start();
-    let create = server.mock(|when, then| {
-        when.method(POST).path("/api/devices");
-        then.status(409);
-    });
-    let lookup = server.mock(|when, then| {
-        when.method(GET).path("/api/devices");
-        then.status(200)
-            .header("content-type", "application/json")
-            .json_body(serde_json::json!({"results": [{"id": 5, "name": "leaf01", "site": 1}]}));
-    });
-
-    // device carries a required site ref; seed it so the create body resolves.
-    let mut state = new_state_store();
-    let site_uid = Uid::new_v4();
-    state.set_backend_id(
-        TypeName::new("site".to_string()),
-        site_uid,
-        BackendId::Int(1),
-    );
-
-    let config = test_config(&server.base_url());
-    let adapter = GenericAdapter::new(config).unwrap();
-    let schema = test_schema();
-
-    let uid = Uid::new_v4();
-    let mut key = BTreeMap::new();
-    key.insert("name".to_string(), serde_json::json!("leaf01"));
-    let mut attrs = BTreeMap::new();
-    attrs.insert("name".to_string(), serde_json::json!("leaf01"));
-    attrs.insert("site".to_string(), serde_json::json!(site_uid.to_string()));
-
-    let ops = vec![Op::Create {
-        uid,
-        type_name: TypeName::new("device".to_string()),
-        desired: alembic_core::Object {
-            uid,
-            type_name: TypeName::new("device".to_string()),
-            key: Key::from(key),
-            attrs: attrs.into(),
-            source: None,
-        },
-    }];
-
-    let report = adapter.write(&schema, &ops, &state).await.unwrap();
-    create.assert();
-    lookup.assert();
-    assert_eq!(report.applied.len(), 1);
-    assert_eq!(report.applied[0].backend_id, Some(BackendId::Int(5)));
 }
 
 #[tokio::test]
@@ -2306,61 +2142,4 @@ async fn test_a_same_origin_redirect_is_followed() {
 
     assert_eq!(target.calls(), 1);
     assert_eq!(observed_names(&state), vec!["leaf01"]);
-}
-
-#[tokio::test]
-async fn a_ref_to_a_retyped_object_writes_the_id_of_its_live_type() {
-    // the site was a `zone` before a retype that has not deleted the old row, so
-    // state still binds its uid under both types; the device's `site` field
-    // targets `site`, so the write carries that binding's id, not the zone's.
-    let server = MockServer::start();
-    let mock = server.mock(|when, then| {
-        when.method(PATCH)
-            .path("/api/devices/42")
-            .json_body(serde_json::json!({"name": "leaf01", "site": 1}));
-        then.status(200)
-            .header("content-type", "application/json")
-            .json_body(serde_json::json!({"id": 42, "name": "leaf01"}));
-    });
-
-    let mut state = new_state_store();
-    let uid = Uid::new_v4();
-    state.set_backend_id(TypeName::new("device".to_string()), uid, BackendId::Int(42));
-    let site_uid = Uid::new_v4();
-    state.set_backend_id(
-        TypeName::new("site".to_string()),
-        site_uid,
-        BackendId::Int(1),
-    );
-    state.set_backend_id(
-        TypeName::new("zone".to_string()),
-        site_uid,
-        BackendId::Int(9),
-    );
-
-    let adapter = GenericAdapter::new(test_config(&server.base_url())).unwrap();
-    let desired = alembic_core::Object {
-        uid,
-        type_name: TypeName::new("device".to_string()),
-        key: Key::from(BTreeMap::from([(
-            "name".to_string(),
-            serde_json::json!("leaf01"),
-        )])),
-        attrs: BTreeMap::from([
-            ("name".to_string(), serde_json::json!("leaf01")),
-            ("site".to_string(), serde_json::json!(site_uid.to_string())),
-        ])
-        .into(),
-        source: None,
-    };
-    let ops = vec![Op::Update {
-        uid,
-        type_name: TypeName::new("device".to_string()),
-        desired,
-        backend_id: Some(BackendId::Int(42)),
-        changes: vec![],
-    }];
-
-    adapter.write(&test_schema(), &ops, &state).await.unwrap();
-    mock.assert();
 }

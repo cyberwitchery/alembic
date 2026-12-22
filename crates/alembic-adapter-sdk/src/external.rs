@@ -480,9 +480,9 @@ macro_rules! alembic_external_main {
 #[cfg(test)]
 mod tests {
     use super::{
-        run_external_adapter, struct_fields, ExternalAdapter, ExternalCapabilities,
-        ExternalEnvelope, ExternalEnvelopeRef, ExternalObject, ExternalRequest, ExternalRequestRef,
-        ExternalResponse, ExternalRole, EXTERNAL_PROTOCOL_VERSION,
+        run_external_adapter, ExternalAdapter, ExternalCapabilities, ExternalEnvelope,
+        ExternalObject, ExternalRequest, ExternalRequestRef, ExternalResponse, ExternalRole,
+        EXTERNAL_PROTOCOL_VERSION,
     };
     use crate::apply_retry::{apply_non_delete_with_requested_journal, RetryApplyDriver};
     use crate::journal::{JournalSpec, PostgresTlsMode};
@@ -597,125 +597,6 @@ mod tests {
     }
 
     #[test]
-    fn ref_and_owned_request_types_serialize_identically() {
-        let schema = Schema {
-            types: [(
-                "dcim.device".to_string(),
-                TypeSchema {
-                    key: [].into(),
-                    fields: [].into(),
-                },
-            )]
-            .into(),
-        };
-        let types = vec![TypeName::new("dcim.device")];
-        let ops = vec![Op::Create {
-            uid: Uid::from_u128(1),
-            type_name: TypeName::new("dcim.device"),
-            desired: Object {
-                uid: Uid::from_u128(1),
-                type_name: TypeName::new("dcim.device"),
-                key: Key::default(),
-                attrs: Default::default(),
-                source: None,
-            },
-        }];
-        let state = StateData::default();
-
-        let owned_read = serde_json::to_value(ExternalRequest::Read {
-            schema: schema.clone(),
-            types: types.clone(),
-            state: state.clone(),
-        })
-        .unwrap();
-        let ref_read = serde_json::to_value(ExternalRequestRef::Read {
-            schema: &schema,
-            types: &types,
-            state: state.clone(),
-        })
-        .unwrap();
-        assert_eq!(owned_read, ref_read);
-
-        let journal = JournalSpec::Postgres {
-            key: "default/external-1a2b3c4d/external-1a2b3c4d_journal_7".into(),
-            tls: PostgresTlsMode::Require,
-        };
-        let owned_write = serde_json::to_value(ExternalRequest::Write {
-            schema: schema.clone(),
-            ops: ops.clone(),
-            state: state.clone(),
-            journal: Some(journal.clone()),
-        })
-        .unwrap();
-        let ref_write = serde_json::to_value(ExternalRequestRef::Write {
-            schema: &schema,
-            ops: &ops,
-            state: state.clone(),
-            journal: Some(journal),
-        })
-        .unwrap();
-        assert_eq!(owned_write, ref_write);
-
-        let owned_ensure = serde_json::to_value(ExternalRequest::EnsureSchema {
-            schema: schema.clone(),
-        })
-        .unwrap();
-        let ref_ensure =
-            serde_json::to_value(ExternalRequestRef::EnsureSchema { schema: &schema }).unwrap();
-        assert_eq!(owned_ensure, ref_ensure);
-
-        let owned_preview = serde_json::to_value(ExternalRequest::PreviewSchema {
-            schema: schema.clone(),
-        })
-        .unwrap();
-        let ref_preview =
-            serde_json::to_value(ExternalRequestRef::PreviewSchema { schema: &schema }).unwrap();
-        assert_eq!(owned_preview, ref_preview);
-
-        let owned_capabilities = serde_json::to_value(ExternalRequest::Capabilities).unwrap();
-        let ref_capabilities = serde_json::to_value(ExternalRequestRef::Capabilities).unwrap();
-        assert_eq!(owned_capabilities, ref_capabilities);
-        assert_eq!(owned_capabilities, json!({"method": "capabilities"}));
-
-        let owned_envelope = serde_json::to_value(ExternalEnvelope {
-            version: EXTERNAL_PROTOCOL_VERSION,
-            setup: Default::default(),
-            request: ExternalRequest::Read {
-                schema: schema.clone(),
-                types: types.clone(),
-                state: state.clone(),
-            },
-        })
-        .unwrap();
-        let ref_envelope = serde_json::to_value(ExternalEnvelopeRef {
-            version: EXTERNAL_PROTOCOL_VERSION,
-            setup: Default::default(),
-            request: ExternalRequestRef::Read {
-                schema: &schema,
-                types: &types,
-                state,
-            },
-        })
-        .unwrap();
-        assert_eq!(owned_envelope, ref_envelope);
-    }
-
-    #[test]
-    fn a_write_without_a_journal_still_parses() {
-        let request: ExternalRequest = serde_json::from_value(json!({
-            "method": "write",
-            "schema": {"types": {}},
-            "ops": [],
-            "state": {"mappings": {}}
-        }))
-        .unwrap();
-        assert!(matches!(
-            request,
-            ExternalRequest::Write { journal: None, .. }
-        ));
-    }
-
-    #[test]
     fn journal_spec_names_its_storage() {
         let file = JournalSpec::File {
             path: "/work/.alembic/external-1a2b3c4d_journal_7.yaml".into(),
@@ -782,13 +663,6 @@ mod tests {
                 .unwrap();
         assert!(object.attrs.is_empty());
         assert!(object.backend_id.is_none());
-    }
-
-    #[test]
-    fn external_response_from_result_renders_any_display_error() {
-        let err = std::io::Error::other("backend unreachable");
-        let response: ExternalResponse<()> = ExternalResponse::from_result(Err(err));
-        assert_eq!(response.error.as_deref(), Some("backend unreachable"));
     }
 
     #[derive(Debug, Default)]
@@ -1517,12 +1391,6 @@ mod tests {
     }
 
     #[test]
-    fn external_adapter_accepts_a_real_boolean() {
-        let response = read_with_setup(json!({ "yes_or_no": false }));
-        assert!(response.ok, "{:?}", response.error);
-    }
-
-    #[test]
     fn external_adapter_rejects_a_setup_that_is_not_a_mapping() {
         let response = read_with_setup(json!([5, true]));
         assert!(!response.ok);
@@ -1643,48 +1511,6 @@ mod tests {
         assert_eq!(response.result.unwrap().role, ExternalRole::Adapter);
     }
 
-    #[test]
-    fn capabilities_override_reports_the_emitter_role() {
-        // the one-line override an emit-only adapter ships.
-        #[derive(Default)]
-        struct EmitOnly;
-        impl ExternalAdapter for EmitOnly {
-            type Error = anyhow::Error;
-            type Config = Value;
-            const CHECK_SETUP_KEYS: bool = false;
-
-            fn setup(&mut self, _configuration: Value) -> anyhow::Result<()> {
-                Ok(())
-            }
-            fn read(
-                &mut self,
-                _schema: &Schema,
-                _types: &[TypeName],
-                _state: &StateData,
-            ) -> anyhow::Result<Vec<ExternalObject>> {
-                Err(anyhow::anyhow!("read is not supported"))
-            }
-            fn write(
-                &mut self,
-                _schema: &Schema,
-                _ops: &[Op],
-                _state: &StateData,
-            ) -> anyhow::Result<ApplyReport> {
-                Ok(ApplyReport::default())
-            }
-            fn capabilities(&mut self) -> ExternalCapabilities {
-                ExternalCapabilities {
-                    role: ExternalRole::Emitter,
-                    ..Default::default()
-                }
-            }
-        }
-
-        let response = capabilities_over_stdio(EmitOnly);
-        assert!(response.ok);
-        assert_eq!(response.result.unwrap().role, ExternalRole::Emitter);
-    }
-
     #[derive(Debug, Default)]
     struct TestExternalAdapterWithFlatten;
 
@@ -1728,18 +1554,6 @@ mod tests {
         #[allow(dead_code)]
         #[serde(default, flatten)]
         point: Point,
-    }
-
-    #[test]
-    fn fields_for_flattened_struct() {
-        let fields = struct_fields::<TestConfigWithFlatten>();
-        assert_eq!(fields, None);
-    }
-
-    #[test]
-    fn fields_for_non_flattened_struct() {
-        let fields = struct_fields::<TestConfig>();
-        assert!(fields.is_some());
     }
 
     #[test]

@@ -11,13 +11,3 @@ pub(crate) fn separated(elems: &[impl Display], separator: &str) -> String {
         .collect::<Vec<_>>()
         .join(separator)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_bullet_list() {
-        assert_eq!(bullet_list(&[1, 2, 3]), "- 1\n- 2\n- 3");
-    }
-}

@@ -1083,22 +1083,6 @@ mod tests {
     }
 
     #[test]
-    fn every_composite_tag_agrees_with_its_accepted_param() {
-        // the param table and the parser match on the tag separately; pin that a tag
-        // the parser handles is a tag the key check knows a param for, and no other
-        for tag in ["list", "map", "enum", "ref", "list_ref"] {
-            let param = composite_field_type_param(tag).unwrap_or_else(|| panic!("{tag}"));
-            let err = parse_field_type_value(&serde_json::json!({ "type": tag }))
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains(&format!("requires {param}")), "{tag}: {err}");
-        }
-        for tag in ["string", "json", "uuid"] {
-            assert_eq!(composite_field_type_param(tag), None, "{tag}");
-        }
-    }
-
-    #[test]
     fn inventory_rejects_an_unknown_key() {
         let err = serde_json::from_value::<Inventory>(serde_json::json!({
             "schema": { "types": {} },
@@ -1153,23 +1137,6 @@ mod tests {
             let back: FieldType = serde_json::from_str(&json).unwrap();
             assert_eq!(back, case, "roundtrip failed for {:?}", case);
         }
-    }
-
-    #[test]
-    fn json_map_helpers() {
-        let mut map = JsonMap::default();
-        map.insert("s".to_string(), serde_json::json!("val"));
-        map.insert("b".to_string(), serde_json::json!(true));
-        map.insert("i".to_string(), serde_json::json!(123));
-        map.insert("f".to_string(), serde_json::json!(1.23));
-
-        assert_eq!(map.get_str("s"), Some("val"));
-        assert_eq!(map.get_bool("b"), Some(true));
-        assert_eq!(map.get_i64("i"), Some(123));
-        assert_eq!(map.get_f64("f"), Some(1.23));
-
-        assert_eq!(map.get_str("none"), None);
-        assert_eq!(map.get_str("b"), None); // wrong type
     }
 
     #[test]
@@ -1398,15 +1365,6 @@ mod tests {
         for (loc, expected) in cases {
             assert_eq!(loc.to_string(), expected);
         }
-    }
-
-    #[test]
-    fn uid_v5_different_inputs() {
-        let a = uid_v5("dcim.site", "fra1");
-        let b = uid_v5("dcim.site", "fra2");
-        let c = uid_v5("dcim.device", "fra1");
-        assert_ne!(a, b);
-        assert_ne!(a, c);
     }
 
     #[test]

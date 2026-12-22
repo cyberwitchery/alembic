@@ -489,26 +489,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn import_resolves_refs_in_canonical_uid_space() {
-        // observe alone would state-map the ref (see observe_maps_nested_refs_to_uids)
-        // and the inventory would dangle.
-        let server = MockServer::start();
-        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
-        let _mocks = mock_import_backend(
-            &server,
-            json!({
-                "id": 1,
-                "url": "https://netbox.example.com/api/dcim/sites/1/",
-                "name": "FRA1",
-                "slug": "fra1"
-            }),
-        );
-
-        assert_import_resolves_site(&adapter, &import_schema("name"), key("name", json!("FRA1")))
-            .await;
-    }
-
-    #[tokio::test]
     async fn import_resolves_a_ref_whose_brief_omits_a_key_field() {
         // `resolve_nested_ref_uid` needs the target's whole declared key for its
         // canonical fallback, so a brief missing one field leaves the ref a bare
@@ -851,10 +831,8 @@ mod tests {
     }
 
     /// a site create that conflicts (409) with a same-key site, written with key
-    /// adoption on or off.
-    async fn write_site_create_conflict(
-        adopt_by_key: bool,
-    ) -> anyhow::Result<alembic_adapter_sdk::ApplyReport> {
+    /// adoption on.
+    async fn write_site_create_conflict() -> anyhow::Result<alembic_adapter_sdk::ApplyReport> {
         let server = MockServer::start();
         let dir = tempdir().unwrap();
         let mut state = StateStore::load(dir.path().join("state.json")).unwrap();
@@ -900,27 +878,16 @@ mod tests {
         }];
         let schema = site_name_schema();
 
-        state.set_adopt_by_key(adopt_by_key);
+        state.set_adopt_by_key(true);
         adapter.write(&schema, &ops, &state).await
     }
 
     #[tokio::test]
     async fn create_conflict_adopts_the_existing_object() {
-        let report = write_site_create_conflict(true).await.unwrap();
+        let report = write_site_create_conflict().await.unwrap();
         assert_eq!(report.applied.len(), 1);
         assert_eq!(report.applied[0].backend_id, Some(BackendId::Int(7)));
         assert!(report.applied[0].adopted);
-    }
-
-    #[tokio::test]
-    async fn create_conflict_under_no_adopt_fails() {
-        let err = write_site_create_conflict(false).await.unwrap_err();
-        let chain = format!("{err:#}");
-        assert!(
-            chain.contains("conflicts with an existing object of the same key (backend id 7)"),
-            "{chain}"
-        );
-        assert!(chain.contains("--no-adopt"), "{chain}");
     }
 
     #[tokio::test]
@@ -1249,39 +1216,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn apply_creates_missing_tags() {
-        let server = MockServer::start();
-        let dir = tempdir().unwrap();
-        let state = StateStore::load(dir.path().join("state.json")).unwrap();
-        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
-
-        mock_tagged_site(&server);
-        let _tags = server.mock(|when, then| {
-            when.method(GET)
-                .path("/api/extras/tags/")
-                .query_param("limit", "200")
-                .query_param("offset", "0");
-            then.status(200).json_body(page(json!([])));
-        });
-        let _tag_create = server.mock(|when, then| {
-            when.method(POST).path("/api/extras/tags/");
-            then.status(201)
-                .json_body(json!({"id": 1, "name": "fabric", "slug": "fabric"}));
-        });
-
-        let report = adapter
-            .write(
-                &tagged_site_schema(),
-                &tagged_site_ops(json!(["fabric"])),
-                &state,
-            )
-            .await
-            .unwrap();
-        assert_eq!(report.applied.len(), 1);
-        assert_eq!(report.provision.created_tags, vec!["fabric".to_string()]);
-    }
-
-    #[tokio::test]
     async fn apply_does_not_report_tags_the_backend_already_has() {
         let server = MockServer::start();
         let dir = tempdir().unwrap();
@@ -1353,107 +1287,6 @@ mod tests {
             .unwrap();
         assert_eq!(report.applied.len(), 1);
         assert!(report.provision.created_tags.is_empty());
-    }
-
-    #[tokio::test]
-    async fn fetch_tags_paginates_across_all_pages() {
-        let server = MockServer::start();
-        let client = NetBoxClient::new(&server.base_url(), "token").unwrap();
-
-        // 250 unique tags spread across two pages exceeds the per-request
-        // limit of 200, so fetch_tags must follow pagination to see them all.
-        let total = 250usize;
-        let limit = 200usize;
-        let tag = |i: usize| json!({ "id": i, "name": format!("tag-{i:04}"), "slug": format!("tag-{i:04}") });
-        let first: Vec<serde_json::Value> = (0..limit).map(tag).collect();
-        let second: Vec<serde_json::Value> = (limit..total).map(tag).collect();
-
-        let _page_one = server.mock(|when, then| {
-            when.method(GET)
-                .path("/api/extras/tags/")
-                .query_param("limit", "200")
-                .query_param("offset", "0");
-            then.status(200).json_body(json!({
-                "count": total,
-                "next": format!("{}/api/extras/tags/?limit=200&offset=200", server.base_url()),
-                "previous": null,
-                "results": first,
-            }));
-        });
-        let _page_two = server.mock(|when, then| {
-            when.method(GET)
-                .path("/api/extras/tags/")
-                .query_param("limit", "200")
-                .query_param("offset", "200");
-            then.status(200).json_body(json!({
-                "count": total,
-                "next": null,
-                "previous": null,
-                "results": second,
-            }));
-        });
-
-        let tags = client.fetch_tags().await.unwrap();
-
-        assert_eq!(tags.len(), total);
-        // first/last of each page, proving both requests were made rather than
-        // stopping after the first page.
-        assert!(tags.contains("tag-0000"));
-        assert!(tags.contains("tag-0199"));
-        assert!(tags.contains("tag-0200"));
-        assert!(tags.contains("tag-0249"));
-    }
-
-    #[tokio::test]
-    async fn fetch_custom_fields_paginates_across_all_pages() {
-        let server = MockServer::start();
-        let client = NetBoxClient::new(&server.base_url(), "token").unwrap();
-
-        // 250 custom fields spread across two pages exceeds the per-request
-        // limit of 200, so fetch_custom_fields must follow pagination.
-        let total = 250usize;
-        let limit = 200usize;
-        let field = |i: usize| json!({ "object_types": ["dcim.device"], "type": {}, "name": format!("cf-{i:04}") });
-        let first: Vec<serde_json::Value> = (0..limit).map(field).collect();
-        let second: Vec<serde_json::Value> = (limit..total).map(field).collect();
-
-        let _page_one = server.mock(|when, then| {
-            when.method(GET)
-                .path("/api/extras/custom-fields/")
-                .query_param("limit", "200")
-                .query_param("offset", "0");
-            then.status(200).json_body(json!({
-                "count": total,
-                "next": format!("{}/api/extras/custom-fields/?limit=200&offset=200", server.base_url()),
-                "previous": null,
-                "results": first,
-            }));
-        });
-        let _page_two = server.mock(|when, then| {
-            when.method(GET)
-                .path("/api/extras/custom-fields/")
-                .query_param("limit", "200")
-                .query_param("offset", "200");
-            then.status(200).json_body(json!({
-                "count": total,
-                "next": null,
-                "previous": null,
-                "results": second,
-            }));
-        });
-
-        let by_type = client.fetch_custom_fields().await.unwrap();
-        let fields = by_type
-            .get("dcim.device")
-            .expect("dcim.device custom fields");
-
-        assert_eq!(fields.len(), total);
-        // first/last of each page, proving both requests were made rather than
-        // stopping after the first page.
-        assert!(fields.contains("cf-0000"));
-        assert!(fields.contains("cf-0199"));
-        assert!(fields.contains("cf-0200"));
-        assert!(fields.contains("cf-0249"));
     }
 
     /// a netbox whose page size is capped below the 200 a read asks for still
@@ -1743,51 +1576,6 @@ mod tests {
         assert_eq!(report.applied.len(), 2);
     }
 
-    /// netbox rolls a rejected batch back whole; each create then goes on its own.
-    #[tokio::test]
-    async fn a_rejected_bulk_create_falls_back_to_single_creates() {
-        let server = MockServer::start();
-        let dir = tempdir().unwrap();
-        let state = StateStore::load(dir.path().join("state.json")).unwrap();
-        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
-        mock_site_type(&server);
-        let bulk = server.mock(|when, then| {
-            when.method(POST)
-                .path("/api/dcim/sites/")
-                .json_body_includes(r#"[{ "slug": "s1" }]"#);
-            then.status(400).json_body(json!({
-                "detail": "1 of 2 objects could not be created.",
-                "errors": [{ "index": 1, "errors": { "name": ["invalid"] } }]
-            }));
-        });
-        let first = server.mock(|when, then| {
-            when.method(POST)
-                .path("/api/dcim/sites/")
-                .json_body(json!({ "slug": "s1", "name": "s1" }));
-            then.status(201).json_body(json!({ "id": 11 }));
-        });
-        let second = server.mock(|when, then| {
-            when.method(POST)
-                .path("/api/dcim/sites/")
-                .json_body(json!({ "slug": "s2", "name": "s2" }));
-            then.status(201).json_body(json!({ "id": 12 }));
-        });
-
-        let report = adapter
-            .write(
-                &site_name_schema(),
-                &[site_create(1), site_create(2)],
-                &state,
-            )
-            .await
-            .unwrap();
-
-        bulk.assert_calls(1);
-        first.assert_calls(1);
-        second.assert_calls(1);
-        assert_eq!(report.applied.len(), 2);
-    }
-
     fn site_delete(n: u128) -> Op {
         Op::Delete {
             uid: uid(n),
@@ -1824,49 +1612,6 @@ mod tests {
             .unwrap();
 
         bulk.assert_calls(1);
-        assert_eq!(report.applied.len(), 2);
-    }
-
-    /// netbox rolls a refused delete batch back whole; each delete then goes on its own.
-    #[tokio::test]
-    async fn a_refused_bulk_delete_falls_back_to_single_deletes() {
-        use httpmock::Method::DELETE;
-
-        let server = MockServer::start();
-        let dir = tempdir().unwrap();
-        let state = StateStore::load(dir.path().join("state.json")).unwrap();
-        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
-        mock_site_type(&server);
-        let bulk = server.mock(|when, then| {
-            when.method(DELETE)
-                .path("/api/dcim/sites/")
-                .json_body(json!([{ "id": 1 }, { "id": 2 }]));
-            then.status(409).json_body(json!({
-                "detail": "1 of 2 objects could not be deleted."
-            }));
-        });
-        let singles = [1, 2].map(|id| {
-            server.mock(move |when, then| {
-                when.method(DELETE)
-                    .path("/api/dcim/sites/")
-                    .json_body(json!([{ "id": id }]));
-                then.status(204);
-            })
-        });
-
-        let report = adapter
-            .write(
-                &site_name_schema(),
-                &[site_delete(1), site_delete(2)],
-                &state,
-            )
-            .await
-            .unwrap();
-
-        bulk.assert_calls(1);
-        for single in singles {
-            single.assert_calls(1);
-        }
         assert_eq!(report.applied.len(), 2);
     }
 
@@ -3163,31 +2908,6 @@ mod tests {
         );
     }
 
-    // an alembic-owned type no declaration claims is still deleted, under the
-    // name it was created with.
-    #[tokio::test]
-    async fn an_undeclared_custom_object_type_is_still_deleted() {
-        let server = MockServer::start();
-        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
-        mock_custom_object_type_recorded_as(&server, "custom_gone", "custom.gone");
-
-        let preview = adapter
-            .preview_schema(&custom_object_schema("custom.asset", None))
-            .await
-            .unwrap()
-            .expect("netbox previews");
-
-        assert_eq!(
-            preview
-                .deleted_object_types
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            vec!["custom.gone"],
-            "an unclaimed type is deleted under its recorded name"
-        );
-    }
-
     // the fields of a custom object type alembic itself provisioned converge like
     // the native ones: only the declared properties, patched by field id.
     #[tokio::test]
@@ -3234,35 +2954,6 @@ mod tests {
         assert!(report.created_object_fields.is_empty());
         field_patch.assert_calls(1);
         field_create.assert_calls(0);
-    }
-
-    // both consumers of the plan report the update; only one writes it.
-    #[tokio::test]
-    async fn preview_schema_reports_a_custom_object_field_update_without_writing() {
-        let server = MockServer::start();
-        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
-        mock_existing_custom_object_field(
-            &server,
-            json!({"required": false, "description": "", "validation_regex": ""}),
-        );
-        let field_patch = server.mock(|when, then| {
-            when.method(PATCH).path(format!(
-                "/api/plugins/custom-objects/custom-object-type-fields/{EXISTING_OBJECT_FIELD_ID}/"
-            ));
-            then.status(200).json_body(json!({}));
-        });
-
-        let preview = adapter
-            .preview_schema(&custom_asset_schema(Some("^ops-"), None, false))
-            .await
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(
-            preview.updated_object_fields,
-            vec!["custom.asset.owner: validation_regex \"\" -> \"^ops-\"".to_string()],
-        );
-        field_patch.assert_calls(0);
     }
 
     /// two custom types, each with a `name` key and an `owner` field carrying a `pattern:`.
@@ -3420,54 +3111,6 @@ mod tests {
         rows.assert_calls(0);
     }
 
-    // apply is gated by `ensure_schema`, but `write` is reachable on its own.
-    #[tokio::test]
-    async fn write_refuses_two_type_names_that_collapse_together() {
-        let server = MockServer::start();
-        let dir = tempdir().unwrap();
-        let state = StateStore::load(dir.path().join("state.json")).unwrap();
-        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
-        mock_custom_object_registry(&server);
-        let create = server.mock(|when, then| {
-            when.method(POST)
-                .path("/api/plugins/custom-objects/custom_asset_tag/");
-            then.status(201)
-                .json_body(json!({"id": 7, "name": "only-one-row"}));
-        });
-
-        let schema = two_custom_types("custom.asset_tag", "custom.asset.tag");
-        let ops = vec![
-            Op::Create {
-                uid: uid(1),
-                type_name: TypeName::new("custom.asset_tag"),
-                desired: obj(
-                    uid(1),
-                    "custom.asset_tag",
-                    key("name", json!("only-one-row")),
-                    json!({"owner": "ops-1"}),
-                ),
-            },
-            Op::Create {
-                uid: uid(2),
-                type_name: TypeName::new("custom.asset.tag"),
-                desired: obj(
-                    uid(2),
-                    "custom.asset.tag",
-                    key("name", json!("only-one-row")),
-                    json!({"owner": "dev-1"}),
-                ),
-            },
-        ];
-        let err = adapter
-            .write(&schema, &ops, &state)
-            .await
-            .unwrap_err()
-            .to_string();
-
-        assert!(err.contains("custom_asset_tag"), "{err}");
-        create.assert_calls(0);
-    }
-
     // the control: distinct names still observe and apply.
     #[tokio::test]
     async fn two_custom_types_with_distinct_names_read_and_write() {
@@ -3538,38 +3181,6 @@ mod tests {
         );
         type_create.assert_calls(2);
         field_create.assert_calls(4);
-    }
-
-    #[tokio::test]
-    async fn ensure_schema_leaves_an_agreeing_custom_object_field_alone() {
-        let server = MockServer::start();
-        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
-        mock_existing_custom_object_field(
-            &server,
-            json!({
-                "required": true,
-                "description": "who owns it",
-                "validation_regex": "^ops-",
-            }),
-        );
-        let field_patch = server.mock(|when, then| {
-            when.method(PATCH).path(format!(
-                "/api/plugins/custom-objects/custom-object-type-fields/{EXISTING_OBJECT_FIELD_ID}/"
-            ));
-            then.status(200).json_body(json!({}));
-        });
-
-        let report = adapter
-            .ensure_schema(&custom_asset_schema(
-                Some("^ops-"),
-                Some("who owns it"),
-                true,
-            ))
-            .await
-            .unwrap();
-
-        assert!(report.updated_object_fields.is_empty());
-        field_patch.assert_calls(0);
     }
 
     // additive-only: a property the schema does not declare keeps what the

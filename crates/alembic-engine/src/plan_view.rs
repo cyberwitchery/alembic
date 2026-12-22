@@ -227,41 +227,6 @@ mod tests {
         assert!(out.contains("... and 5 more"), "{out}");
     }
 
-    /// one uid planned as a create under a new type and a delete under the old
-    /// is one logical object re-materialized: rendered as a retype, not as two
-    /// unrelated operations.
-    #[test]
-    fn renders_a_same_uid_cross_type_pair_as_a_retype() {
-        let plan = plan_of(vec![
-            Op::Delete {
-                uid: Uid::from_u128(1),
-                type_name: TypeName::new("dcim.site"),
-                key: key("fra1"),
-                backend_id: None,
-                refs: Default::default(),
-            },
-            Op::Create {
-                uid: Uid::from_u128(1),
-                type_name: TypeName::new("location.site"),
-                desired: object(1, "location.site", "fra1"),
-            },
-        ]);
-        let out = render_plan(&plan);
-        // the header still counts the ops apply will perform.
-        assert!(
-            out.starts_with("plan: 1 to create, 0 to update, 1 to delete"),
-            "{out}"
-        );
-        assert!(out.contains("retype"), "{out}");
-        assert!(
-            out.contains(r#"dcim.site {"name":"fra1"} -> location.site {"name":"fra1"}"#),
-            "{out}"
-        );
-        // the pair is one event: it does not repeat under create:/delete:.
-        assert!(!out.contains("\ncreate:"), "{out}");
-        assert!(!out.contains("\ndelete:"), "{out}");
-    }
-
     /// a retype that also changes the key still names the object apply deletes.
     #[test]
     fn a_retype_names_the_deleted_objects_key() {

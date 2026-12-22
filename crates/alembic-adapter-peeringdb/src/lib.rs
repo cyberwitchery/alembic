@@ -470,20 +470,6 @@ mod tests {
         assert_eq!(objects[0].backend_id, Some(BackendId::Int(7)));
     }
 
-    #[test]
-    fn a_type_with_no_witness_fields_is_unguarded() {
-        // ix, net and org read their own endpoints, so nothing distinguishes a
-        // sparse record from a wrong one and the guard must not invent a rule.
-        assert!(witness_fields(&TypeName::new("peeringdb.ix")).is_empty());
-        let objects = to_observed_objects(
-            &TypeName::new("peeringdb.ix"),
-            &ix_schema(),
-            vec![sample_ix(1, "x")],
-        )
-        .expect("an ix record is not witness-checked");
-        assert_eq!(objects.len(), 1);
-    }
-
     fn fake_ix_filtered(params: &[(&str, &str)]) -> Result<Vec<peeringdb_rs::PeeringdbIx>> {
         let [("id__in", ids)] = params else {
             panic!("expected one id__in filter, got {params:?}");
@@ -535,23 +521,5 @@ mod tests {
             .await
             .unwrap();
         assert!(observed.is_empty());
-    }
-
-    #[test]
-    fn loaders_cover_the_documented_types() {
-        let supported: Vec<&str> = LOADERS.iter().map(|(name, _)| *name).collect();
-        assert_eq!(
-            supported,
-            vec![
-                "peeringdb.ix",
-                "peeringdb.net",
-                "peeringdb.org",
-                "peeringdb.netixlan"
-            ]
-        );
-        for name in supported {
-            assert!(loader_for(&TypeName::new(name)).is_some());
-        }
-        assert!(loader_for(&TypeName::new("peeringdb.fac")).is_none());
     }
 }

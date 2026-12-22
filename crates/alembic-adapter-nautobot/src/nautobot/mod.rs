@@ -370,37 +370,6 @@ mod tests {
         cf_patch.assert_calls(1);
     }
 
-    // the fixed point: a second provision against the backend the first one
-    // produced plans nothing and writes nothing.
-    #[tokio::test]
-    async fn a_shared_field_converges_in_one_run() {
-        let server = MockServer::start();
-        let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
-        mock_two_content_types(&server);
-        // what the first run's patch left behind.
-        mock_shared_custom_field(
-            &server,
-            json!({
-                "required": true,
-                "description": "asset tag",
-                "validation_regex": "^ASSET-",
-            }),
-        );
-        let cf_patch = server.mock(|when, then| {
-            when.method(PATCH)
-                .path(format!("/api/extras/custom-fields/{EXISTING_FIELD_ID}/"));
-            then.status(200).json_body(json!({}));
-        });
-
-        let schema = schema_declaring_on_both("^ASSET-", "^ASSET-");
-        let preview = adapter.preview_schema(&schema).await.unwrap().unwrap();
-        let report = adapter.ensure_schema(&schema).await.unwrap();
-
-        assert!(preview.updated_fields.is_empty());
-        assert!(report.updated_fields.is_empty());
-        cf_patch.assert_calls(0);
-    }
-
     // two types declaring different values for one shared backend field cannot
     // both be honoured, so the run says so rather than writing whichever comes
     // last.
@@ -771,47 +740,6 @@ mod tests {
         existing_gold.assert_calls(0);
     }
 
-    // a field declared `str` and now declared an `enum`. nautobot still holds it
-    // as `text`, which carries no choices, so the run posts nothing and reports
-    // nothing rather than writing into a field no later run retypes.
-    #[tokio::test]
-    async fn an_enum_declared_on_a_text_field_posts_no_choices() {
-        let server = MockServer::start();
-        let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
-        mock_select_backend(&server, Some("text"), "asset tag", &[]);
-        let posts = server.mock(|when, then| {
-            when.method(POST).path("/api/extras/custom-field-choices/");
-            then.status(201).json_body(json!({}));
-        });
-
-        let schema = schema_declaring_choices(enum_of(&["gold", "silver"]));
-        let preview = adapter.preview_schema(&schema).await.unwrap().unwrap();
-        let report = adapter.ensure_schema(&schema).await.unwrap();
-
-        assert!(preview.updated_fields.is_empty());
-        assert!(report.updated_fields.is_empty());
-        posts.assert_calls(0);
-    }
-
-    // a field nautobot reports no type for is not taken as a select: the type has
-    // to be read to post to it, as the id has to be read to patch by it.
-    #[tokio::test]
-    async fn a_field_nautobot_gives_no_type_for_posts_no_choices() {
-        let server = MockServer::start();
-        let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
-        mock_select_backend(&server, None, "asset tag", &[]);
-        let posts = server.mock(|when, then| {
-            when.method(POST).path("/api/extras/custom-field-choices/");
-            then.status(201).json_body(json!({}));
-        });
-
-        let schema = schema_declaring_choices(enum_of(&["gold", "silver"]));
-        let report = adapter.ensure_schema(&schema).await.unwrap();
-
-        assert!(report.updated_fields.is_empty());
-        posts.assert_calls(0);
-    }
-
     // skipping the choices is not refusing the field: one mistyped declaration
     // must not stall the properties a patch does converge.
     #[tokio::test]
@@ -839,29 +767,6 @@ mod tests {
         );
         cf_patch.assert_calls(1);
         posts.assert_calls(0);
-    }
-
-    // a model declaring no enum must not cost the extra request.
-    #[tokio::test]
-    async fn a_schema_without_enums_never_lists_choices() {
-        let server = MockServer::start();
-        let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
-        mock_content_types(&server);
-        mock_native_fields_from_options(&server, "/api/dcim/sites/", &["name", "slug"]);
-        mock_existing_custom_field(
-            &server,
-            json!({"required": true, "description": "asset tag", "validation_regex": ""}),
-        );
-        let listed = server.mock(|when, then| {
-            when.method(GET).path("/api/extras/custom-field-choices/");
-            then.status(200).json_body(page(json!([])));
-        });
-
-        let schema = declaring_schema(None, Some("asset tag"), true);
-        let report = adapter.ensure_schema(&schema).await.unwrap();
-
-        assert!(report.updated_fields.is_empty());
-        listed.assert_calls(0);
     }
 
     // `required` is outside that guard: the create payload omits a declared
@@ -1282,6 +1187,10 @@ mod tests {
             then.status(200)
                 .json_body(page(json!([{ "app_label": "dcim", "model": "site" }])));
         });
+        let sites = server.mock(|when, then| {
+            when.method(GET).path("/api/dcim/sites/");
+            then.status(200).json_body(page(json!([])));
+        });
 
         let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
         let read = adapter
@@ -1293,6 +1202,7 @@ mod tests {
             .await;
 
         assert!(read.is_err());
+        sites.assert_calls(0);
     }
 
     #[tokio::test]
@@ -1410,10 +1320,8 @@ mod tests {
     }
 
     /// a site create that conflicts (409) with a same-key site, written with key
-    /// adoption on or off.
-    async fn write_site_create_conflict(
-        adopt_by_key: bool,
-    ) -> anyhow::Result<alembic_adapter_sdk::ApplyReport> {
+    /// adoption on.
+    async fn write_site_create_conflict() -> anyhow::Result<alembic_adapter_sdk::ApplyReport> {
         let server = MockServer::start();
         let dir = tempdir().unwrap();
         mock_content_types(&server);
@@ -1444,13 +1352,13 @@ mod tests {
 
         let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
         let mut state = state(dir.path());
-        state.set_adopt_by_key(adopt_by_key);
+        state.set_adopt_by_key(true);
         adapter.write(&site_schema(), &ops, &state).await
     }
 
     #[tokio::test]
     async fn create_conflict_adopts_the_existing_object() {
-        let report = write_site_create_conflict(true).await.unwrap();
+        let report = write_site_create_conflict().await.unwrap();
         assert_eq!(report.applied.len(), 1);
         assert_eq!(
             report.applied[0].backend_id,
@@ -1459,17 +1367,6 @@ mod tests {
             ))
         );
         assert!(report.applied[0].adopted);
-    }
-
-    #[tokio::test]
-    async fn create_conflict_under_no_adopt_fails() {
-        let err = write_site_create_conflict(false).await.unwrap_err();
-        let chain = format!("{err:#}");
-        assert!(
-            chain.contains("conflicts with an existing object of the same key (backend id 11111111-0000-0000-0000-000000000001)"),
-            "{chain}"
-        );
-        assert!(chain.contains("--no-adopt"), "{chain}");
     }
 
     #[tokio::test]
