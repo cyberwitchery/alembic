@@ -932,7 +932,7 @@ mod tests {
         }
     }
 
-    /// records each call: `batch:<uids>` or `op:<uid>`.
+    /// records each call: `batch:<uids>`, `op:<uid>`, or `resume:<uid>` per op handed back.
     struct BatchDriver {
         size: usize,
         refuse_batches: bool,
@@ -981,6 +981,14 @@ mod tests {
             let answered = ops.len() - usize::from(self.short_batches);
             Ok(ops[..answered].iter().map(Self::applied).collect())
         }
+
+        fn resume(&mut self, resumed: &[AppliedOp]) {
+            self.calls.extend(
+                resumed
+                    .iter()
+                    .map(|op| format!("resume:{}", op.uid.as_u128())),
+            );
+        }
     }
 
     #[tokio::test]
@@ -1015,6 +1023,31 @@ mod tests {
         );
         assert_eq!(result.applied.len(), 6);
         assert_eq!(journal.done_ops_count(), 6);
+    }
+
+    #[tokio::test]
+    async fn the_driver_is_handed_what_an_earlier_run_applied_before_the_first_op() {
+        let ops = vec![create_of(1, "a"), create_of(2, "a")];
+        let dir = tempdir().unwrap();
+        let mut journal = Journal::load_or_create_with_file(dir.path(), "handed", &ops)
+            .await
+            .unwrap();
+        journal
+            .mark_op_as_done(&ops[0], Some(&BackendId::Int(1)))
+            .await
+            .unwrap();
+        let mut driver = BatchDriver {
+            size: 1,
+            refuse_batches: false,
+            short_batches: false,
+            calls: vec![],
+        };
+
+        let (_, _journal) = apply_non_delete_with_retries(&ops, Some(&mut journal), &mut driver)
+            .await
+            .unwrap();
+
+        assert_eq!(driver.calls, ["resume:1", "op:2"]);
     }
 
     #[tokio::test]
