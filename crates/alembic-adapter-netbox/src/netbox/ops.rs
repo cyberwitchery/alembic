@@ -261,6 +261,8 @@ impl Emitter for NetBoxAdapter {
         let registry: ObjectTypeRegistry = build_registry_for_schema(self, schema).await?;
         let custom_fields_by_type = self.client.fetch_custom_fields().await?;
         let mut resolved = resolved_ids_identity(state);
+        // netbox ids are integers, so a ref to an object state binds to a string is refused
+        resolved.retain(|id| matches!(id, BackendId::Int(_)));
 
         for op in ops {
             if let Op::Create { uid, type_name, .. } = op {
@@ -2924,16 +2926,6 @@ mod test_normalization {
         let mut mappings = StateMappings::default();
         mappings.insert(type_name, BackendId::Int(id), uid);
         mappings
-    }
-
-    #[test]
-    fn a_ref_to_an_object_bound_to_a_string_id_goes_out_as_that_string() {
-        let mut resolved = ResolvedIds::default();
-        resolved.insert("dcim.site", Uid::from_u128(1), "x".to_string().into());
-        let target = "dcim.site".to_string();
-        let value = json!(Uid::from_u128(1).to_string());
-        let sent = resolve_value_for_type(&FieldType::Ref { target }, value, &resolved);
-        assert_eq!(sent.unwrap(), json!("x"));
     }
 
     #[test]

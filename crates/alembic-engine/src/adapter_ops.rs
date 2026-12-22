@@ -317,6 +317,13 @@ impl ResolvedIds {
             .get_mut(type_name)
             .and_then(|ids| ids.remove(uid))
     }
+
+    /// drop every binding whose id `keep` turns down.
+    pub fn retain(&mut self, keep: impl Fn(&BackendId) -> bool) {
+        for ids in self.by_type.values_mut() {
+            ids.retain(|_, id| keep(id));
+        }
+    }
 }
 
 /// comma-joined uids the ref fields of `ops` point at that `resolved` does not

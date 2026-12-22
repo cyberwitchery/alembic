@@ -199,6 +199,8 @@ impl Emitter for NautobotAdapter {
         let registry: ObjectTypeRegistry = self.client.fetch_object_types().await?;
         let custom_fields_by_type = self.client.fetch_custom_fields().await?;
         let mut resolved = resolved_ids_identity(state);
+        // nautobot ids are uuids, so a ref to an object state binds to an integer is refused
+        resolved.retain(|id| matches!(id, BackendId::String(_)));
 
         for op in ops {
             if let Op::Create { uid, type_name, .. } = op {
@@ -1649,16 +1651,6 @@ mod tests {
 
         let body = build_request_body(&type_schema, &attrs, &resolved, &BTreeSet::new()).unwrap();
         assert_eq!(body.get("site").unwrap(), &json!("site-uuid"));
-    }
-
-    #[test]
-    fn a_ref_to_an_object_bound_to_an_integer_id_goes_out_as_that_number() {
-        let mut resolved = ResolvedIds::default();
-        resolved.insert("dcim.site", Uid::from_u128(1), 5.into());
-        let target = "dcim.site".to_string();
-        let value = json!(Uid::from_u128(1).to_string());
-        let sent = resolve_value_for_type(&FieldType::Ref { target }, value, &resolved);
-        assert_eq!(sent.unwrap(), json!(5));
     }
 
     #[test]

@@ -1699,6 +1699,47 @@ mod tests {
         requests.iter().for_each(|request| request.assert_calls(1));
     }
 
+    /// `site_name_schema` with a ref from one site to another.
+    fn site_parent_schema() -> alembic_core::Schema {
+        let mut schema = site_name_schema();
+        let fields = &mut schema.types.get_mut("dcim.site").unwrap().fields;
+        let mut parent = fields["slug"].clone();
+        parent.required = false;
+        parent.r#type = alembic_core::FieldType::Ref {
+            target: "dcim.site".to_string(),
+        };
+        fields.insert("parent".to_string(), parent);
+        schema
+    }
+
+    fn site_create_under(n: u128, parent: u128) -> Op {
+        let mut op = site_create(n);
+        if let Op::Create { desired, .. } = &mut op {
+            let parent = json!(uid(parent).to_string());
+            desired.attrs.insert("parent".to_string(), parent);
+        }
+        op
+    }
+
+    #[tokio::test]
+    async fn a_ref_to_an_object_state_binds_to_a_string_id_is_refused() {
+        let server = MockServer::start();
+        let mut state = StateStore::new(None, StateData::default());
+        state.set_backend_id(TypeName::new("dcim.site"), uid(1), "5".to_string().into());
+        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
+        mock_site_type(&server);
+
+        let err = adapter
+            .write(&site_parent_schema(), &[site_create_under(2, 1)], &state)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!("unresolved references: {}", uid(1))
+        );
+    }
+
     #[tokio::test]
     async fn apply_tolerates_already_deleted_404() {
         // re-issued deletes must tolerate an already-gone object (404) as a no-op.

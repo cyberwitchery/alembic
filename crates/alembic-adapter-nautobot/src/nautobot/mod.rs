@@ -1651,6 +1651,47 @@ mod tests {
         }
     }
 
+    /// `site_schema` with a ref from one site to another.
+    fn site_parent_schema() -> Schema {
+        let mut schema = site_schema();
+        let target = "dcim.site".to_string();
+        let fields = &mut schema.types.get_mut("dcim.site").unwrap().fields;
+        fields.insert("parent".to_string(), field(FieldType::Ref { target }));
+        schema
+    }
+
+    fn site_create(n: u128, desired: serde_json::Value) -> Op {
+        let type_name = TypeName::new("dcim.site");
+        let key = key("name", desired["name"].clone());
+        Op::Create {
+            uid: uid(n),
+            type_name: type_name.clone(),
+            desired: Object::new(uid(n), type_name, key, attrs(desired)).unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ref_to_an_object_state_binds_to_an_integer_id_is_refused() {
+        let server = MockServer::start();
+        let dir = tempdir().unwrap();
+        mock_content_types(&server);
+        mock_empty_custom_fields(&server);
+        let mut state = state(dir.path());
+        state.set_backend_id(TypeName::new("dcim.site"), uid(1), BackendId::Int(5));
+
+        let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
+        let ops = [site_create(2, json!({ "name": "s2", "parent": uid(1) }))];
+        let err = adapter
+            .write(&site_parent_schema(), &ops, &state)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!("unresolved references: {}", uid(1))
+        );
+    }
+
     #[tokio::test]
     async fn a_resumed_apply_updates_the_object_the_earlier_run_created() {
         // the create of a deferred-ref pair is journaled as done and the update is
