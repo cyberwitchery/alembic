@@ -67,10 +67,10 @@ endpoint rename; without one, a moved endpoint reads as a different backend.
   of them, so the rename stability above survives until the inventory claims a uid. each such
   backend id is logged when the file loads. only `plan -o` persists the repair; `--report` and
   `--dry-run` save nothing, so the file comes back doubled and logs again.
-- when no mapping answers for a declared object, `plan` adopts the observed
-  backend object matching its key (canonical JSON form). adoption writes
-  identity memory, so every adoption and every superseded binding is reported;
-  `--no-adopt` disables key adoption.
+- when no mapping answers for a declared object, or the backend id it names is
+  gone, `plan` adopts the observed backend object matching its key (canonical
+  JSON form). adoption writes identity memory, so every adoption and every
+  superseded binding is reported; `--no-adopt` disables key adoption.
 - updated after apply based on adapter results.
 - deleting the file forgets identity: the next plan re-adopts by key (and
   says so), but objects whose keys changed in the meantime come back as

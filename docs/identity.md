@@ -89,10 +89,12 @@ one-shot audits and reproducible snapshots, not as the normal mode.
 ## adoption and supersession
 
 when no state mapping answers for a declared object, `plan` adopts the backend
-object sharing its key: it binds the declared uid to that backend row. adoption
-writes identity memory that later authorizes updates and deletes, so it is
-never silent: every run reports `adopted N existing object(s) by key` with the
-bindings, and a binding that displaces another uid is reported as superseded.
+object sharing its key: it binds the declared uid to that backend row. a mapping
+to a backend id that is gone does not answer, so an object deleted and recreated
+on the backend is adopted under its new id. adoption writes identity memory that
+later authorizes updates and deletes, so it is never silent: every run reports
+`adopted N existing object(s) by key` with the bindings, and a binding that
+displaces another uid is reported as superseded.
 `plan --no-adopt` disables key adoption for first contact with a populated
 backend: state-known objects still match, everything else plans as a create.
 it conflicts with `--allow-delete`: refusing to identify a backend object by

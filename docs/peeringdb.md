@@ -48,8 +48,8 @@ require a full read:
 
 - `import`
 - `plan` with `--allow-delete`
-- `plan` while a declared object is not yet bound in state, unless
-  `--no-adopt` is set
+- `plan` while a declared object is not yet bound in state, or is
+  bound to an id peeringdb no longer returns, unless `--no-adopt` is set
 
 beware that a full netixlan read is around 90k rows.
 

@@ -16,6 +16,19 @@ fn every_declared_object_is_bound(inventory: &Inventory, state: &StateStore) -> 
     })
 }
 
+/// whether the observation holds every declared object under the id state binds.
+fn every_declared_object_was_read(
+    inventory: &Inventory,
+    state: &StateStore,
+    observed: &ObservedState,
+) -> bool {
+    inventory.objects.iter().all(|object| {
+        state
+            .backend_id(object.type_name.clone(), object.uid)
+            .is_some_and(|id| observed.by_backend_id(&object.type_name, &id).is_some())
+    })
+}
+
 pub(crate) async fn observe(
     adapter: &(dyn Observer + '_),
     inventory: &Inventory,
@@ -50,13 +63,22 @@ pub(crate) async fn observe_validated(
     // declared object is unbound. Otherwise only bound objects affect the plan.
     let bound_is_enough =
         !detect_deletes && (!adopt_by_key || every_declared_object_is_bound(inventory, state));
-    let observed = if bound_is_enough {
+    let mut observed = if bound_is_enough {
         adapter
             .read_bound(&inventory.schema, &types_vec, state)
             .await?
     } else {
         adapter.read(&inventory.schema, &types_vec, state).await?
     };
+    // an id that is gone may be an object recreated under another, which only the
+    // full listing shows. before the guard: a ref to that object can still be a
+    // backend id in the bound read.
+    if bound_is_enough
+        && adopt_by_key
+        && !every_declared_object_was_read(inventory, state, &observed)
+    {
+        observed = adapter.read(&inventory.schema, &types_vec, state).await?;
+    }
     guard_observation(&observed, &inventory.schema)?;
 
     // refs to an object unbound at read time carry the uid its key derives.
@@ -64,7 +86,6 @@ pub(crate) async fn observe_validated(
     // while that re-keys objects: a ref-keyed child only matches its declared key
     // once its parent's ref does.
     let read_uids = crate::refs::read_uids(&observed, state);
-    let mut observed = observed;
     let mut bootstrap =
         crate::bootstrap_state_from_observed(state, &inventory.objects, &observed, adopt_by_key)?;
     loop {
