@@ -1,0 +1,1 @@
+- **breaking** plan: a changed key on an object state binds plans as an update of the key field; before, a change to the key alone planned nothing
