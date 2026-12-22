@@ -279,6 +279,17 @@ holds it. it journals and retries, and leaves the backend ids, the refs and the
 deletes to the adapter: run the deletes after it, and `finish` the journal it
 returns once they are through.
 
+### reads in uid space
+
+ops name objects by uid, while a read names them by backend id. an adapter that
+writes its backend whole, such as one file, has to lay the ops over what it read,
+and `alembic_adapter_sdk::lift` brings that read into uid space by the rule `plan`
+uses:
+
+```rust
+let current = lift(&observed, &state.by_backend_id())?.nodes;
+```
+
 ### errors
 
 `type Error` is whatever the adapter's methods fail with, and any `Display` type

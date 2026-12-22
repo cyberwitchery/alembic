@@ -121,17 +121,15 @@ impl Drop for LockFile {
 impl StateStore {
     /// create a new state store with an optional backend.
     pub fn new(backend: Option<Arc<Mutex<dyn StateBackend>>>, data: StateData) -> Self {
-        let mut store = Self {
+        Self {
             backend,
+            by_backend_id: data.by_backend_id(),
             data,
             backend_identity: None,
-            by_backend_id: BTreeMap::new(),
             journal_storage: JournalStorageLocation::None,
             adopt_by_key: true,
             lock: None,
-        };
-        store.reindex();
-        store
+        }
     }
 
     /// set the directory used to persist apply journals for resumable applies.
@@ -234,7 +232,7 @@ impl StateStore {
                 mappings: file.mappings,
             };
             self.backend_identity = file.backend;
-            self.reindex();
+            self.by_backend_id = self.data.by_backend_id();
         }
         Ok(())
     }
@@ -342,34 +340,6 @@ impl StateStore {
                     // lookup; repointing it would walk the type on every delete.
                     if index.get(&backend_id) == Some(&uid) {
                         index.remove(&backend_id);
-                    }
-                }
-            }
-        }
-    }
-
-    // rebuild the inverse index. a backend id a file maps to several uids answers
-    // to the first in uid order until the desired set claims one, which is the
-    // only place there is anything to choose by. the forward map is left whole:
-    // it is what a rename is matched through, and dropping a uid there costs the
-    // object that stability for good.
-    fn reindex(&mut self) {
-        self.by_backend_id.clear();
-        for (type_name, type_map) in &self.data.mappings {
-            let index: &mut BTreeMap<BackendId, Uid> =
-                self.by_backend_id.entry(type_name.clone()).or_default();
-            for (uid, backend_id) in type_map {
-                match index.get(backend_id) {
-                    Some(kept) => tracing::warn!(
-                        "state: {} backend id {} answers to both {} and {}; using {} until the inventory claims one",
-                        type_name.as_str(),
-                        backend_id,
-                        kept,
-                        uid,
-                        kept
-                    ),
-                    None => {
-                        index.insert(backend_id.clone(), *uid);
                     }
                 }
             }

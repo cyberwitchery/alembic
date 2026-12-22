@@ -6,7 +6,7 @@ use alembic_core::{Key, Node, Observed, Schema, TypeName, Uid};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// full plan document. reading one holds its ops to its schema.
@@ -203,22 +203,23 @@ impl Plan {
 #[derive(Debug, Default, Clone)]
 pub struct Observation {
     objects: Vec<Observed>,
-    by_backend_id: BTreeMap<(TypeName, BackendId), usize>,
+    backend_ids: BTreeSet<(TypeName, BackendId)>,
 }
 
 impl Observation {
     /// insert an object a read returned. refuses a duplicate backend id.
     pub fn insert(&mut self, object: Observed) -> Result<()> {
         if let Some(id) = &object.backend_id {
-            let slot = (object.ty.name.clone(), id.clone());
-            if self.by_backend_id.contains_key(&slot) {
+            if !self
+                .backend_ids
+                .insert((object.ty.name.clone(), id.clone()))
+            {
                 return Err(anyhow!(
                     "the read returned backend id {} twice for type {}",
                     id,
                     object.ty.name
                 ));
             }
-            self.by_backend_id.insert(slot, self.objects.len());
         }
         self.objects.push(object);
         Ok(())
@@ -274,13 +275,6 @@ impl Observation {
 
     pub fn is_empty(&self) -> bool {
         self.objects.is_empty()
-    }
-
-    /// where the object a backend id names sits in [`Observation::objects`].
-    pub(crate) fn index_of(&self, type_name: &TypeName, id: &BackendId) -> Option<usize> {
-        self.by_backend_id
-            .get(&(type_name.clone(), id.clone()))
-            .copied()
     }
 }
 
