@@ -1,0 +1,1 @@
+- **breaking** `alembic-engine`: `apply_non_delete_journaled` is gone; implement `ApplyDriver` and apply through `apply_journaled`, which runs the deletes and finishes the journal too (#550)
