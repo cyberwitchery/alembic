@@ -195,7 +195,7 @@ impl<D: ApplyDriver> RetryApplyDriver for AdoptionGate<'_, D> {
 mod tests {
     use super::*;
     use alembic_adapter_sdk::apply_retry::{
-        describe_missing_refs, is_missing_ref_error, RetryApplyError,
+        apply_non_delete_with_retries, describe_missing_refs, is_missing_ref_error, RetryApplyError,
     };
     use alembic_adapter_sdk::journal::Journal;
     use alembic_adapter_sdk::{AdapterApplyError, AppliedOp, ApplyReport, BackendId, StateData};
@@ -603,6 +603,44 @@ mod tests {
     }
 
     #[test]
+    fn a_run_against_another_instance_does_not_resume_from_this_ones_journal() {
+        let _guard = journal_guard();
+        let (site, device) = (Uid::from_u128(1), Uid::from_u128(2));
+        let ops = vec![create_op(site), create_op(device)];
+        let dir = tempdir().unwrap();
+        let state_for = |instance: &str| {
+            let mut state = crate::StateStore::new(None, StateData::default())
+                .with_journal_dir(dir.path().to_path_buf());
+            state
+                .ensure_backend(&crate::BackendIdentity::new("test", instance))
+                .unwrap();
+            state
+        };
+
+        let mut first = RefDriver::new(Some(device));
+        block_on(run_journaled_apply(
+            &state_for("https://a.example"),
+            &ops,
+            &mut first,
+        ))
+        .expect_err("should fail on the device");
+
+        let mut second = RefDriver::new(None);
+        let report = block_on(run_journaled_apply(
+            &state_for("https://b.example"),
+            &ops,
+            &mut second,
+        ))
+        .unwrap();
+        assert_eq!(
+            second.calls,
+            [format!("apply {site}"), format!("apply {device}")],
+            "the other instance has neither object yet"
+        );
+        assert_eq!(report.previously_applied_count, None);
+    }
+
+    #[test]
     fn a_failed_create_says_so_in_its_error_and_not_in_the_log() {
         let _guard = journal_guard();
         let (site, device) = (Uid::from_u128(1), Uid::from_u128(2));
@@ -642,6 +680,30 @@ mod tests {
             assert!(!err.to_string().contains("apply stopped"), "got: {err:#}");
             assert!(!logged.contains("apply stopped"), "got: {logged}");
         }
+    }
+
+    #[test]
+    fn a_successful_apply_says_nothing_about_the_journal() {
+        let _guard = journal_guard();
+        // a caller driving the sdk's loop with its own journal finishes a borrowed one.
+        let ops = vec![create_op(Uid::from_u128(1))];
+        let dir = tempdir().unwrap();
+
+        let logged = crate::test_log::capture(|| {
+            let mut driver = RefDriver::new(None);
+            let mut journal =
+                block_on(Journal::load_or_create_with_file(dir.path(), "clean", &ops)).unwrap();
+            let (_, journal) = block_on(apply_non_delete_with_retries(
+                &ops,
+                Some(&mut journal),
+                &mut driver,
+            ))
+            .unwrap();
+            block_on(journal.finish()).unwrap();
+        })
+        .1;
+
+        assert!(!logged.contains("apply stopped"), "got: {logged}");
     }
 
     #[test]
