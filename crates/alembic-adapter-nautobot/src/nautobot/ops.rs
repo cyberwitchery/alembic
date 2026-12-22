@@ -4,17 +4,17 @@ use super::mapping::{
     validation_regex_for_schema, ExistingCustomField,
 };
 use super::registry::ObjectTypeRegistry;
-use super::state::{resolved_from_state, state_mappings};
 use super::NautobotAdapter;
 use alembic_adapter_sdk::apply_retry::{is_missing_ref_error, RetryApplyDriver};
-use alembic_adapter_sdk::{AppliedOp, ApplyReport, BackendId, Op, ProvisionReport};
+use alembic_adapter_sdk::{AppliedOp, ApplyReport, BackendId, Op, ProvisionReport, StateMappings};
 use alembic_core::{
     key_string, FieldSchema, FieldType, JsonMap, Key, Schema, TypeName, TypeSchema, Uid,
 };
 use alembic_engine::{
     apply_journaled, build_key_from_schema, describe_missing_refs, query_filters_from_key,
-    resolve_nested_ref_uid, resolve_ref_keyed_identity, Adapter, ApplyDriver, Emitter,
-    ObservedState, Observer, RawNode, ResolvedIds,
+    resolve_nested_ref_uid, resolve_ref_keyed_identity, resolved_ids_identity,
+    state_mappings_from_state, Adapter, ApplyDriver, Emitter, ObservedState, Observer, RawNode,
+    ResolvedIds,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -78,7 +78,7 @@ impl NautobotAdapter {
         bound_only: bool,
     ) -> Result<ObservedState> {
         let registry: ObjectTypeRegistry = self.client.fetch_object_types().await?;
-        let mut mappings = state_mappings(state_store);
+        let mut mappings = state_mappings_from_state(state_store);
 
         let requested: BTreeSet<TypeName> = if types.is_empty() {
             // empty means every schema-declared type; skip backend types the schema omits.
@@ -198,7 +198,7 @@ impl Emitter for NautobotAdapter {
     ) -> Result<ApplyReport> {
         let registry: ObjectTypeRegistry = self.client.fetch_object_types().await?;
         let custom_fields_by_type = self.client.fetch_custom_fields().await?;
-        let mut resolved = resolved_from_state(state);
+        let mut resolved = resolved_ids_identity(state);
 
         for op in ops {
             if let Op::Create { uid, type_name, .. } = op {
@@ -218,7 +218,7 @@ impl Emitter for NautobotAdapter {
 
         struct Driver<'a> {
             adapter: &'a NautobotAdapter,
-            resolved: ResolvedIds<String>,
+            resolved: ResolvedIds<BackendId>,
             registry: &'a ObjectTypeRegistry,
             schema: &'a Schema,
             custom_fields_by_type: &'a BTreeMap<String, BTreeSet<String>>,
@@ -275,9 +275,9 @@ impl Emitter for NautobotAdapter {
         impl ApplyDriver for Driver<'_> {
             fn record_applied(&mut self, applied: &[AppliedOp]) {
                 for op in applied {
-                    if let Some(BackendId::String(id)) = &op.backend_id {
+                    if let Some(backend_id) = &op.backend_id {
                         self.resolved
-                            .insert(op.type_name.as_str(), op.uid, id.clone());
+                            .insert(op.type_name.as_str(), op.uid, backend_id.clone());
                     }
                 }
             }
@@ -303,7 +303,9 @@ impl Emitter for NautobotAdapter {
                     .ok_or_else(|| anyhow!("unsupported type {}", type_name))?;
                 let id = if let Some(BackendId::String(id)) = backend_id {
                     id.clone()
-                } else if let Some(id) = self.resolved.get(type_name.as_str(), uid) {
+                } else if let Some(BackendId::String(id)) =
+                    self.resolved.get(type_name.as_str(), uid)
+                {
                     id.clone()
                 } else {
                     let type_schema = self
@@ -622,7 +624,7 @@ impl NautobotAdapter {
     async fn apply_create(
         &self,
         op: &Op,
-        resolved: &mut ResolvedIds<String>,
+        resolved: &mut ResolvedIds<BackendId>,
         registry: &ObjectTypeRegistry,
         schema: &Schema,
         custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
@@ -655,7 +657,7 @@ impl NautobotAdapter {
                     .lookup_backend_id(type_name, &info, type_schema, &desired.key, resolved)
                     .await?
                 {
-                    resolved.insert(type_name.as_str(), uid, existing.clone());
+                    resolved.insert(type_name.as_str(), uid, BackendId::String(existing.clone()));
                     return Ok((existing, true));
                 }
                 return Err(err.into());
@@ -667,14 +669,18 @@ impl NautobotAdapter {
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("create {} returned no id", type_name))?
             .to_string();
-        resolved.insert(type_name.as_str(), uid, backend_id.clone());
+        resolved.insert(
+            type_name.as_str(),
+            uid,
+            BackendId::String(backend_id.clone()),
+        );
         Ok((backend_id, false))
     }
 
     async fn apply_update(
         &self,
         op: &Op,
-        resolved: &ResolvedIds<String>,
+        resolved: &ResolvedIds<BackendId>,
         registry: &ObjectTypeRegistry,
         schema: &Schema,
         custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
@@ -705,8 +711,8 @@ impl NautobotAdapter {
             .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
         let id = if let Some(id) = backend_id {
             id
-        } else if let Some(id) = resolved.get(type_name.as_str(), &uid).cloned() {
-            id
+        } else if let Some(BackendId::String(id)) = resolved.get(type_name.as_str(), &uid) {
+            id.clone()
         } else {
             self.lookup_backend_id(type_name, &info, type_schema, &desired.key, resolved)
                 .await
@@ -741,7 +747,7 @@ impl NautobotAdapter {
         info: &super::registry::ObjectTypeInfo,
         type_schema: &TypeSchema,
         key: &Key,
-        resolved: &ResolvedIds<String>,
+        resolved: &ResolvedIds<BackendId>,
     ) -> Result<Option<String>> {
         let query = query_from_key(type_schema, key, resolved)?;
         let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
@@ -1052,7 +1058,7 @@ fn normalize_attrs(
     type_schema: &TypeSchema,
     schema: &Schema,
     registry: &ObjectTypeRegistry,
-    mappings: &super::state::StateMappings,
+    mappings: &StateMappings,
 ) {
     let keys: Vec<String> = attrs.keys().cloned().collect();
     for key in keys {
@@ -1082,7 +1088,7 @@ fn normalize_value(
     target_hint: Option<&str>,
     schema: &Schema,
     registry: &ObjectTypeRegistry,
-    mappings: &super::state::StateMappings,
+    mappings: &StateMappings,
 ) -> Value {
     match value {
         Value::Array(items) => Value::Array(
@@ -1121,7 +1127,9 @@ fn normalize_value(
             Value::Object(normalized)
         }
         // a bare id: the id half of a generic fk (`termination_a_id`) is not a brief
-        Value::String(id) => match target_hint.and_then(|target| mappings.uid_for(target, &id)) {
+        Value::String(id) => match target_hint
+            .and_then(|target| mappings.uid_for(target, &BackendId::String(id.clone())))
+        {
             Some(uid) => Value::String(uid.to_string()),
             None => Value::String(id),
         },
@@ -1130,22 +1138,19 @@ fn normalize_value(
 }
 
 /// resolve a nested reference brief to its canonical uid, binding nautobot's
-/// uuid-string id-space to the shared engine resolver.
+/// endpoints to the shared engine resolver.
 fn resolve_ref_uid(
     map: &Map<String, Value>,
     target_hint: Option<&str>,
     schema: &Schema,
     registry: &ObjectTypeRegistry,
-    mappings: &super::state::StateMappings,
+    mappings: &StateMappings,
 ) -> Option<Uid> {
     resolve_nested_ref_uid(
         map,
         target_hint,
         schema,
-        |type_name, backend_id| match backend_id {
-            BackendId::String(id) => mappings.uid_for(type_name, id),
-            BackendId::Int(_) => None,
-        },
+        |type_name, backend_id| mappings.uid_for(type_name, backend_id),
         |url| registry.type_name_for_endpoint(url).map(str::to_string),
     )
 }
@@ -1153,7 +1158,7 @@ fn resolve_ref_uid(
 fn build_request_body(
     type_schema: &TypeSchema,
     attrs: &JsonMap,
-    resolved: &ResolvedIds<String>,
+    resolved: &ResolvedIds<BackendId>,
     custom_fields: &BTreeSet<String>,
 ) -> Result<Value> {
     let mut body = Map::new();
@@ -1195,17 +1200,18 @@ fn build_request_body(
 fn resolve_value_for_type(
     field_type: &alembic_core::FieldType,
     value: Value,
-    resolved: &ResolvedIds<String>,
+    resolved: &ResolvedIds<BackendId>,
 ) -> Result<Value> {
-    alembic_engine::resolve_value_for_type(field_type, value, resolved, |id| {
-        Value::String(id.clone())
+    alembic_engine::resolve_value_for_type(field_type, value, resolved, |id| match id {
+        BackendId::Int(n) => Value::Number((*n).into()),
+        BackendId::String(s) => Value::String(s.clone()),
     })
 }
 
 fn query_from_key(
     type_schema: &TypeSchema,
     key: &Key,
-    resolved: &ResolvedIds<String>,
+    resolved: &ResolvedIds<BackendId>,
 ) -> Result<QueryBuilder> {
     let mut query = QueryBuilder::new();
     for (field, value) in query_filters_from_key(type_schema, key, resolved)? {
@@ -1368,7 +1374,7 @@ mod tests {
     #[test]
     fn test_normalize_value_nautobot() {
         let registry = ObjectTypeRegistry::default();
-        let mappings = super::super::state::StateMappings::default();
+        let mappings = StateMappings::default();
         let schema = Schema {
             types: BTreeMap::new(),
         };
@@ -1397,13 +1403,11 @@ mod tests {
         // nested brief; declared as a ref it must resolve like any other ref.
         let registry = ObjectTypeRegistry::default();
         let interface = Uid::from_u128(11);
-        let mut mappings = super::super::state::StateMappings::default();
-        mappings.by_type.insert(
-            "dcim.interface".to_string(),
-            BTreeMap::from([(
-                "3240a061-1422-4d1c-a78b-f78db1d1cfd8".to_string(),
-                interface,
-            )]),
+        let mut mappings = StateMappings::default();
+        mappings.insert(
+            "dcim.interface",
+            BackendId::String("3240a061-1422-4d1c-a78b-f78db1d1cfd8".to_string()),
+            interface,
         );
         let ref_field = FieldSchema {
             r#type: FieldType::Ref {
@@ -1450,7 +1454,7 @@ mod tests {
     #[test]
     fn test_uid_from_key_fields_resolves_ref_key() {
         let registry = ObjectTypeRegistry::default();
-        let mappings = super::super::state::StateMappings::default();
+        let mappings = StateMappings::default();
 
         // dcim.device is keyed by `name`; dcim.interface is keyed by both
         // `device` (a ref to dcim.device) and `name`.
@@ -1552,7 +1556,7 @@ mod tests {
         // which `test_uid_from_key_fields_resolves_ref_key` bypasses by passing the
         // hint directly.
         let registry = ObjectTypeRegistry::default();
-        let mappings = super::super::state::StateMappings::default();
+        let mappings = StateMappings::default();
 
         // target: dcim.device, keyed by `name`.
         let mut device_schema = TypeSchema {
@@ -1637,7 +1641,11 @@ mod tests {
         attrs.insert("site".to_string(), json!(site_uid.to_string()));
 
         let mut resolved = ResolvedIds::default();
-        resolved.insert("dcim.site", site_uid, "site-uuid".to_string());
+        resolved.insert(
+            "dcim.site",
+            site_uid,
+            BackendId::String("site-uuid".to_string()),
+        );
 
         let body = build_request_body(&type_schema, &attrs, &resolved, &BTreeSet::new()).unwrap();
         assert_eq!(body.get("site").unwrap(), &json!("site-uuid"));
@@ -1717,7 +1725,7 @@ mod tests {
     #[test]
     fn test_interface_type_round_trips_literally() {
         let registry = ObjectTypeRegistry::default();
-        let mappings = super::super::state::StateMappings::default();
+        let mappings = StateMappings::default();
         let mut fields = BTreeMap::new();
         fields.insert(
             "type".to_string(),
@@ -1796,7 +1804,11 @@ mod tests {
         let key = Key::from(key_map);
 
         let mut resolved = ResolvedIds::default();
-        resolved.insert("dcim.site", site_uid, "site-uuid".to_string());
+        resolved.insert(
+            "dcim.site",
+            site_uid,
+            BackendId::String("site-uuid".to_string()),
+        );
 
         let query = query_from_key(&type_schema, &key, &resolved).unwrap();
         let json = serde_json::to_value(&query).unwrap();
@@ -1809,7 +1821,7 @@ mod tests {
     #[test]
     fn test_normalize_value_complex() {
         let registry = ObjectTypeRegistry::default();
-        let mappings = super::super::state::StateMappings::default();
+        let mappings = StateMappings::default();
         let schema = Schema {
             types: BTreeMap::new(),
         };

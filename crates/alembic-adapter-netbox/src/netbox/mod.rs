@@ -4,7 +4,6 @@ mod client;
 mod mapping;
 mod ops;
 mod registry;
-mod state;
 
 use anyhow::Result;
 

@@ -7,19 +7,19 @@ use super::mapping::{
     tags_from_value, validation_regex_for_schema, ExistingCustomField,
 };
 use super::registry::ObjectTypeRegistry;
-use super::state::{resolved_from_state, state_mappings};
 use super::NetBoxAdapter;
 use alembic_adapter_sdk::apply_retry::{is_missing_ref_error, RetryApplyDriver};
 use alembic_adapter_sdk::{
-    AdapterApplyError, AppliedOp, ApplyReport, BackendId, Op, ProvisionReport,
+    AdapterApplyError, AppliedOp, ApplyReport, BackendId, Op, ProvisionReport, StateMappings,
 };
 use alembic_core::{
     key_string, FieldSchema, FieldType, JsonMap, Key, Schema, TypeName, TypeSchema, Uid,
 };
 use alembic_engine::{
     apply_journaled, build_key_from_schema, collect_tag_names, describe_missing_refs,
-    query_filters_from_key, resolve_nested_ref_uid, resolve_ref_keyed_identity, Adapter,
-    ApplyDriver, Emitter, ObservedState, Observer, RawNode, ResolvedIds,
+    query_filters_from_key, resolve_nested_ref_uid, resolve_ref_keyed_identity,
+    resolved_ids_identity, state_mappings_from_state, Adapter, ApplyDriver, Emitter, ObservedState,
+    Observer, RawNode, ResolvedIds,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -160,7 +160,7 @@ impl NetBoxAdapter {
         bound_only: bool,
     ) -> Result<ObservedState> {
         let registry: ObjectTypeRegistry = build_registry_for_schema(self, schema).await?;
-        let mut mappings = state_mappings(state_store);
+        let mut mappings = state_mappings_from_state(state_store);
 
         let requested: BTreeSet<TypeName> = if types.is_empty() {
             // empty means every schema-declared type; skip backend types the schema omits.
@@ -260,7 +260,7 @@ impl Emitter for NetBoxAdapter {
     ) -> Result<ApplyReport> {
         let registry: ObjectTypeRegistry = build_registry_for_schema(self, schema).await?;
         let custom_fields_by_type = self.client.fetch_custom_fields().await?;
-        let mut resolved = resolved_from_state(state);
+        let mut resolved = resolved_ids_identity(state);
 
         for op in ops {
             if let Op::Create { uid, type_name, .. } = op {
@@ -283,7 +283,7 @@ impl Emitter for NetBoxAdapter {
 
         struct Driver<'a> {
             adapter: &'a NetBoxAdapter,
-            resolved: &'a mut ResolvedIds<u64>,
+            resolved: ResolvedIds<BackendId>,
             registry: &'a ObjectTypeRegistry,
             schema: &'a Schema,
             custom_fields_by_type: &'a BTreeMap<String, BTreeSet<String>>,
@@ -299,7 +299,7 @@ impl Emitter for NetBoxAdapter {
                         .adapter
                         .apply_create(
                             op,
-                            self.resolved,
+                            &mut self.resolved,
                             self.registry,
                             self.schema,
                             self.custom_fields_by_type,
@@ -315,7 +315,7 @@ impl Emitter for NetBoxAdapter {
                         .adapter
                         .apply_update(
                             op,
-                            self.resolved,
+                            &self.resolved,
                             self.registry,
                             self.schema,
                             self.custom_fields_by_type,
@@ -345,7 +345,7 @@ impl Emitter for NetBoxAdapter {
                         self.adapter
                             .apply_create_batch(
                                 ops,
-                                self.resolved,
+                                &mut self.resolved,
                                 self.registry,
                                 self.schema,
                                 self.custom_fields_by_type,
@@ -356,7 +356,7 @@ impl Emitter for NetBoxAdapter {
                         self.adapter
                             .apply_update_batch(
                                 ops,
-                                self.resolved,
+                                &self.resolved,
                                 self.registry,
                                 self.schema,
                                 self.custom_fields_by_type,
@@ -382,19 +382,20 @@ impl Emitter for NetBoxAdapter {
         impl ApplyDriver for Driver<'_> {
             fn record_applied(&mut self, applied: &[AppliedOp]) {
                 for op in applied {
-                    if let Some(BackendId::Int(id)) = &op.backend_id {
-                        self.resolved.insert(op.type_name.as_str(), op.uid, *id);
+                    if let Some(backend_id) = &op.backend_id {
+                        self.resolved
+                            .insert(op.type_name.as_str(), op.uid, backend_id.clone());
                     }
                 }
             }
 
             fn missing_refs(&self, pending: &[Op]) -> String {
-                describe_missing_refs(pending, self.schema, self.resolved)
+                describe_missing_refs(pending, self.schema, &self.resolved)
             }
 
             async fn apply_delete(&mut self, op: &Op) -> Result<AppliedOp> {
                 self.adapter
-                    .apply_delete(op, self.registry, self.schema, self.resolved)
+                    .apply_delete(op, self.registry, self.schema, &self.resolved)
                     .await?;
                 Ok(deleted(op))
             }
@@ -406,7 +407,7 @@ impl Emitter for NetBoxAdapter {
             // netbox applies a bulk delete all or nothing
             async fn apply_delete_batch(&mut self, ops: &[Op]) -> Result<Vec<AppliedOp>> {
                 self.adapter
-                    .delete_batch(ops, self.registry, self.resolved)
+                    .delete_batch(ops, self.registry, &self.resolved)
                     .await?;
                 Ok(ops.iter().map(deleted).collect())
             }
@@ -414,7 +415,7 @@ impl Emitter for NetBoxAdapter {
 
         let mut driver = Driver {
             adapter: self,
-            resolved: &mut resolved,
+            resolved,
             registry: &registry,
             schema,
             custom_fields_by_type: &custom_fields_by_type,
@@ -695,7 +696,7 @@ fn decode_generic_fks(
     type_name: &TypeName,
     schema: &Schema,
     registry: &ObjectTypeRegistry,
-    mappings: &super::state::StateMappings,
+    mappings: &StateMappings,
 ) {
     let content_type = content_type_of(registry, type_name.as_str());
     for (_, field, encoding) in netbox::GENERIC_FK_FIELDS
@@ -746,14 +747,16 @@ fn resolve_generic_uid(
     content_type: &str,
     id: &Value,
     registry: &ObjectTypeRegistry,
-    mappings: &super::state::StateMappings,
+    mappings: &StateMappings,
 ) -> Option<String> {
     let id = as_u64(id)?;
     let type_name = registry
         .info_for(&TypeName::new(content_type))
         .map(|info| info.type_name.as_str().to_string())
         .unwrap_or_else(|| content_type.to_string());
-    mappings.uid_for(&type_name, id).map(|uid| uid.to_string())
+    mappings
+        .uid_for(&type_name, &BackendId::Int(id))
+        .map(|uid| uid.to_string())
 }
 
 /// resolves a nested generic FK payload (`{ object_type, object_id, object }`)
@@ -764,7 +767,7 @@ fn decode_nested_generic_ref(
     value: &Value,
     schema: &Schema,
     registry: &ObjectTypeRegistry,
-    mappings: &super::state::StateMappings,
+    mappings: &StateMappings,
 ) -> Option<String> {
     let content_type = value.get("object_type")?.as_str()?;
     let type_name = registry
@@ -783,7 +786,7 @@ impl NetBoxAdapter {
     async fn apply_create(
         &self,
         op: &Op,
-        resolved: &mut ResolvedIds<u64>,
+        resolved: &mut ResolvedIds<BackendId>,
         registry: &ObjectTypeRegistry,
         schema: &Schema,
         custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
@@ -806,7 +809,7 @@ impl NetBoxAdapter {
                     .lookup_backend_id(type_name, &info, &type_schema, &desired.key, resolved)
                     .await?
                 {
-                    resolved.insert(type_name.as_str(), uid, existing);
+                    resolved.insert(type_name.as_str(), uid, BackendId::Int(existing));
                     return Ok((existing, true));
                 }
                 return Err(err.into());
@@ -817,14 +820,14 @@ impl NetBoxAdapter {
             .get("id")
             .and_then(Value::as_u64)
             .ok_or_else(|| anyhow!("create {} returned no id", type_name))?;
-        resolved.insert(type_name.as_str(), uid, backend_id);
+        resolved.insert(type_name.as_str(), uid, BackendId::Int(backend_id));
         Ok((backend_id, false))
     }
 
     async fn apply_update(
         &self,
         op: &Op,
-        resolved: &ResolvedIds<u64>,
+        resolved: &ResolvedIds<BackendId>,
         registry: &ObjectTypeRegistry,
         schema: &Schema,
         custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
@@ -850,8 +853,8 @@ impl NetBoxAdapter {
             write_body(op, resolved, registry, schema, custom_fields_by_type)?;
         let id = if let Some(id) = backend_id {
             id
-        } else if let Some(id) = resolved.get(type_name.as_str(), &uid).copied() {
-            id
+        } else if let Some(BackendId::Int(id)) = resolved.get(type_name.as_str(), &uid) {
+            *id
         } else {
             self.lookup_backend_id(type_name, &info, &type_schema, &desired.key, resolved)
                 .await
@@ -876,7 +879,7 @@ impl NetBoxAdapter {
         &self,
         ops: &[Op],
         registry: &ObjectTypeRegistry,
-        resolved: &ResolvedIds<u64>,
+        resolved: &ResolvedIds<BackendId>,
     ) -> Result<()> {
         let ids = ops
             .iter()
@@ -887,7 +890,10 @@ impl NetBoxAdapter {
                         ..
                     } => Some(*id),
                     Op::Delete { uid, type_name, .. } => {
-                        resolved.get(type_name.as_str(), uid).copied()
+                        match resolved.get(type_name.as_str(), uid) {
+                            Some(BackendId::Int(id)) => Some(*id),
+                            _ => None,
+                        }
                     }
                     _ => None,
                 }
@@ -909,7 +915,7 @@ impl NetBoxAdapter {
         op: &Op,
         registry: &ObjectTypeRegistry,
         schema: &Schema,
-        resolved: &ResolvedIds<u64>,
+        resolved: &ResolvedIds<BackendId>,
     ) -> Result<()> {
         let Op::Delete {
             uid,
@@ -923,8 +929,8 @@ impl NetBoxAdapter {
         };
         let id = if let Some(BackendId::Int(id)) = backend_id {
             *id
-        } else if let Some(id) = resolved.get(type_name.as_str(), uid).copied() {
-            id
+        } else if let Some(BackendId::Int(id)) = resolved.get(type_name.as_str(), uid) {
+            *id
         } else {
             let info = registry
                 .info_for(type_name)
@@ -961,7 +967,7 @@ impl NetBoxAdapter {
     async fn apply_create_batch(
         &self,
         ops: &[Op],
-        resolved: &mut ResolvedIds<u64>,
+        resolved: &mut ResolvedIds<BackendId>,
         registry: &ObjectTypeRegistry,
         schema: &Schema,
         custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
@@ -994,7 +1000,7 @@ impl NetBoxAdapter {
             })
             .collect::<Result<Vec<_>>>()?;
         for (op, id) in ops.iter().zip(&ids) {
-            resolved.insert(op.type_name().as_str(), op.uid(), *id);
+            resolved.insert(op.type_name().as_str(), op.uid(), BackendId::Int(*id));
         }
         Ok(ids)
     }
@@ -1004,7 +1010,7 @@ impl NetBoxAdapter {
     async fn apply_update_batch(
         &self,
         ops: &[Op],
-        resolved: &ResolvedIds<u64>,
+        resolved: &ResolvedIds<BackendId>,
         registry: &ObjectTypeRegistry,
         schema: &Schema,
         custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
@@ -1018,10 +1024,10 @@ impl NetBoxAdapter {
                     backend_id: Some(BackendId::Int(id)),
                     ..
                 } => *id,
-                Op::Update { uid, type_name, .. } => resolved
-                    .get(type_name.as_str(), uid)
-                    .copied()
-                    .ok_or_else(|| anyhow!("{} has no known backend id", op.type_name()))?,
+                Op::Update { uid, type_name, .. } => match resolved.get(type_name.as_str(), uid) {
+                    Some(BackendId::Int(id)) => *id,
+                    _ => return Err(anyhow!("{} has no known backend id", op.type_name())),
+                },
                 _ => return Err(anyhow!("expected update operation")),
             };
             let (info, _, mut body) =
@@ -1049,7 +1055,7 @@ impl NetBoxAdapter {
         info: &super::registry::ObjectTypeInfo,
         type_schema: &TypeSchema,
         key: &Key,
-        resolved: &ResolvedIds<u64>,
+        resolved: &ResolvedIds<BackendId>,
     ) -> Result<Option<u64>> {
         let query = query_from_key(type_schema, key, resolved)?;
         let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
@@ -1670,7 +1676,7 @@ fn normalize_attrs(
     type_schema: &TypeSchema,
     schema: &Schema,
     registry: &ObjectTypeRegistry,
-    mappings: &super::state::StateMappings,
+    mappings: &StateMappings,
 ) {
     let keys: Vec<String> = attrs.keys().cloned().collect();
     for key in keys {
@@ -1702,7 +1708,7 @@ fn normalize_value(
     target_hint: Option<&str>,
     schema: &Schema,
     registry: &ObjectTypeRegistry,
-    mappings: &super::state::StateMappings,
+    mappings: &StateMappings,
 ) -> Value {
     match value {
         Value::Array(items) => Value::Array(
@@ -1760,22 +1766,19 @@ fn as_u64(value: &Value) -> Option<u64> {
 }
 
 /// resolve a nested reference brief to its canonical uid, binding netbox's
-/// integer id-space to the shared engine resolver.
+/// endpoints to the shared engine resolver.
 fn resolve_ref_uid(
     map: &Map<String, Value>,
     target_hint: Option<&str>,
     schema: &Schema,
     registry: &ObjectTypeRegistry,
-    mappings: &super::state::StateMappings,
+    mappings: &StateMappings,
 ) -> Option<Uid> {
     resolve_nested_ref_uid(
         map,
         target_hint,
         schema,
-        |type_name, backend_id| match backend_id {
-            BackendId::Int(id) => mappings.uid_for(type_name, *id),
-            BackendId::String(_) => None,
-        },
+        |type_name, backend_id| mappings.uid_for(type_name, backend_id),
         |url| registry.type_name_for_endpoint(url).map(str::to_string),
     )
 }
@@ -1793,7 +1796,7 @@ fn deleted(op: &Op) -> AppliedOp {
 /// the type's registry entry and schema, and the request body for a create or update.
 fn write_body(
     op: &Op,
-    resolved: &ResolvedIds<u64>,
+    resolved: &ResolvedIds<BackendId>,
     registry: &ObjectTypeRegistry,
     schema: &Schema,
     custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
@@ -1834,7 +1837,7 @@ fn build_request_body(
     type_name: &TypeName,
     type_schema: &TypeSchema,
     attrs: &JsonMap,
-    resolved: &ResolvedIds<u64>,
+    resolved: &ResolvedIds<BackendId>,
     custom_fields: &BTreeSet<String>,
     features: &BTreeSet<String>,
     registry: &ObjectTypeRegistry,
@@ -1920,7 +1923,7 @@ fn encode_generic_fk(
     encoding: netbox::GenericFkEncoding,
     field_type: &FieldType,
     value: Value,
-    resolved: &ResolvedIds<u64>,
+    resolved: &ResolvedIds<BackendId>,
     registry: &ObjectTypeRegistry,
 ) -> Result<()> {
     if value.is_null() {
@@ -1977,17 +1980,18 @@ fn encode_generic_fk(
 fn resolve_value_for_type(
     field_type: &alembic_core::FieldType,
     value: Value,
-    resolved: &ResolvedIds<u64>,
+    resolved: &ResolvedIds<BackendId>,
 ) -> Result<Value> {
-    alembic_engine::resolve_value_for_type(field_type, value, resolved, |id| {
-        Value::Number((*id).into())
+    alembic_engine::resolve_value_for_type(field_type, value, resolved, |id| match id {
+        BackendId::Int(n) => Value::Number((*n).into()),
+        BackendId::String(s) => Value::String(s.clone()),
     })
 }
 
 fn query_from_key(
     type_schema: &TypeSchema,
     key: &Key,
-    resolved: &ResolvedIds<u64>,
+    resolved: &ResolvedIds<BackendId>,
 ) -> Result<QueryBuilder> {
     let mut query = QueryBuilder::new();
     for (field, value) in query_filters_from_key(type_schema, key, resolved)? {
@@ -2694,10 +2698,10 @@ mod test_normalization {
     use alembic_core::{format_regex, FieldFormat, FieldSchema};
     use serde_json::json;
 
-    fn resolved_ids(entries: &[(&str, u128, u64)]) -> ResolvedIds<u64> {
+    fn resolved_ids(entries: &[(&str, u128, u64)]) -> ResolvedIds<BackendId> {
         let mut resolved = ResolvedIds::default();
         for &(type_name, n, id) in entries {
-            resolved.insert(type_name, Uid::from_u128(n), id);
+            resolved.insert(type_name, Uid::from_u128(n), BackendId::Int(id));
         }
         resolved
     }
@@ -2705,7 +2709,7 @@ mod test_normalization {
     #[test]
     fn test_normalize_value_netbox() {
         let registry = ObjectTypeRegistry::default();
-        let mappings = super::super::state::StateMappings::default();
+        let mappings = StateMappings::default();
         let schema = Schema {
             types: BTreeMap::new(),
         };
@@ -2731,7 +2735,7 @@ mod test_normalization {
     #[test]
     fn test_interface_type_round_trips_literally() {
         let registry = ObjectTypeRegistry::default();
-        let mappings = super::super::state::StateMappings::default();
+        let mappings = StateMappings::default();
         let mut fields = BTreeMap::new();
         fields.insert(
             "type".to_string(),
@@ -2780,7 +2784,7 @@ mod test_normalization {
         // to its target's canonical uid on read, exactly like a ref-typed `.fields`
         // field. this exercises the production `normalize_attrs` hint computation.
         let registry = ObjectTypeRegistry::default();
-        let mappings = super::super::state::StateMappings::default();
+        let mappings = StateMappings::default();
 
         // target: dcim.device, keyed by `name`.
         let mut device_schema = TypeSchema {
@@ -2916,10 +2920,10 @@ mod test_normalization {
         assert!(body.get("owner").is_none());
     }
 
-    fn mappings_with(type_name: &str, id: u64, uid: Uid) -> super::super::state::StateMappings {
-        let mut by_type = BTreeMap::new();
-        by_type.insert(type_name.to_string(), BTreeMap::from([(id, uid)]));
-        super::super::state::StateMappings { by_type }
+    fn mappings_with(type_name: &str, id: u64, uid: Uid) -> StateMappings {
+        let mut mappings = StateMappings::default();
+        mappings.insert(type_name, BackendId::Int(id), uid);
+        mappings
     }
 
     #[test]
@@ -2953,7 +2957,7 @@ mod test_normalization {
         // a null generic fk clears: both split components null, the nested field
         // null, or an empty array for a nested list.
         let registry = ObjectTypeRegistry::default();
-        let resolved = ResolvedIds::<u64>::default();
+        let resolved = ResolvedIds::default();
         let ref_type = FieldType::Ref {
             target: "dcim.interface".to_string(),
         };
