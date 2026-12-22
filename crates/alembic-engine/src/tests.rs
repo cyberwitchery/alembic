@@ -23,16 +23,16 @@ async fn build_plan_adopting(
     allow_delete: bool,
     adopt_by_key: bool,
 ) -> anyhow::Result<(Plan, BootstrapReport)> {
-    let tree = crate::join(inventory)?;
+    let tree = Tree::join(inventory.clone())?;
     crate::build_plan(adapter, &tree, state, allow_delete, adopt_by_key).await
 }
 
 use crate::pipeline::guard_schema_deletes;
 use crate::planner::plan;
 use alembic_adapter_sdk::{AppliedOp, ApplyReport, BackendId, Op, ProvisionReport, StateData};
+use alembic_core::authored::{Inventory, Object};
 use alembic_core::{
-    FieldSchema, FieldType, Inventory, JsonMap, Key, Object, Observed, Schema, Type, TypeName,
-    TypeSchema, Uid, Value,
+    FieldSchema, FieldType, JsonMap, Key, Observed, Schema, Type, TypeName, TypeSchema, Uid, Value,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -84,7 +84,7 @@ fn key_str(raw: &str) -> Key {
 
 /// an object as an inventory holds it.
 fn object(uid: Uid, type_name: &str, fields: serde_json::Value) -> Object {
-    Object::new(uid, t(type_name), fields_map(fields)).unwrap()
+    Object::new(uid, t(type_name), fields_map(fields))
 }
 
 /// a declared object beside the names of its key fields, for the tests that
@@ -108,7 +108,7 @@ fn obj(uid: Uid, type_name: &str, key: &str, rest: serde_json::Value) -> Declare
         names.push(field.to_string());
     }
     Declared {
-        object: Object::new(uid, t(type_name), fields).unwrap(),
+        object: Object::new(uid, t(type_name), fields),
         key: names,
     }
 }
@@ -155,7 +155,7 @@ fn schema_for(objects: &[Declared]) -> Schema {
 
 /// the node `obj` joins to under the schema it implies.
 fn node(uid: Uid, type_name: &str, key: &str, rest: serde_json::Value) -> Node {
-    let tree = crate::join(&inv(vec![obj(uid, type_name, key, rest)])).unwrap();
+    let tree = Tree::join(inv(vec![obj(uid, type_name, key, rest)])).unwrap();
     tree.nodes()[0].clone()
 }
 
@@ -257,7 +257,7 @@ objects:
     .unwrap();
 
     let inventory = load_inventory(&base).unwrap();
-    assert_eq!(inventory.objects.len(), 2);
+    assert_eq!(inventory.nodes().len(), 2);
 }
 
 #[test]
@@ -271,7 +271,7 @@ fn load_json_inventory() {
     .unwrap();
 
     let inventory = load_inventory(&path).unwrap();
-    assert_eq!(inventory.objects.len(), 1);
+    assert_eq!(inventory.nodes().len(), 1);
 }
 
 #[test]
@@ -320,11 +320,11 @@ objects:
     .unwrap();
 
     let inventory = load_inventory(&path).unwrap();
-    let generic = &inventory.objects[0];
-    assert_eq!(generic.type_name.as_str(), "services.vpn");
+    let generic = &inventory.nodes()[0];
+    assert_eq!(generic.type_name().as_str(), "services.vpn");
     assert!(generic.fields.contains_key("pre_shared_key"));
-    let typed = &inventory.objects[1];
-    assert_eq!(typed.type_name.as_str(), "dcim.site");
+    let typed = &inventory.nodes()[1];
+    assert_eq!(typed.type_name().as_str(), "dcim.site");
 }
 #[test]
 fn load_with_imports_merges_objects() {
@@ -375,7 +375,7 @@ objects:
     .unwrap();
 
     let inventory = load_inventory(&b).unwrap();
-    assert_eq!(inventory.objects.len(), 2);
+    assert_eq!(inventory.nodes().len(), 2);
 }
 
 #[test]
@@ -433,7 +433,7 @@ objects:
     .unwrap();
 
     let inventory = load_inventory(&a).unwrap();
-    assert_eq!(inventory.objects.len(), 2);
+    assert_eq!(inventory.nodes().len(), 2);
 }
 
 #[test]
@@ -531,7 +531,7 @@ fn plans_in_stable_order() {
         ),
     ];
 
-    let tree = crate::join(&inv(objects)).unwrap();
+    let tree = Tree::join(inv(objects)).unwrap();
     let observed = ObservedState::default();
     let state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
     let plan = plan(
@@ -566,7 +566,7 @@ fn planner_matches_backend_id_by_kind() {
         "role": "leaf",
         "device_type": "leaf"
     });
-    let tree = crate::join(&inv(vec![obj(
+    let tree = Tree::join(inv(vec![obj(
         uid(82),
         "dcim.device",
         "device=leaf01",
@@ -613,7 +613,7 @@ fn planner_matches_backend_id_by_kind() {
 
 #[test]
 fn plan_write_only_is_all_creates_even_with_state() {
-    let tree = crate::join(&inv(vec![
+    let tree = Tree::join(inv(vec![
         obj(
             uid(1),
             "dcim.site",
@@ -3154,7 +3154,7 @@ fn guard_stale_plan_passes_what_was_applied_already() {
 fn guard_stale_plan_skips_a_backend_that_cannot_observe() {
     let site = obj(uid(1), "dcim.site", "slug=fra1", json!({"name": "B"}));
     let state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
-    let plan = plan_write_only(&crate::join(&inv(vec![site])).unwrap(), &state).unwrap();
+    let plan = plan_write_only(&Tree::join(inv(vec![site])).unwrap(), &state).unwrap();
     let backend = Backend::Emitter(Box::new(TestAdapter {
         observed: observed_site("C"),
         report: ApplyReport::default(),
@@ -3401,7 +3401,7 @@ fn a_no_adopt_apply_binds_nothing_from_a_report_with_an_adopted_op() {
 // --- run_plan and run_apply ---
 
 fn site_tree() -> Tree {
-    crate::join(&inv(vec![obj(
+    Tree::join(inv(vec![obj(
         uid(1),
         "dcim.site",
         "slug=fra1",

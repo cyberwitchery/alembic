@@ -11,7 +11,7 @@ the engine is responsible for loading, validating, planning, and applying change
 5) plan deterministic operations
 6) provision schema primitives on `apply --provision` (custom fields/custom objects where supported)
 7) apply operations in dependency order
-8) optionally import canonical inventory from backend state
+8) optionally import a tree from backend state, or map one tree to another, and write it as an inventory file
 
 a library caller runs the same plan as `alembic plan` with `run_plan` (the backend stamp check, then steps 3-5, plus the schema preview) and the same guarded apply as `alembic apply` with `run_apply` (the backend stamp and stale checks, then steps 6-7).
 

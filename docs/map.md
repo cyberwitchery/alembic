@@ -72,9 +72,10 @@ predicates address the same dotted namespace as templates (see vars below), so
 other. the operators are `=`, `!=`, existence `[field]`, and absence
 `[!field]`; chained predicates are ANDed.
 
-`=`/`!=` compare a field's scalar rendering, so an absent, null or non-scalar
-field matches neither; select on presence with `[field]`, true when present
-and non-null, or its complement `[!field]`.
+`=`/`!=` compare a field's scalar rendering (a float by its value, so `=3` and
+`=3.0` select the same objects), so an absent, null or non-scalar field matches
+neither; select on presence with `[field]`, true when present and non-null, or
+its complement `[!field]`.
 
 ## passthrough
 
@@ -170,7 +171,8 @@ object, with no `from` extraction step:
 - `${uid}` and `${type}`: the source object's uid and type.
 - `${fields.<field>}`: a field, key fields included, e.g. `${fields.slug}`.
   nested values are addressable by path, so a source field
-  `model: { fabric: ... }` is reachable as `${fields.model.fabric}`.
+  `model: { fabric: ... }` is reachable as `${fields.model.fabric}`. a value reads as
+  its type holds it, so a float written `3` renders `3.0`.
 
 ## templates
 

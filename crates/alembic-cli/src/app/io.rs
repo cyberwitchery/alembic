@@ -215,12 +215,12 @@ pub(super) fn write_drift_report(path: &Path, report: &DriftReport) -> Result<()
 
 pub(super) fn write_validation_report(
     path: &Path,
-    report: &alembic_core::LocatedReport,
+    report: &alembic_core::ValidationReport,
 ) -> Result<()> {
     write_output(path, "validation report", report)
 }
 
-pub(super) fn write_inventory(path: &Path, inventory: &alembic_core::Inventory) -> Result<()> {
+pub(super) fn write_inventory(path: &Path, inventory: &alembic_core::Tree) -> Result<()> {
     write_output(path, "ir", inventory)
 }
 

@@ -1,6 +1,6 @@
 use super::*;
 use alembic_adapter_sdk::StateData;
-use alembic_core::tree::{read_value, uid_from_json};
+use alembic_core::tree::read_value;
 use alembic_core::{FieldSchema, FieldType, Key, Node, Ref, Uid, Value};
 use alembic_engine::{lift, ObservedState, StateStore};
 use httpmock::prelude::*;
@@ -116,7 +116,7 @@ fn typed_fields(type_schema: Option<&TypeSchema>, fields: serde_json::Value) -> 
         .into_iter()
         .map(|(name, raw)| {
             let value = match type_schema.and_then(|schema| schema.fields.get(&name)) {
-                Some(field) => read_value(&field.r#type, &raw, &uid_from_json),
+                Some(field) => read_value(&field.r#type, &raw),
                 None => Value::Json(raw),
             };
             (name, value)
@@ -374,35 +374,27 @@ async fn test_import_resolves_bare_ref_ids_from_the_observation() {
         .await
         .unwrap();
 
-    let validation = alembic_core::validate_inventory(&report.inventory);
-    assert!(
-        validation.errors.is_empty(),
-        "imported inventory must validate: {:?}",
-        validation.errors
-    );
-
     let object_of = |type_name: &str| {
         report
-            .inventory
-            .objects
+            .nodes()
             .iter()
-            .find(|object| object.type_name.as_str() == type_name)
+            .find(|object| object.type_name().as_str() == type_name)
             .unwrap_or_else(|| panic!("no {type_name} in the imported inventory"))
     };
     assert_eq!(
         object_of("device")
             .fields
             .get("site")
-            .and_then(|v| v.as_str()),
-        Some(object_of("site").uid.to_string().as_str())
+            .and_then(|value| value.as_ref()),
+        Some(&alembic_core::Ref::new("site", object_of("site").uid))
     );
     // a ref in a key resolves the same way, before the uid it decides.
     assert_eq!(
         object_of("interface")
             .fields
             .get("device")
-            .and_then(|v| v.as_str()),
-        Some(object_of("device").uid.to_string().as_str())
+            .and_then(|value| value.as_ref()),
+        Some(&alembic_core::Ref::new("device", object_of("device").uid))
     );
 }
 

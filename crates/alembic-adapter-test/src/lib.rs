@@ -4,9 +4,8 @@ use alembic_adapter_sdk::external::{ExternalResponse, EXTERNAL_PROTOCOL_VERSION}
 use alembic_adapter_sdk::{
     ApplyReport, ExternalCapabilities, ExternalRole, ProvisionReport, StateData,
 };
-use alembic_core::{
-    uid_v5, validate_inventory, Inventory, Node, Observed, Ref, Schema, ValidationError,
-};
+use alembic_core::validation::{check_fit, check_schema};
+use alembic_core::{Observed, Schema, ValidationError};
 use alembic_engine::{lift, Observation, StateStore};
 use anyhow::Context;
 use serde::de::{DeserializeOwned, IgnoredAny};
@@ -534,15 +533,11 @@ fn check_read(request: &Value, stdout: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("read case request schema does not parse: {e}"))?;
     // the host validates the schema before it reads, so a case that sends an
     // invalid one tests a request alembic never makes.
-    let schema_report = validate_inventory(&Inventory {
-        schema: schema.clone(),
-        scope: None,
-        objects: Vec::new(),
-    });
-    if schema_report.is_err() {
+    let schema_errors = check_schema(&schema);
+    if !schema_errors.is_empty() {
         return Err(format!(
             "read case request schema does not validate: {}",
-            rendered(&schema_report.errors)
+            rendered(&schema_errors)
         ));
     }
 
@@ -553,93 +548,24 @@ fn check_read(request: &Value, stdout: &[u8]) -> Result<(), String> {
     lift(&observation, &state)
         .and_then(|lifted| lifted.identified())
         .map_err(refused)?;
-    check_value_space(schema, &observation)
+    check_value_space(&schema, &observation)
 }
 
-/// each object a read answers holds up under core's validation on its own: an
-/// error [`fails_read`] keeps fails the case. a ref stands in as a uid no
-/// object has, since what it points at is not this check's to judge.
-fn check_value_space(schema: Schema, observation: &Observation) -> Result<(), String> {
-    let objects = observation
+/// each object a read answers holds values its type takes. a field or a type the
+/// schema does not declare passes, and so does what objects are to each other.
+fn check_value_space(schema: &Schema, observation: &Observation) -> Result<(), String> {
+    let failing: Vec<ValidationError> = observation
         .objects()
         .iter()
-        .map(|object| {
-            let fields: alembic_core::Fields = object
-                .fields
-                .iter()
-                .map(|(name, value)| {
-                    let stand_in = value.clone().map_refs(&mut |reference| {
-                        let uid = uid_v5(reference.target.as_str(), &reference.id.to_string());
-                        alembic_core::Value::Ref(Ref {
-                            target: reference.target,
-                            id: uid,
-                        })
-                    });
-                    (name.clone(), stand_in)
-                })
-                .collect();
-            let uid = uid_v5(
-                object.ty.name.as_str(),
-                &object.ty.key_of(&fields).to_string(),
-            );
-            Node::new(uid, object.ty.clone(), fields).to_object()
-        })
-        .collect();
-    let report = validate_inventory(&Inventory {
-        schema,
-        scope: None,
-        objects,
-    });
-    let failing: Vec<&ValidationError> = report
-        .errors
-        .iter()
-        .filter(|error| fails_read(error))
+        .flat_map(|object| check_fit(schema, object))
         .collect();
     if failing.is_empty() {
         return Ok(());
     }
     Err(format!(
         "read result leaves alembic's value space: {}",
-        rendered(failing)
+        rendered(&failing)
     ))
-}
-
-/// whether a validation error fails a read case. exhaustive on purpose (no `_`):
-/// a variant core adds has to be sorted here rather than pass in silence.
-fn fails_read(error: &ValidationError) -> bool {
-    match error {
-        // about one object on its own, so no fuller read could clear it.
-        ValidationError::MissingType
-        | ValidationError::MissingKeyField { .. }
-        | ValidationError::MissingField { .. }
-        | ValidationError::InvalidValue { .. }
-        | ValidationError::InvalidUidExpression { .. } => true,
-        // `import` drops an undeclared field, and `plan` diffs declared ones only.
-        ValidationError::ExtraField { .. } => false,
-        // how objects relate to each other or to the rest of the backend, which
-        // `plan` takes as data.
-        ValidationError::DuplicateUid(_)
-        | ValidationError::DuplicateKey(_)
-        | ValidationError::MissingReference { .. }
-        | ValidationError::ReferenceTypeMismatch { .. } => false,
-        // the tolerated superset (`docs/external-adapters.md`), which `plan` takes.
-        ValidationError::UnknownType(_) => false,
-        // the request's schema validated before the read was judged, and no scope
-        // is checked here, so none comes from the objects; one that did fails closed.
-        ValidationError::UnknownRefTarget { .. }
-        | ValidationError::InvalidSchemaPattern { .. }
-        | ValidationError::ConstraintOnNonStringField { .. }
-        | ValidationError::ConflictingFormat { .. }
-        | ValidationError::EmptyEnum { .. }
-        | ValidationError::NonScalarKeyField { .. }
-        | ValidationError::NullableKeyField { .. }
-        | ValidationError::EmptyKey { .. }
-        | ValidationError::UnknownKeyField { .. }
-        | ValidationError::DuplicateKeyField { .. }
-        | ValidationError::ScopeUnknownType { .. }
-        | ValidationError::ScopeNonKeyField { .. }
-        | ValidationError::ScopeInvalidValue { .. } => true,
-    }
 }
 
 /// validation errors on one line, for a failure message.

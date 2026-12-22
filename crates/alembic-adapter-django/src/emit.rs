@@ -424,7 +424,8 @@ fn run_manage_loaddata(runner: &dyn Runner, output_dir: &Path, python: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alembic_core::{FieldSchema, FieldType, Inventory, Object, Tree, TypeName, TypeSchema};
+    use alembic_core::authored::{Inventory, Object};
+    use alembic_core::{FieldSchema, FieldType, Tree, TypeName, TypeSchema};
     use serde_json::json;
     use std::cell::RefCell;
     use std::collections::BTreeMap;
@@ -432,7 +433,8 @@ mod tests {
 
     /// run the emit on `inventory` as the engine hands it over: joined with its schema.
     fn emit(runner: &dyn Runner, inventory: &Inventory, config: &DjangoConfig) -> Result<()> {
-        let tree = Tree::join(inventory).unwrap_or_else(|report| panic!("{:?}", report.errors));
+        let tree =
+            Tree::join(inventory.clone()).unwrap_or_else(|report| panic!("{:?}", report.errors));
         run_emit(runner, tree.schema(), tree.nodes(), config)
     }
 
@@ -517,7 +519,6 @@ mod tests {
                 ("name".to_string(), json!("FRA1")),
             ])),
         )
-        .unwrap()
     }
 
     fn config_for(dir: &Path) -> DjangoConfig {

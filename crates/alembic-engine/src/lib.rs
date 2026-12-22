@@ -31,7 +31,7 @@ mod transform;
 mod types;
 pub use alembic_adapter_sdk::yaml;
 use alembic_adapter_sdk::ApplyReport;
-use alembic_core::{validate_inventory, Inventory, Node, Tree, ValidationReport};
+use alembic_core::{Node, Tree};
 use anyhow::{Context, Result};
 
 #[cfg(test)]
@@ -43,11 +43,11 @@ pub use apply_retry::apply_journaled;
 pub use document::{explain_parse_error, DocumentKind};
 pub use drift::{ChangedEntry, DriftEntry, DriftReport};
 pub use endpoint::normalize_endpoint;
-pub use extract::{import_inventory, ImportReport};
+pub use extract::import_inventory;
 pub use inflect::pluralize;
 pub use input_error::InputError;
 pub use lift::{lift, Lifted, UnresolvedCause, UnresolvedRef};
-pub use loader::{load_inventory, load_inventory_unvalidated, load_tree};
+pub use loader::load_inventory;
 pub use pipeline::{guard_drift_report, guard_schema_provisioning, guard_unprovisioned_schema};
 pub use plan_view::render_plan;
 pub use planner::{select_ops, sort_ops_for_apply};
@@ -61,74 +61,6 @@ pub use types::{
     ObservedObject, ObservedState, Observer, Plan, PlanSummary, SchemaPreview, StateContext,
     SupersededBinding,
 };
-
-/// validate an inventory and return the report.
-pub fn validate(inventory: &Inventory) -> ValidationReport {
-    validate_inventory(inventory)
-}
-
-/// helper to format a validation report into a Result.
-pub fn report_to_result(report: ValidationReport) -> Result<()> {
-    located_to_result(
-        report
-            .errors
-            .into_iter()
-            .map(alembic_core::LocatedError::new),
-    )
-}
-
-/// helper to format a validation report into a Result, each error with the
-/// place its object was written.
-pub fn report_to_result_with_sources(
-    report: ValidationReport,
-    inventory: &Inventory,
-) -> Result<()> {
-    located_to_result(report.with_sources(inventory).into_iter())
-}
-
-fn located_to_result(errors: impl Iterator<Item = alembic_core::LocatedError>) -> Result<()> {
-    let mut message = String::from("validation failed:\n");
-    let mut failed = false;
-    for error in errors {
-        failed = true;
-        message.push_str(&format!("- {error}\n"));
-    }
-    if failed {
-        Err(InputError::Invalid(message).into())
-    } else {
-        Ok(())
-    }
-}
-
-/// join an inventory with its schema into the tree the engine works on, or
-/// fail with what validation reports.
-pub fn join(inventory: &Inventory) -> Result<Tree> {
-    match Tree::join(inventory) {
-        Ok(tree) => Ok(tree),
-        Err(report) => {
-            report_to_result_with_sources(report, inventory)?;
-            Err(InputError::Invalid("validation failed".to_string()).into())
-        }
-    }
-}
-
-/// `inventory` with every ref written as the uid `tree`, its join, read it as.
-/// every other value stays as it is written.
-pub(crate) fn with_refs_as_joined(mut inventory: Inventory, tree: &Tree) -> Inventory {
-    for object in &mut inventory.objects {
-        let Some(node) = tree.get(object.uid) else {
-            continue;
-        };
-        for (field, value) in &node.fields {
-            let mut holds_ref = false;
-            value.for_each_ref(&mut |_| holds_ref = true);
-            if holds_ref {
-                object.fields.insert(field.clone(), value.to_json());
-            }
-        }
-    }
-    inventory
-}
 
 /// observe backend state and produce a deterministic plan, plus the report of
 /// what bootstrapping wrote into identity memory. `adopt_by_key` gates

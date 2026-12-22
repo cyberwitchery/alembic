@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::hash::{Hash, Hasher};
+use std::hash::Hash;
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -606,231 +606,9 @@ pub struct Schema {
     pub types: BTreeMap<String, TypeSchema>,
 }
 
-/// an object as an inventory file holds it: its fields as written, read by no
-/// type yet.
-#[derive(Debug, Clone, Serialize, Deserialize, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Object {
-    /// stable identifier for the object.
-    pub uid: Uid,
-    /// canonical type for the object.
-    #[serde(rename = "type", alias = "kind")]
-    pub type_name: TypeName,
-    /// every field the object holds, key fields included.
-    #[serde(default)]
-    pub fields: JsonMap,
-    /// source location where this object was defined (not serialized).
-    #[serde(skip)]
-    pub source: Option<SourceLocation>,
-}
-
-impl PartialEq for Object {
-    fn eq(&self, other: &Self) -> bool {
-        // source location is intentionally excluded from equality
-        self.uid == other.uid && self.type_name == other.type_name && self.fields == other.fields
-    }
-}
-
-impl Hash for Object {
-    fn hash<H: Hasher>(&self, hasher: &mut H) {
-        self.uid.hash(hasher);
-        self.type_name.hash(hasher);
-        self.fields.hash(hasher);
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ObjectError {
-    MissingType,
-}
-
-impl fmt::Display for ObjectError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ObjectError::MissingType => f.write_str("object type must be set"),
-        }
-    }
-}
-
-impl std::error::Error for ObjectError {}
-
-impl Object {
-    /// create an object with a type name.
-    pub fn new(uid: Uid, type_name: TypeName, fields: JsonMap) -> Result<Self, ObjectError> {
-        if type_name.is_empty() {
-            return Err(ObjectError::MissingType);
-        }
-        Ok(Self {
-            uid,
-            type_name,
-            fields,
-            source: None,
-        })
-    }
-
-    /// set the source location for this object.
-    pub fn with_source(mut self, source: SourceLocation) -> Self {
-        self.source = Some(source);
-        self
-    }
-}
-
-/// what an inventory asserts completeness over, per type: delete detection and
-/// the drift report's `extra` are defined inside it (`docs/inventory.md`).
-/// absent, the inventory is complete over every declared type, the historical
-/// behavior. an empty entry covers the whole type; a non-empty entry matches
-/// observed objects whose named key fields hold one of the listed values.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct Scope(pub BTreeMap<String, ScopeEntry>);
-
-/// one type's scope: key field name to the value, or values, it may hold.
-pub type ScopeEntry = BTreeMap<String, ScopeValues>;
-
-/// a scope constraint's right-hand side: one scalar value or a list of them.
-/// `Many` is declared first: untagged deserialization tries variants in order,
-/// and `One(Value)` accepts any json — an array would land there and read as
-/// one array-valued constraint instead of a list of values. an array at the
-/// constraint position therefore always means a list of allowed values, and
-/// validation rejects composite values inside it: a `json`-typed key can hold
-/// an array, but that value has no unambiguous spelling here, so such a key is
-/// scoped whole-type or not at all.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum ScopeValues {
-    Many(Vec<Value>),
-    One(Value),
-}
-
-impl ScopeValues {
-    /// the allowed values, one or many.
-    pub fn values(&self) -> &[Value] {
-        match self {
-            Self::One(value) => std::slice::from_ref(value),
-            Self::Many(values) => values,
-        }
-    }
-}
-
-impl Scope {
-    /// the entry asserting completeness over `type_name`, if any.
-    pub fn entry(&self, type_name: &str) -> Option<&ScopeEntry> {
-        self.0.get(type_name)
-    }
-}
-
-/// top-level inventory of objects.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Inventory {
-    /// schema definitions for type metadata.
-    pub schema: Schema,
-    /// what this inventory asserts completeness over; see [`Scope`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope: Option<Scope>,
-    /// list of objects in this inventory.
-    #[serde(default)]
-    pub objects: Vec<Object>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_scope_value_list_deserializes_as_many() {
-        // untagged tries variants in order and `One(Value)` accepts any json,
-        // so `Many` must come first or a list reads as one array-valued
-        // constraint and every documented multi-value scope fails validation.
-        let scope: Scope = serde_json::from_value(
-            serde_json::json!({ "dcim.site": { "slug": ["fra1", "fra2"] } }),
-        )
-        .unwrap();
-        let values = &scope.entry("dcim.site").unwrap()["slug"];
-        assert!(
-            matches!(values, ScopeValues::Many(v) if v.len() == 2),
-            "{values:?}"
-        );
-        assert_eq!(
-            values.values(),
-            [serde_json::json!("fra1"), serde_json::json!("fra2")]
-        );
-    }
-
-    #[test]
-    fn a_scalar_scope_value_still_deserializes_as_one() {
-        let scope: Scope =
-            serde_json::from_value(serde_json::json!({ "dcim.site": { "slug": "fra1" } })).unwrap();
-        let values = &scope.entry("dcim.site").unwrap()["slug"];
-        assert!(matches!(values, ScopeValues::One(v) if v == "fra1"));
-        assert_eq!(values.values(), [serde_json::json!("fra1")]);
-    }
-
-    #[test]
-    fn object_rejects_an_unknown_key() {
-        let err = serde_json::from_value::<Object>(serde_json::json!({
-            "uid": Uuid::from_u128(1).to_string(),
-            "type": "dcim.site",
-            "fields": { "slug": "fra1" },
-            "attributes": { "name": "FRA1" },
-        }))
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("unknown field `attributes`"), "{}", err);
-    }
-
-    #[test]
-    fn object_rejects_a_key_or_attrs_map() {
-        // the key is fields, so an object holds one map and no other.
-        for stray in ["key", "attrs"] {
-            let err = serde_json::from_value::<Object>(serde_json::json!({
-                "uid": Uuid::from_u128(1).to_string(),
-                "type": "dcim.site",
-                "fields": { "name": "FRA1" },
-                stray: { "slug": "fra1" },
-            }))
-            .unwrap_err()
-            .to_string();
-            assert!(
-                err.contains(&format!("unknown field `{stray}`")),
-                "{stray}: {err}"
-            );
-        }
-    }
-
-    #[test]
-    fn object_roundtrips_with_its_fields() {
-        let json = serde_json::json!({
-            "uid": Uuid::from_u128(1).to_string(),
-            "type": "dcim.site",
-            "fields": { "slug": "fra1", "name": "FRA1" },
-        });
-        let object: Object = serde_json::from_value(json.clone()).unwrap();
-        assert_eq!(object.fields.get_str("slug"), Some("fra1"));
-        assert_eq!(serde_json::to_value(&object).unwrap(), json);
-    }
-
-    #[test]
-    fn object_keeps_the_kind_alias_and_rejects_the_skipped_source_field() {
-        let object: Object = serde_json::from_value(serde_json::json!({
-            "uid": Uuid::from_u128(1).to_string(),
-            "kind": "dcim.site",
-            "fields": { "slug": "fra1" },
-        }))
-        .unwrap();
-        assert_eq!(object.type_name.as_str(), "dcim.site");
-        assert!(object.source.is_none());
-
-        // `source` is `#[serde(skip)]`, so it is not an accepted input key.
-        let err = serde_json::from_value::<Object>(serde_json::json!({
-            "uid": Uuid::from_u128(1).to_string(),
-            "type": "dcim.site",
-            "fields": { "slug": "fra1" },
-            "source": "inv.yaml:1",
-        }))
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("unknown field `source`"), "{}", err);
-    }
 
     #[test]
     fn type_schema_rejects_an_unknown_key() {
@@ -936,17 +714,6 @@ mod tests {
         }))
         .unwrap_err();
         assert_eq!(err, "unknown field type lst");
-    }
-
-    #[test]
-    fn inventory_rejects_an_unknown_key() {
-        let err = serde_json::from_value::<Inventory>(serde_json::json!({
-            "schema": { "types": {} },
-            "object": [],
-        }))
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("unknown field `object`"), "{}", err);
     }
 
     #[test]
@@ -1131,54 +898,6 @@ mod tests {
     }
 
     #[test]
-    fn object_new_rejects_a_missing_type() {
-        for type_name in ["", "   "] {
-            let result = Object::new(
-                Uuid::from_u128(1),
-                TypeName::new(type_name),
-                JsonMap::default(),
-            );
-            assert_eq!(
-                result.unwrap_err(),
-                ObjectError::MissingType,
-                "type {type_name:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn object_error_display() {
-        assert_eq!(
-            ObjectError::MissingType.to_string(),
-            "object type must be set"
-        );
-    }
-
-    fn site(slug: &str) -> Object {
-        let fields = BTreeMap::from([("slug".to_string(), serde_json::json!(slug))]);
-        Object::new(
-            Uuid::from_u128(1),
-            TypeName::new("dcim.site"),
-            JsonMap::from(fields),
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn object_equality_ignores_source() {
-        let a = site("x").with_source(SourceLocation::file("a.yaml"));
-        let b = site("x").with_source(SourceLocation::file("b.yaml"));
-        assert_eq!(a, b);
-    }
-
-    #[test]
-    fn object_source_not_serialized() {
-        let obj = site("x").with_source(SourceLocation::file_line("test.yaml", 10));
-        let value = serde_json::to_value(&obj).unwrap();
-        assert!(value.get("source").is_none());
-    }
-
-    #[test]
     fn source_location_display() {
         let cases = [
             (SourceLocation::file("test.yaml"), "test.yaml"),
@@ -1248,34 +967,6 @@ mod tests {
         let result = parse_field_type_value(&serde_json::json!(42));
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("string or map"));
-    }
-
-    #[test]
-    fn inventory_roundtrip() {
-        let json = serde_json::json!({
-            "schema": {
-                "types": {
-                    "dcim.site": {
-                        "key": ["slug"],
-                        "fields": { "slug": { "type": "string" }, "name": { "type": "string" } }
-                    }
-                }
-            },
-            "objects": [
-                {
-                    "uid": "00000000-0000-0000-0000-000000000001",
-                    "type": "dcim.site",
-                    "fields": { "slug": "fra1", "name": "FRA1" }
-                }
-            ]
-        });
-        let inv: Inventory = serde_json::from_value(json).unwrap();
-        assert_eq!(inv.schema.types.len(), 1);
-        assert_eq!(inv.objects.len(), 1);
-        assert_eq!(inv.objects[0].type_name.as_str(), "dcim.site");
-        let back = serde_json::to_value(&inv).unwrap();
-        let back_inv: Inventory = serde_json::from_value(back).unwrap();
-        assert_eq!(back_inv, inv);
     }
 
     #[test]

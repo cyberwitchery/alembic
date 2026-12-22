@@ -30,7 +30,7 @@ impl NetBoxAdapter {
 mod tests {
     use super::*;
     use alembic_adapter_sdk::{BackendId, FieldChange, Op, StateData};
-    use alembic_core::tree::{read_value, uid_from_json};
+    use alembic_core::tree::read_value;
     use alembic_core::{Key, Node, Ref, Schema, Type, TypeName, Uid, Value};
     use alembic_engine::{lift, ObservedState};
     use httpmock::Method::{GET, PATCH, POST};
@@ -61,7 +61,7 @@ mod tests {
             .iter()
             .map(|(name, raw)| {
                 let field = &type_schema.fields[name];
-                (name.clone(), read_value(&field.r#type, raw, &uid_from_json))
+                (name.clone(), read_value(&field.r#type, raw))
             })
             .collect();
         Node::new(uid, Type::of(type_name, type_schema), fields)
@@ -492,23 +492,15 @@ mod tests {
             .await
             .unwrap();
 
-        let validation = alembic_core::validate_inventory(&report.inventory);
-        assert!(
-            validation.errors.is_empty(),
-            "imported inventory must validate: {:?}",
-            validation.errors
-        );
-
         let device = report
-            .inventory
-            .objects
+            .nodes()
             .iter()
-            .find(|object| object.type_name.as_str() == "dcim.device")
+            .find(|object| object.type_name().as_str() == "dcim.device")
             .unwrap();
-        let canonical_site = alembic_core::uid_v5("dcim.site", &site_key.to_string()).to_string();
+        let canonical_site = alembic_core::uid_v5("dcim.site", &site_key.to_string());
         assert_eq!(
-            device.fields.get("site").and_then(|v| v.as_str()),
-            Some(canonical_site.as_str())
+            device.fields.get("site").and_then(|site| site.as_ref()),
+            Some(&alembic_core::Ref::new("dcim.site", canonical_site))
         );
     }
 
@@ -716,7 +708,7 @@ mod tests {
                 ),
             ],
         );
-        let tree = alembic_engine::join(&alembic_core::Inventory {
+        let tree = alembic_core::Tree::join(alembic_core::authored::Inventory {
             schema: interface_keyed_on_device(),
             scope: None,
             objects: Vec::new(),

@@ -2,7 +2,8 @@ use super::test_support::*;
 use super::*;
 use alembic_adapter_django::emit::{run_emit, DjangoConfig};
 use alembic_adapter_sdk::BackendId;
-use alembic_core::{Inventory, Schema};
+use alembic_core::authored::Inventory;
+use alembic_core::{Schema, Tree};
 use alembic_engine::{Effects, StateLock, StateStore};
 use clap::Parser;
 use std::collections::BTreeMap;
@@ -106,8 +107,7 @@ fn django_emit_integration_writes_generated_files() {
     let output = dir.path().join("out");
     let inventory = write_site_inventory(dir.path());
     let runner = FixtureRunner::new(output.clone());
-    let site_inventory = load_inventory(inventory).unwrap();
-    let tree = alembic_core::Tree::join(&site_inventory).unwrap();
+    let tree = load_inventory(inventory).unwrap();
 
     run_emit(
         &runner,
@@ -401,43 +401,6 @@ fn cli_command_definition_is_valid() {
     Cli::command().debug_assert();
 }
 
-#[test]
-fn located_report_prefers_source_locations() {
-    let mut fields = BTreeMap::new();
-    fields.insert("site".to_string(), serde_json::json!("fra1"));
-    let object = alembic_core::Object::new(
-        uuid::Uuid::from_u128(1),
-        alembic_core::TypeName::new("dcim.site"),
-        fields.into(),
-    )
-    .unwrap()
-    .with_source(alembic_core::SourceLocation::file_line(
-        "inventory.yaml",
-        42,
-    ));
-
-    let report = alembic_core::ValidationReport {
-        errors: vec![alembic_core::ValidationError::DuplicateUid(
-            uuid::Uuid::from_u128(1),
-        )],
-    };
-    let located = report.located(&alembic_core::Inventory {
-        schema: alembic_core::Schema::default(),
-        scope: None,
-        objects: vec![object],
-    });
-
-    assert_eq!(located.errors.len(), 1);
-    let rendered = located.errors[0].to_string();
-    assert!(rendered.contains("inventory.yaml:42"));
-    assert!(rendered.contains("duplicate uid"));
-    assert_eq!(
-        located.errors[0].source.as_ref().unwrap().line,
-        Some(42),
-        "the line must survive into the document, not only into the message"
-    );
-}
-
 /// an inventory declaring `dcim.site`, with `fields` extended by `extra`.
 fn validate_fixture(dir: &Path, extra: &str) -> PathBuf {
     let inventory = dir.join("inventory.yaml");
@@ -490,7 +453,7 @@ async fn run_validate_writes_the_located_errors_and_still_fails() {
         "-o must not turn a failing validation into a success: {error}"
     );
 
-    let report: alembic_core::LocatedReport =
+    let report: alembic_core::ValidationReport =
         serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
     assert_eq!(report.errors.len(), 1);
     assert_eq!(
@@ -2767,18 +2730,13 @@ fn every_report_writer_creates_missing_parent_dirs() {
         ),
         (
             "ir.json",
-            Box::new(|path| {
-                let inventory = Inventory {
-                    scope: None,
-                    schema: Default::default(),
-                    objects: vec![],
-                };
-                write_inventory(path, &inventory)
-            }),
+            Box::new(|path| write_inventory(path, &Tree::default())),
         ),
         (
             "validation.json",
-            Box::new(|path| write_validation_report(path, &alembic_core::LocatedReport::default())),
+            Box::new(|path| {
+                write_validation_report(path, &alembic_core::ValidationReport::default())
+            }),
         ),
     ];
     for (name, write) in writers {

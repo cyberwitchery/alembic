@@ -1,6 +1,7 @@
-//! map: ir -> ir transformation.
+//! map: tree -> tree transformation.
 //!
-//! map takes an inventory and re-emits it under a different vocabulary --
+//! map reads the nodes of a tree and emits fields as written, which the target
+//! schema joins into the tree it answers. it re-emits an inventory it under a different vocabulary --
 //! renaming types and fields, dropping or deriving values, rewiring references --
 //! using the render half (`render_fields`, templates + transforms). identity is the uid alone: a one-to-one emit and a passthrough
 //! carry the source object's uid unchanged, a multi-emit declares each emitted
@@ -17,9 +18,10 @@
 use crate::predicate::{parse_predicates, Predicate, PredicateOp};
 use crate::render::{render_fields, render_template, RenderCtx, TransformRegistry, UidV5Spec};
 use crate::InputError;
+use alembic_core::authored::{Inventory, Object};
 use alembic_core::{
-    uid_v5, FieldType, Fields, Inventory, JsonMap, Key, Object, Ref, Schema, Tree, TypeName,
-    TypeSchema, Uid, Value,
+    uid_v5, FieldType, Fields, JsonMap, Key, Node, Ref, Schema, Tree, TypeName, TypeSchema, Uid,
+    Value,
 };
 use anyhow::{anyhow, Context, Result};
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
@@ -286,19 +288,16 @@ fn predicate_matches(pred: &Predicate, vars: &BTreeMap<String, JsonValue>) -> bo
             Some(value) => value.is_null(),
             None => true,
         },
-        PredicateOp::Eq => {
-            matches!(field.and_then(json_scalar), Some(rendered) if rendered == pred.value)
-        }
-        PredicateOp::Ne => {
-            matches!(field.and_then(json_scalar), Some(rendered) if rendered != pred.value)
-        }
+        PredicateOp::Eq => field.and_then(|value| reads_as(value, &pred.value)) == Some(true),
+        PredicateOp::Ne => field.and_then(|value| reads_as(value, &pred.value)) == Some(false),
     }
 }
 
-/// render a scalar json value to the text a predicate compares against; mirrors
-/// `predicate` scalar rules for the json value model.
-fn json_scalar(value: &JsonValue) -> Option<String> {
-    crate::render::scalar_string(value)
+/// whether the scalar `value` is what `text` spells, `3` and `3.0` being one
+/// float. `None` for a value that is no scalar.
+fn reads_as(value: &JsonValue, text: &str) -> Option<bool> {
+    let same_float = || value.is_f64() && text.parse().ok() == value.as_f64();
+    crate::render::scalar_string(value).map(|rendered| rendered == text || same_float())
 }
 
 /// load a map spec from a yaml file. the spec remembers the file's directory so
@@ -376,7 +375,7 @@ pub fn eval_map_transform(
 /// the source-object index used to resolve reference lookups.
 struct MapRun<'a> {
     transforms: TransformRegistry,
-    index: BTreeMap<Uid, &'a Object>,
+    index: BTreeMap<Uid, &'a Node>,
     /// the target schema, then the source's for a type it carries over.
     schemas: [&'a Schema; 2],
 }
@@ -446,14 +445,14 @@ fn validate_emit_identity(spec: &MapSpec) -> Result<()> {
     Ok(())
 }
 
-/// transform an ir inventory into another ir inventory under the target schema.
-pub fn compile_map(input: &Inventory, spec: &MapSpec) -> Result<Inventory> {
+/// transform a tree into another under the target schema.
+pub fn compile_map(input: &Tree, spec: &MapSpec) -> Result<Tree> {
     validate_emit_identity(spec)?;
     let run = MapRun {
         transforms: transform_registry(spec)?,
-        // source uid -> object, for resolving reference lookups.
-        index: input.objects.iter().map(|o| (o.uid, o)).collect(),
-        schemas: [&spec.schema, &input.schema],
+        // source uid -> node, for resolving reference lookups.
+        index: input.nodes().iter().map(|node| (node.uid, node)).collect(),
+        schemas: [&spec.schema, input.schema()],
     };
     let mut emitted: Vec<Emitted> = Vec::new();
     // source uid -> emitted uid: what the join reads each ref through.
@@ -485,11 +484,11 @@ pub fn compile_map(input: &Inventory, spec: &MapSpec) -> Result<Inventory> {
                 // ambiguous, so its cross-object refs are wired explicitly via
                 // named `uids` instead.
                 let remap_each = emits.len() == 1;
-                for src in input.objects.iter() {
-                    if !matcher.type_matches(src.type_name.as_str()) {
+                for src in input.nodes() {
+                    if !matcher.type_matches(src.type_name().as_str()) {
                         continue;
                     }
-                    let vars = object_vars(src);
+                    let vars = node_vars(src);
                     if !matcher.predicates_match(&vars) {
                         continue;
                     }
@@ -524,12 +523,12 @@ pub fn compile_map(input: &Inventory, spec: &MapSpec) -> Result<Inventory> {
             // named `uids`). a BTreeMap keys groups deterministically; members
             // stay in input order.
             Some(group_expr) => {
-                let mut groups: BTreeMap<String, Vec<&Object>> = BTreeMap::new();
-                for src in input.objects.iter() {
-                    if !matcher.type_matches(src.type_name.as_str()) {
+                let mut groups: BTreeMap<String, Vec<&Node>> = BTreeMap::new();
+                for src in input.nodes() {
+                    if !matcher.type_matches(src.type_name().as_str()) {
                         continue;
                     }
-                    let vars = object_vars(src);
+                    let vars = node_vars(src);
                     if !matcher.predicates_match(&vars) {
                         continue;
                     }
@@ -570,17 +569,17 @@ pub fn compile_map(input: &Inventory, spec: &MapSpec) -> Result<Inventory> {
         }
         let matcher = Matcher::parse(&rule.r#match)
             .with_context(|| format!("rule {}: invalid match selector", rule.name))?;
-        for src in input.objects.iter() {
-            if claimed.contains_key(&src.uid) || !matcher.type_matches(src.type_name.as_str()) {
+        for src in input.nodes() {
+            if claimed.contains_key(&src.uid) || !matcher.type_matches(src.type_name().as_str()) {
                 continue;
             }
-            if !matcher.predicates_match(&object_vars(src)) {
+            if !matcher.predicates_match(&node_vars(src)) {
                 continue;
             }
             claimed.insert(src.uid, (rule.name.clone(), false));
-            passthrough_types.insert(src.type_name.as_str().to_string());
+            passthrough_types.insert(src.type_name().as_str().to_string());
             emitted.push(Emitted {
-                object: Object::new(src.uid, src.type_name.clone(), src.fields.clone())?,
+                object: Object::from(src),
                 uid_from_key: false,
             });
         }
@@ -607,7 +606,7 @@ pub fn compile_map(input: &Inventory, spec: &MapSpec) -> Result<Inventory> {
             None,
         )?;
         emitted.push(Emitted {
-            object: Object::new(uid, type_name, fields)?,
+            object: Object::new(uid, type_name, fields),
             uid_from_key: matches!(object.uid, Some(EmitUid::Target)),
         });
     }
@@ -620,10 +619,11 @@ pub fn compile_map(input: &Inventory, spec: &MapSpec) -> Result<Inventory> {
     // and one a rule emits is the target schema's to declare.
     let mut out_schema = spec.schema.clone();
     let held: BTreeSet<&str> = input
-        .objects
+        .nodes()
         .iter()
-        .chain(emitted.iter().map(|e| &e.object))
-        .map(|o| o.type_name.as_str())
+        .map(Node::type_name)
+        .chain(emitted.iter().map(|e| &e.object.type_name))
+        .map(TypeName::as_str)
         .collect();
     let mut carry: Vec<String> = passthrough_types.iter().cloned().collect();
     while let Some(type_name) = carry.pop() {
@@ -633,7 +633,7 @@ pub fn compile_map(input: &Inventory, spec: &MapSpec) -> Result<Inventory> {
         if !passthrough_types.contains(&type_name) && held.contains(type_name.as_str()) {
             continue;
         }
-        let Some(type_schema) = input.schema.types.get(&type_name) else {
+        let Some(type_schema) = input.schema().types.get(&type_name) else {
             continue;
         };
         for field_schema in type_schema.fields.values() {
@@ -645,26 +645,15 @@ pub fn compile_map(input: &Inventory, spec: &MapSpec) -> Result<Inventory> {
     derive_key_uids(&mut emitted, &out_schema, &mut remap)?;
     let emitted = Inventory {
         schema: out_schema,
-        // carried verbatim: a spec that renames a scoped type fails the join
-        // below (scope must name declared types), loudly not silently.
-        scope: input.scope.clone(),
+        // carried as it is: a spec that renames a scoped type fails the join
+        // (scope must name declared types), loudly not silently.
+        scope: input.scope().map(Into::into),
         objects: emitted.into_iter().map(|e| e.object).collect(),
     };
     // the join reads every ref through the remap, so each one names the object
     // its target became.
-    let tree = match Tree::join_with(&emitted, &remap) {
-        Ok(tree) => tree,
-        Err(report) => {
-            crate::report_to_result(report)?;
-            return Err(InputError::Invalid("validation failed".to_string()).into());
-        }
-    };
-    let mut output = crate::with_refs_as_joined(emitted, &tree);
-    output.objects.sort_by_cached_key(|object| {
-        let key = tree.get(object.uid).map(|node| node.key().to_string());
-        (object.type_name.to_string(), key)
-    });
-    Ok(output)
+    let tree = Tree::join_with(emitted, &remap).map_err(InputError::Refused)?;
+    Ok(tree.sorted())
 }
 
 /// compute named uids and run a rule's emits against `vars`, pushing the
@@ -733,7 +722,7 @@ fn emit_objects(
             Some(_) => false,
         };
         objects.push(Emitted {
-            object: Object::new(uid, type_name, fields)?,
+            object: Object::new(uid, type_name, fields),
             uid_from_key,
         });
     }
@@ -747,7 +736,7 @@ fn resolve_lookup(
     name: &str,
     lookup: &Lookup,
     ctx: &RenderCtx,
-    index: &BTreeMap<Uid, &Object>,
+    index: &BTreeMap<Uid, &Node>,
 ) -> Result<JsonValue> {
     let rule = ctx.rule;
     let context = format!("lookups.{name}");
@@ -758,7 +747,7 @@ fn resolve_lookup(
     let referent = index
         .get(&uid)
         .ok_or_else(|| anyhow!("rule {rule}: lookup {name} ref {uid} is not in the input"))?;
-    object_vars(referent)
+    node_vars(referent)
         .get(&lookup.get)
         .cloned()
         .ok_or_else(|| {
@@ -772,7 +761,7 @@ fn resolve_lookup(
 /// build the template vars for an aggregation group: `group.key`, `group.count`,
 /// and every member field collected into a list under `group.items.<path>`
 /// (present, non-missing values in member order).
-fn group_vars(group_key: &str, members: &[&Object]) -> BTreeMap<String, JsonValue> {
+fn group_vars(group_key: &str, members: &[&Node]) -> BTreeMap<String, JsonValue> {
     let mut vars = BTreeMap::new();
     vars.insert(
         "group.key".to_string(),
@@ -784,7 +773,7 @@ fn group_vars(group_key: &str, members: &[&Object]) -> BTreeMap<String, JsonValu
     );
 
     let per_member: Vec<BTreeMap<String, JsonValue>> =
-        members.iter().map(|member| object_vars(member)).collect();
+        members.iter().map(|member| node_vars(member)).collect();
     let mut paths: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for member in &per_member {
         paths.extend(member.keys().cloned());
@@ -799,17 +788,17 @@ fn group_vars(group_key: &str, members: &[&Object]) -> BTreeMap<String, JsonValu
     vars
 }
 
-/// build the template vars for a source object: `uid`, `type`, and every field
-/// flattened to a dotted path (so `${fields.model.fabric}` works).
-fn object_vars(obj: &Object) -> BTreeMap<String, JsonValue> {
+/// build the template vars for a source node: `uid`, `type`, and the plain form
+/// of every field flattened to a dotted path (so `${fields.model.fabric}` works).
+fn node_vars(node: &Node) -> BTreeMap<String, JsonValue> {
     let mut vars = BTreeMap::new();
-    vars.insert("uid".to_string(), JsonValue::String(obj.uid.to_string()));
+    vars.insert("uid".to_string(), JsonValue::String(node.uid.to_string()));
     vars.insert(
         "type".to_string(),
-        JsonValue::String(obj.type_name.as_str().to_string()),
+        JsonValue::String(node.type_name().to_string()),
     );
-    for (field, value) in obj.fields.iter() {
-        flatten(&format!("fields.{field}"), value, &mut vars);
+    for (field, value) in &node.fields {
+        flatten(&format!("fields.{field}"), &value.to_json(), &mut vars);
     }
     vars
 }
@@ -1088,8 +1077,47 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn input_inventory(objects: JsonValue) -> Inventory {
-        serde_json::from_value(json!({ "schema": { "types": {} }, "objects": objects })).unwrap()
+    fn tree(inventory: JsonValue) -> Tree {
+        Tree::join(serde_json::from_value(inventory).unwrap()).unwrap()
+    }
+
+    /// a tree of `objects` under the schema they imply: every field json, and
+    /// the scalars each object of a type holds its key.
+    fn input_inventory(objects: JsonValue) -> Tree {
+        let mut types: BTreeMap<String, BTreeMap<String, bool>> = BTreeMap::new();
+        let list = objects.as_array().unwrap();
+        for object in list {
+            let fields = object["fields"].as_object().unwrap();
+            types
+                .entry(object["type"].as_str().unwrap().to_string())
+                .or_default()
+                .extend(fields.keys().map(|field| (field.clone(), true)));
+        }
+        for object in list {
+            let fields = types.get_mut(object["type"].as_str().unwrap()).unwrap();
+            for (field, is_key) in fields {
+                let value = &object["fields"][field.as_str()];
+                *is_key &= !(value.is_null() || value.is_array() || value.is_object());
+            }
+        }
+        let types: BTreeMap<String, JsonValue> = types
+            .into_iter()
+            .map(|(name, fields)| {
+                let key: Vec<&String> =
+                    fields.iter().filter(|(_, k)| **k).map(|(f, _)| f).collect();
+                let declared: BTreeMap<&String, JsonValue> = fields
+                    .iter()
+                    .map(|(field, is_key)| (field, json!({ "type": "json", "nullable": !is_key })))
+                    .collect();
+                (name, json!({ "key": key, "fields": declared }))
+            })
+            .collect();
+        tree(json!({ "schema": { "types": types }, "objects": objects }))
+    }
+
+    /// the inventory `spec` maps `input` to, as it is written.
+    fn map(input: &Tree, spec: &MapSpec) -> Result<Inventory> {
+        compile_map(input, spec).map(|tree| Inventory::from(&tree))
     }
 
     fn spec(yaml: &str) -> MapSpec {
@@ -1266,7 +1294,7 @@ rules:
             { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.site",
               "fields": { "site": "fra1", "name": "FRA1" } }
         ]));
-        let out = compile_map(
+        let out = map(
             &input,
             &spec(
                 r#"
@@ -1306,7 +1334,7 @@ rules:
             { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.site",
               "fields": { "site": "fra1", "name": "frankfurt", "secret": "drop me" } }
         ]));
-        let out = compile_map(
+        let out = map(
             &input,
             &spec(
                 r#"
@@ -1365,7 +1393,7 @@ rules:
                 { "uid": b_src, "type": "dcim.device",
                   "fields": { "device": "leaf02", "name": "leaf02", "peers": b_peers } }
             ]));
-            let out = compile_map(
+            let out = map(
                 &input,
                 &spec(&format!(
                     r#"
@@ -1498,10 +1526,8 @@ rules:{}{}{}"#,
             { "uid": Uuid::from_u128(3).to_string(), "type": "src.iface",
               "fields": { "port": port_src, "name": "vlan10" } }
         ]));
-        let forward =
-            compile_map(&input, &spec(&chain_spec(["nodes", "ports", "ifaces"]))).unwrap();
-        let reverse =
-            compile_map(&input, &spec(&chain_spec(["ifaces", "ports", "nodes"]))).unwrap();
+        let forward = map(&input, &spec(&chain_spec(["nodes", "ports", "ifaces"]))).unwrap();
+        let reverse = map(&input, &spec(&chain_spec(["ifaces", "ports", "nodes"]))).unwrap();
         assert_eq!(forward.objects, reverse.objects);
 
         let by_type = |type_name: &str| {
@@ -1538,7 +1564,7 @@ rules:{}{}{}"#,
             { "uid": Uuid::from_u128(2).to_string(), "type": "src.port",
               "fields": { "device": node_src, "name": "eth0" } }
         ]));
-        let out = compile_map(
+        let out = map(
             &input,
             &spec(&format!(
                 r#"
@@ -1605,7 +1631,7 @@ rules:
             { "uid": Uuid::from_u128(3).to_string(), "type": "src.link",
               "fields": { "name": "uplink", "port": port_src } }
         ]));
-        let out = compile_map(
+        let out = map(
             &input,
             &spec(
                 r#"
@@ -1679,7 +1705,7 @@ rules:
             { "uid": b_src.to_string(), "type": "src.thing",
               "fields": { "peer": a_src.to_string(), "name": "b" } }
         ]));
-        let out = compile_map(
+        let out = map(
             &input,
             &spec(
                 r#"
@@ -1736,7 +1762,7 @@ rules:
             { "uid": b_src, "type": "src.thing",
               "fields": { "peer": a_src, "name": "b" } }
         ]));
-        let err = compile_map(
+        let err = map(
             &input,
             &spec(
                 r#"
@@ -1789,8 +1815,8 @@ rules:
         slug: "${fields.site}"
         name: "${fields.name}"
 "#;
-        let first = compile_map(&input, &spec(yaml)).unwrap();
-        let second = compile_map(&input, &spec(yaml)).unwrap();
+        let first = map(&input, &spec(yaml)).unwrap();
+        let second = map(&input, &spec(yaml)).unwrap();
         assert_eq!(first.objects, second.objects);
         // sorted by type name, then canonical key json, not by input order.
         let slugs: Vec<&JsonValue> = first
@@ -1811,7 +1837,7 @@ rules:
             { "uid": Uuid::from_u128(3).to_string(), "type": "ipam.prefix",
               "fields": { "k": "c" } }
         ]));
-        let out = compile_map(
+        let out = map(
             &input,
             &spec(
                 r#"
@@ -1845,7 +1871,7 @@ rules:
 
     #[test]
     fn passthrough_preserves_identity_and_carries_unmatched_types() {
-        let input: Inventory = serde_json::from_value(json!({
+        let input = tree(json!({
             "schema": { "types": {
                 "dcim.interface": { "key": ["name"], "fields": { "name": {"type":"slug"} } },
                 "ipam.ip_address": { "key": ["address"], "fields": { "address": {"type":"string"}, "assigned_interface": {"type":"ref","target":"dcim.interface"} } }
@@ -1856,9 +1882,8 @@ rules:
                 { "uid": Uuid::from_u128(2).to_string(), "type": "ipam.ip_address",
                   "fields": { "address":"10.0.0.10/24", "assigned_interface": Uuid::from_u128(1).to_string() } }
             ]
-        }))
-        .unwrap();
-        let out = compile_map(
+        }));
+        let out = map(
             &input,
             &spec(
                 r#"
@@ -1913,8 +1938,8 @@ rules:
 
     /// one device with no primary ip, over a schema in which every ip address is
     /// keyed in a vrf, a vrf imports route targets, and a tenant has no referrer.
-    fn device_without_ip() -> Inventory {
-        serde_json::from_value(json!({
+    fn device_without_ip() -> Tree {
+        tree(json!({
             "schema": { "types": {
                 "dcim.device": { "key": ["name"], "fields": { "name": {"type":"string"}, "primary_ip4": {"type":"ref","target":"ipam.ipaddress","nullable":true} } },
                 "ipam.ipaddress": { "key": ["address", "vrf"], "fields": { "address": {"type":"string"}, "vrf": {"type":"ref","target":"ipam.vrf"} } },
@@ -1927,71 +1952,75 @@ rules:
                   "fields": { "name":"leaf1", "primary_ip4": null } }
             ]
         }))
-        .unwrap()
     }
 
     #[test]
     fn passthrough_carries_the_schema_of_a_ref_target_with_no_objects() {
         let input = device_without_ip();
-        let out = compile_map(&input, &spec(PASSTHROUGH_ALL)).unwrap();
+        let out = map(&input, &spec(PASSTHROUGH_ALL)).unwrap();
         assert_eq!(
             out.schema.types.get("ipam.ipaddress"),
-            input.schema.types.get("ipam.ipaddress")
+            input.schema().types.get("ipam.ipaddress")
         );
         assert_eq!(out.objects.len(), 1);
         assert_eq!(out.objects[0].uid, Uuid::from_u128(1));
     }
 
     #[test]
-    fn a_value_that_is_no_ref_leaves_the_map_as_it_was_rendered() {
-        let input: Inventory = serde_json::from_value(json!({
-            "schema": { "types": { "dcim.site": {
-                "key": ["slug"],
-                "fields": { "slug": { "type": "slug" }, "weight": { "type": "float" } }
-            } } },
-            "objects": [{
-                "uid": Uuid::from_u128(1).to_string(),
-                "type": "dcim.site",
-                "fields": { "slug": "fra1", "weight": 3 }
-            }]
-        }))
-        .unwrap();
-        let out = compile_map(
-            &input,
-            &spec(
-                r#"
+    fn a_rule_reads_a_float_as_one_value_however_it_is_written() {
+        let site = |weight: JsonValue| {
+            tree(json!({
+                "schema": { "types": { "dcim.site": {
+                    "key": ["slug"],
+                    "fields": { "slug": { "type": "slug" }, "weight": { "type": "float" } }
+                } } },
+                "objects": [{
+                    "uid": Uuid::from_u128(1).to_string(),
+                    "type": "dcim.site",
+                    "fields": { "slug": "fra1", "weight": weight }
+                }]
+            }))
+        };
+        for weight in [json!(3), json!(3.0)] {
+            for selected in ["=3", "=3.0", "!=4"] {
+                let out = map(
+                    &site(weight.clone()),
+                    &spec(&format!(
+                        r#"
 schema:
   types:
     loc.site:
       key: [name]
       fields:
-        name: { type: string }
-        label: { type: string }
-        weight: { type: float }
+        name: {{ type: string }}
+        label: {{ type: string }}
+        weight: {{ type: float }}
 rules:
   - name: sites
-    match: "dcim.site[fields.weight=3]"
+    match: "dcim.site[fields.weight{selected}]"
     emit:
       type: loc.site
       fields:
-        name: "${fields.slug}"
-        label: "w-${fields.weight}"
-        weight: "${fields.weight}"
-"#,
-            ),
-        )
-        .unwrap();
-        // the target type reads the weight as 3.0; the file keeps the 3.
-        assert_eq!(
-            serde_json::to_string(&out.objects[0].fields).unwrap(),
-            r#"{"label":"w-3","name":"fra1","weight":3}"#
-        );
+        name: "${{fields.slug}}"
+        label: "w-${{fields.weight}}"
+        weight: "${{fields.weight}}"
+"#
+                    )),
+                )
+                .unwrap();
+                assert_eq!(
+                    serde_json::to_string(&out.objects[0].fields).unwrap(),
+                    r#"{"label":"w-3.0","name":"fra1","weight":3.0}"#,
+                    "{weight} {selected}"
+                );
+            }
+        }
     }
 
     #[test]
     fn passthrough_carries_ref_targets_transitively() {
         let input = device_without_ip();
-        let out = compile_map(&input, &spec(PASSTHROUGH_ALL)).unwrap();
+        let out = map(&input, &spec(PASSTHROUGH_ALL)).unwrap();
         // the vrf through the ip's key, the route target through the vrf's list
         // items; nothing refers to the tenant.
         let carried: Vec<&str> = out.schema.types.keys().map(String::as_str).collect();
@@ -2022,7 +2051,7 @@ rules:
     emit: passthrough
 "#,
         );
-        let out = compile_map(&input, &target).unwrap();
+        let out = map(&input, &target).unwrap();
         assert_eq!(
             out.schema.types.get("ipam.ipaddress"),
             target.schema.types.get("ipam.ipaddress")
@@ -2033,12 +2062,12 @@ rules:
 
     /// one device with no primary ip and two addresses of `ip_type`, over a
     /// schema in which the device refers to `ipam.ipaddress`.
-    fn device_and_two_ips(ip_type: &str) -> Inventory {
+    fn device_and_two_ips(ip_type: &str) -> Tree {
         let ip = |n: u128, address: &str| {
             json!({ "uid": Uuid::from_u128(n).to_string(), "type": ip_type,
                     "fields": { "address": address } })
         };
-        serde_json::from_value(json!({
+        tree(json!({
             "schema": { "types": {
                 "dcim.device": { "key": ["name"], "fields": { "name": {"type":"string"}, "primary_ip4": {"type":"ref","target":"ipam.ipaddress","nullable":true} } },
                 "ipam.ipaddress": { "key": ["address"], "fields": { "address": {"type":"string"} } },
@@ -2051,7 +2080,6 @@ rules:
                 ip(3, "10.0.0.2/32")
             ]
         }))
-        .unwrap()
     }
 
     #[test]
@@ -2067,7 +2095,7 @@ rules:
     emit: passthrough
 "#,
         );
-        let err = compile_map(&input, &dcim).unwrap_err();
+        let err = map(&input, &dcim).unwrap_err();
         assert!(
             err.to_string()
                 .contains("unknown ref target dcim.device.primary_ip4 -> ipam.ipaddress"),
@@ -2092,7 +2120,7 @@ rules:
     emit: passthrough
 "#,
         );
-        let err = compile_map(&input, &reshape).unwrap_err();
+        let err = map(&input, &reshape).unwrap_err();
         assert!(
             err.to_string().contains("unknown type: ipam.ipaddress"),
             "{err:#}"
@@ -2101,15 +2129,14 @@ rules:
 
     #[test]
     fn passthrough_skips_objects_another_rule_claimed() {
-        let input: Inventory = serde_json::from_value(json!({
+        let input = tree(json!({
             "schema": { "types": { "dcim.site": { "key": ["slug"], "fields": { "slug":{"type":"slug"}, "name":{"type":"string"} } } } },
             "objects": [
                 { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.site",
                   "fields": { "slug":"fra1", "name":"fra1" } }
             ]
-        }))
-        .unwrap();
-        let out = compile_map(
+        }));
+        let out = map(
             &input,
             &spec(
                 r#"
@@ -2145,7 +2172,7 @@ rules:
             { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.site",
               "fields": { "k":"a" } }
         ]));
-        let err = compile_map(
+        let err = map(
             &input,
             &spec(
                 r#"
@@ -2205,7 +2232,7 @@ rules:
         name: "${fields.label}"
 "#;
         let names = |selector: &str| -> Vec<String> {
-            compile_map(&input, &spec(&template.replace("SELECTOR", selector)))
+            map(&input, &spec(&template.replace("SELECTOR", selector)))
                 .unwrap()
                 .objects
                 .iter()
@@ -2262,7 +2289,7 @@ rules:
             { "uid": Uuid::from_u128(1).to_string(), "type": "net.fabric",
               "fields": { "fabric": "fra", "site": "fra1", "vrf": "blue" } }
         ]));
-        let out = compile_map(
+        let out = map(
             &input,
             &spec(
                 r#"
@@ -2335,7 +2362,7 @@ rules:
             { "uid": Uuid::from_u128(3).to_string(), "type": "ipam.vlan",
               "fields": { "vid": 30, "vrf": "red" } }
         ]));
-        let out = compile_map(
+        let out = map(
             &input,
             &spec(
                 r#"
@@ -2389,7 +2416,7 @@ rules:
             { "uid": Uuid::from_u128(2).to_string(), "type": "ipam.vlan",
               "fields": { "vid": 20, "vrf": "blue", "name": null } }
         ]));
-        let out = compile_map(
+        let out = map(
             &input,
             &spec(
                 r#"
@@ -2432,7 +2459,7 @@ rules:
             { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.device",
               "fields": { "name": "leaf01", "status": status_uid } }
         ]));
-        let out = compile_map(
+        let out = map(
             &input,
             &spec(
                 r#"
@@ -2515,7 +2542,7 @@ rules:
             ),
         ];
         for (objects, expected) in cases {
-            let err = compile_map(&input_inventory(objects), &spec(LOOKUP_SPEC)).unwrap_err();
+            let err = map(&input_inventory(objects), &spec(LOOKUP_SPEC)).unwrap_err();
             assert!(err.to_string().contains(expected), "{err:#}");
         }
     }
@@ -2528,7 +2555,7 @@ rules:
             { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.device",
               "fields": { "name": "leaf01" } }
         ]));
-        let err = compile_map(
+        let err = map(
             &input,
             &spec(
                 r#"
@@ -2572,7 +2599,7 @@ rules:
             { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.device",
               "fields": { "name": "leaf01" } }
         ]));
-        let err = compile_map(
+        let err = map(
             &input,
             &spec(
                 r#"
@@ -2608,7 +2635,7 @@ rules:
             { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.device",
               "fields": { "name": "leaf01", "blank": "" } }
         ]));
-        let err = compile_map(
+        let err = map(
             &input,
             &spec(
                 r#"
@@ -2658,7 +2685,7 @@ rules:
     #[test]
     fn transforms_block_errors_without_the_feature() {
         let input = input_inventory(json!([]));
-        let err = compile_map(
+        let err = map(
             &input,
             &spec(
                 r#"
@@ -2688,7 +2715,7 @@ transforms:
                 { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.device",
                   "fields": { "name": "leaf01", "address": "198.51.100.1/24", "platform": "nxos" } }
             ]));
-            let out = compile_map(
+            let out = map(
                 &input,
                 &spec(
                     r#"
@@ -2741,7 +2768,7 @@ rules:
                 { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.device",
                   "fields": { "name": "leaf01", "platform": "eos" } }
             ]));
-            let out = compile_map(
+            let out = map(
                 &input,
                 &spec(
                     r#"
@@ -2801,11 +2828,11 @@ rules:
       fields:
         name: "${fields.name|n}"
 "#;
-            let out = compile_map(&input, &spec(scalar_spec)).unwrap();
+            let out = map(&input, &spec(scalar_spec)).unwrap();
             assert_eq!(out.objects[0].fields.get("name").unwrap(), &json!("42"));
 
             let collection_spec = scalar_spec.replace("return 42", "return [v]");
-            let err = compile_map(&input, &spec(&collection_spec)).unwrap_err();
+            let err = map(&input, &spec(&collection_spec)).unwrap_err();
             assert!(err.to_string().contains("must be a scalar"), "{err:#}");
         }
 
@@ -2816,7 +2843,7 @@ rules:
                 "transforms: {}",
                 "transforms:\n  file: a.star\n  inline: \"x = 1\"",
             ] {
-                let err = compile_map(&input, &spec(block)).unwrap_err();
+                let err = map(&input, &spec(block)).unwrap_err();
                 assert!(
                     err.to_string()
                         .contains("requires exactly one of file or inline"),
@@ -2868,7 +2895,7 @@ rules:
                 { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.device",
                   "fields": { "name": "leaf01", "address": "leaf01/24" } }
             ]));
-            let out = compile_map(&input, &map_spec).unwrap();
+            let out = map(&input, &map_spec).unwrap();
             assert_eq!(out.objects[0].fields.get("name").unwrap(), &json!("LEAF01"));
         }
 
@@ -2959,8 +2986,8 @@ rules:
                   "fields": { "device": node_src, "name": "eth0" } }
             ]))
         };
-        let before = compile_map(&chain("leaf01"), &spec(yaml)).unwrap();
-        let after = compile_map(&chain("leaf09"), &spec(yaml)).unwrap();
+        let before = map(&chain("leaf01"), &spec(yaml)).unwrap();
+        let after = map(&chain("leaf09"), &spec(yaml)).unwrap();
         let uids = |inv: &Inventory| {
             inv.objects
                 .iter()
@@ -3007,7 +3034,7 @@ rules:
         fields:
           name: "z-${fields.slug}"
 "#;
-        let err = compile_map(&input, &spec(multi)).unwrap_err();
+        let err = map(&input, &spec(multi)).unwrap_err();
         assert!(
             err.to_string()
                 .contains("rule sites: a multi-emit assigns identity explicitly"),
@@ -3030,7 +3057,7 @@ rules:
         fields:
           slug: "${fields.slug}"
 "#;
-        let err = compile_map(&input, &spec(one_element)).unwrap_err();
+        let err = map(&input, &spec(one_element)).unwrap_err();
         assert!(err.to_string().contains("emit 1 (dcim.site)"), "{err:#}");
     }
 
@@ -3091,9 +3118,9 @@ schema:
                 .map(|o| (o.type_name.as_str().to_string(), o.uid))
                 .collect::<BTreeMap<_, _>>()
         };
-        let ab = compile_map(&input, &spec(&build(&[fabric, site]))).unwrap();
-        let ba = compile_map(&input, &spec(&build(&[site, fabric]))).unwrap();
-        let abc = compile_map(&input, &spec(&build(&[zone, fabric, site]))).unwrap();
+        let ab = map(&input, &spec(&build(&[fabric, site]))).unwrap();
+        let ba = map(&input, &spec(&build(&[site, fabric]))).unwrap();
+        let abc = map(&input, &spec(&build(&[zone, fabric, site]))).unwrap();
         assert_eq!(uids(&ab), uids(&ba));
         for (type_name, uid) in uids(&ab) {
             assert_eq!(uids(&abc).get(&type_name), Some(&uid));
@@ -3131,9 +3158,13 @@ rules:
 "#
             )
         };
-        let mid = compile_map(&input, &spec(&stage("src.site", "mid.site"))).unwrap();
-        let via = compile_map(&mid, &spec(&stage("mid.site", "dcim.site"))).unwrap();
-        let direct = compile_map(&input, &spec(&stage("src.site", "dcim.site"))).unwrap();
+        let mid = map(&input, &spec(&stage("src.site", "mid.site"))).unwrap();
+        let via = map(
+            &Tree::join(mid.clone()).unwrap(),
+            &spec(&stage("mid.site", "dcim.site")),
+        )
+        .unwrap();
+        let direct = map(&input, &spec(&stage("src.site", "dcim.site"))).unwrap();
         assert_eq!(via.objects[0].uid, direct.objects[0].uid);
         assert_eq!(via.objects[0].uid, Uuid::from_u128(3));
     }
@@ -3176,8 +3207,8 @@ rules:
                 .find(|o| o.fields.get("name").unwrap() == &json!(name))
                 .map(|o| o.uid)
         };
-        let before = compile_map(&vlans("red"), &spec(yaml)).unwrap();
-        let moved = compile_map(&vlans("blue"), &spec(yaml)).unwrap();
+        let before = map(&vlans("red"), &spec(yaml)).unwrap();
+        let moved = map(&vlans("blue"), &spec(yaml)).unwrap();
         assert_eq!(uid_of(&before, "blue"), uid_of(&moved, "blue"));
     }
 
@@ -3229,8 +3260,8 @@ rules:
                 .map(|o| o.uid)
                 .unwrap()
         };
-        let before = compile_map(&world("blue"), &spec(yaml)).unwrap();
-        let after = compile_map(&world("azure"), &spec(yaml)).unwrap();
+        let before = map(&world("blue"), &spec(yaml)).unwrap();
+        let after = map(&world("azure"), &spec(yaml)).unwrap();
         assert_eq!(aggregate(&before), aggregate(&after));
     }
 
@@ -3242,7 +3273,7 @@ rules:
             { "uid": Uuid::from_u128(1).to_string(), "type": "src.site",
               "fields": { "slug": "fra1" } }
         ]));
-        let err = compile_map(
+        let err = map(
             &input,
             &spec(
                 r#"
@@ -3301,7 +3332,7 @@ rules:
       fields: { name: "${fields.slug}", status: "${uids.status}" }
 "#;
 
-    fn two_sites() -> Inventory {
+    fn two_sites() -> Tree {
         input_inventory(json!([
             { "uid": Uuid::from_u128(1).to_string(), "type": "dcim.site",
               "fields": { "slug": "fra1", "status": "active" } },
@@ -3314,7 +3345,7 @@ rules:
     fn spec_objects_are_emitted_once_and_referenced_by_rules() {
         // two sites share one status object the source does not model; the
         // spec declares it once and both locations reference it.
-        let out = compile_map(&two_sites(), &spec(STATUS_SPEC)).unwrap();
+        let out = map(&two_sites(), &spec(STATUS_SPEC)).unwrap();
         let statuses: Vec<_> = out
             .objects
             .iter()
@@ -3337,13 +3368,13 @@ rules:
 
     #[test]
     fn spec_objects_are_emitted_with_no_matching_source() {
-        let out = compile_map(&input_inventory(json!([])), &spec(STATUS_SPEC)).unwrap();
+        let out = map(&input_inventory(json!([])), &spec(STATUS_SPEC)).unwrap();
         assert_eq!(out.objects.len(), 2);
     }
 
     #[test]
     fn spec_objects_can_reference_each_other_by_v5_expression() {
-        let out = compile_map(
+        let out = map(
             &input_inventory(json!([])),
             &spec(
                 r#"
@@ -3393,7 +3424,7 @@ objects:
 
     #[test]
     fn a_spec_object_ref_key_accepts_a_v5_expression() {
-        let out = compile_map(
+        let out = map(
             &input_inventory(json!([])),
             &spec(
                 r#"
@@ -3440,7 +3471,7 @@ objects:
 
     #[test]
     fn spec_object_nested_reference_fields_accept_v5_expressions() {
-        let out = compile_map(
+        let out = map(
             &input_inventory(json!([])),
             &spec(
                 r#"
@@ -3504,7 +3535,7 @@ objects:
 
     #[test]
     fn invalid_spec_object_ref_expression_names_the_field() {
-        let err = compile_map(
+        let err = map(
             &input_inventory(json!([])),
             &spec(
                 r#"
@@ -3542,7 +3573,7 @@ objects:
 
     #[test]
     fn a_v5_shaped_json_attr_on_a_spec_object_stays_json() {
-        let out = compile_map(
+        let out = map(
             &input_inventory(json!([])),
             &spec(
                 r#"
@@ -3571,7 +3602,7 @@ objects:
 
     #[test]
     fn a_spec_object_needs_a_uid() {
-        let err = compile_map(
+        let err = map(
             &input_inventory(json!([])),
             &spec(
                 r#"
@@ -3597,7 +3628,7 @@ objects:
 
     #[test]
     fn a_spec_object_has_no_source_vars() {
-        let err = compile_map(
+        let err = map(
             &input_inventory(json!([])),
             &spec(
                 r#"
@@ -3620,7 +3651,7 @@ objects:
 
     #[test]
     fn a_spec_object_colliding_with_a_rule_emit_fails_validation() {
-        let err = compile_map(
+        let err = map(
             &two_sites(),
             &spec(
                 r#"

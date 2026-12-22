@@ -2125,7 +2125,7 @@ mod tests {
 
     use super::*;
     use alembic_adapter_sdk::StateData;
-    use alembic_core::tree::{observed_value, read_value, uid_from_json};
+    use alembic_core::tree::read_value;
     use alembic_core::{
         FieldSchema, FieldType, JsonMap, Key, Node, Schema, TypeName, TypeSchema, Uid,
     };
@@ -2206,7 +2206,7 @@ schema { query: Query }
             .iter()
             .map(|(name, value)| {
                 let field_type = &type_schema.fields[name].r#type;
-                (name.clone(), read_value(field_type, value, &uid_from_json))
+                (name.clone(), read_value(field_type, value))
             })
             .collect()
     }
@@ -2219,7 +2219,7 @@ schema { query: Query }
             .iter()
             .map(|(name, value)| {
                 let field_type = &type_schema.fields[name].r#type;
-                (name.clone(), observed_value(field_type, value))
+                (name.clone(), read_value(field_type, value))
             })
             .collect()
     }

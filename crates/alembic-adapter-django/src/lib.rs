@@ -1282,14 +1282,16 @@ fn default_views_stub() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alembic_core::{FieldSchema, Inventory, JsonMap, Object, Tree, TypeName};
+    use alembic_core::authored::{Inventory, Object};
+    use alembic_core::{FieldSchema, JsonMap, Tree, TypeName};
     use serde_json::json;
     use tempfile::tempdir;
     use uuid::Uuid;
 
     /// emit `inventory` as the engine hands it over: joined with its schema.
     fn emit(app_dir: &Path, inventory: &Inventory, options: DjangoEmitOptions) -> Result<()> {
-        let tree = Tree::join(inventory).unwrap_or_else(|report| panic!("{:?}", report.errors));
+        let tree =
+            Tree::join(inventory.clone()).unwrap_or_else(|report| panic!("{:?}", report.errors));
         emit_django_app(app_dir, tree.schema(), tree.nodes(), options)
     }
 
@@ -1319,7 +1321,6 @@ mod tests {
             TypeName::new(type_name),
             JsonMap::from(fields),
         )
-        .unwrap()
     }
 
     fn field(r#type: FieldType) -> FieldSchema {
@@ -1925,7 +1926,7 @@ mod tests {
 
     #[test]
     fn a_field_the_schema_does_not_model_stays_in_attrs() {
-        let tree = Tree::join(&sample_inventory()).unwrap();
+        let tree = Tree::join(sample_inventory()).unwrap();
         let mut device = tree.nodes()[0].clone();
         device.fields.insert(
             "unmodelled".to_string(),

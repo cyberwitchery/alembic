@@ -3,14 +3,10 @@
 use crate::lift::{lift, UnresolvedCause, UnresolvedRef};
 use crate::state::StateStore;
 use crate::types::{Observation, Observer};
-use alembic_core::{Inventory, Object, Schema, TypeName};
+use crate::InputError;
+use alembic_core::{Node, Schema, Tree, TypeName};
 use anyhow::{anyhow, Result};
 use std::collections::{BTreeMap, BTreeSet};
-
-#[derive(Debug)]
-pub struct ImportReport {
-    pub inventory: Inventory,
-}
 
 /// observe a backend into an inventory, in the identity space state defines.
 ///
@@ -29,7 +25,7 @@ pub async fn import_inventory(
     schema: &Schema,
     types: &[TypeName],
     state: &StateStore,
-) -> Result<ImportReport> {
+) -> Result<Tree> {
     let observation = adapter.read(schema, types, state).await?;
     // validation could only call these unknown types, and import still holds
     // the list it asked for.
@@ -43,31 +39,19 @@ pub async fn import_inventory(
     unresolved_refs_to_result(&lifted.unresolved)?;
 
     let mut dropped = DroppedFields::new();
-    let mut keyed: Vec<(String, Object)> = lifted
+    let mut nodes: Vec<Node> = lifted
         .observed
         .into_objects()
         .into_iter()
-        .map(|observed| {
-            let mut object = observed.node.to_object();
-            project_fields(schema, &mut object, &mut dropped);
-            (observed.node.key().to_string(), object)
-        })
+        .map(|observed| observed.node)
         .collect();
+    for node in &mut nodes {
+        project_fields(schema, node, &mut dropped);
+    }
     // summarize the drops once, after every object has been projected.
     dropped.report();
-    keyed.sort_by(|(a_key, a), (b_key, b)| {
-        (a.type_name.as_str(), a_key).cmp(&(b.type_name.as_str(), b_key))
-    });
-
-    let inventory = Inventory {
-        schema: schema.clone(),
-        scope: None,
-        objects: keyed.into_iter().map(|(_, object)| object).collect(),
-    };
-    // imported objects carry no source, so `..._with_sources` would add nothing.
-    crate::report_to_result(crate::validate(&inventory))?;
-
-    Ok(ImportReport { inventory })
+    let tree = Tree::of(schema.clone(), nodes).map_err(InputError::Refused)?;
+    Ok(tree.sorted())
 }
 
 /// an observed type the schema does not declare. validation can only call it
@@ -165,19 +149,19 @@ fn unresolved_refs_to_result(unresolved: &[UnresolvedRef]) -> Result<()> {
     Err(anyhow!(message))
 }
 
-/// drop the fields of `object` its type does not declare, which a backend
+/// drop the fields of `node` its type does not declare, which a backend
 /// returns whether they are server-computed (`dcim.cable.last_updated`) or
 /// ones the `-f` leaves out, and which validation would refuse as extra.
-fn project_fields(schema: &Schema, object: &mut Object, dropped: &mut DroppedFields) {
-    let Some(type_schema) = schema.types.get(object.type_name.as_str()) else {
+fn project_fields(schema: &Schema, node: &mut Node, dropped: &mut DroppedFields) {
+    let Some(type_schema) = schema.types.get(node.type_name().as_str()) else {
         return;
     };
-    let type_name = object.type_name.as_str();
-    object.fields.retain(|field, _| {
+    let ty = node.ty.clone();
+    node.fields.retain(|field, _| {
         if type_schema.fields.contains_key(field) {
             true
         } else {
-            dropped.record(type_name, field);
+            dropped.record(ty.name.as_str(), field);
             false
         }
     });
@@ -223,7 +207,8 @@ mod tests {
     use alembic_adapter_sdk::StateData;
     use alembic_core::tree::Type;
     use alembic_core::{
-        uid_v5, BackendId, FieldSchema, FieldType, JsonMap, Key, Observed, TypeSchema, Uid,
+        uid_v5, BackendId, FieldSchema, FieldType, JsonMap, Key, Observed, Ref, TypeSchema, Uid,
+        Value,
     };
     use async_trait::async_trait;
     use futures::executor::block_on;
@@ -235,7 +220,7 @@ mod tests {
     // so the log-capturing test can rebuild that cache under its own subscriber.
     static IMPORT_LOCK: Mutex<()> = Mutex::new(());
 
-    fn import_unlocked(adapter: &dyn Observer, schema: &Schema) -> ImportReport {
+    fn import_unlocked(adapter: &dyn Observer, schema: &Schema) -> Tree {
         let stateless = StateStore::new(None, StateData::default());
         block_on(import_inventory(adapter, schema, &[], &stateless)).unwrap()
     }
@@ -244,7 +229,7 @@ mod tests {
         adapter: &dyn Observer,
         schema: &Schema,
         state: &StateStore,
-    ) -> Result<ImportReport> {
+    ) -> Result<Tree> {
         let _guard = IMPORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         block_on(import_inventory(adapter, schema, &[], state))
     }
@@ -393,7 +378,7 @@ mod tests {
         .unwrap()
     }
 
-    fn import(observation: Observation, schema: &Schema) -> ImportReport {
+    fn import(observation: Observation, schema: &Schema) -> Tree {
         let _guard = IMPORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         import_unlocked(&MockAdapter { observation }, schema)
     }
@@ -405,19 +390,17 @@ mod tests {
             .to_string()
     }
 
-    fn object_of<'a>(report: &'a ImportReport, type_name: &str) -> &'a Object {
+    fn object_of<'a>(report: &'a Tree, type_name: &str) -> &'a Node {
         report
-            .inventory
-            .objects
+            .nodes()
             .iter()
-            .find(|object| object.type_name.as_str() == type_name)
+            .find(|object| object.type_name().as_str() == type_name)
             .unwrap_or_else(|| panic!("no {type_name} in the imported inventory"))
     }
 
-    /// the uid `object`'s key derives under `schema`.
-    fn key_uid(schema: &Schema, object: &Object) -> Uid {
-        let key = Key::read(&schema.types[object.type_name.as_str()], &object.fields).unwrap();
-        uid_v5(object.type_name.as_str(), &key.to_string())
+    /// the uid `node`'s key derives.
+    fn key_uid(node: &Node) -> Uid {
+        uid_v5(node.type_name().as_str(), &node.key().to_string())
     }
 
     #[test]
@@ -465,23 +448,22 @@ mod tests {
         let report = run_import_with_state(&adapter, &schema, &state).unwrap();
         let named = |name: &str| {
             report
-                .inventory
-                .objects
+                .nodes()
                 .iter()
-                .find(|o| o.fields.get("name") == Some(&json!(name)))
+                .find(|o| o.fields.get("name") == Some(&Value::Json(json!(name))))
                 .unwrap()
         };
         assert_eq!(named("renamed").uid, authored);
         let fresh = named("fresh");
         assert_eq!(
             fresh.uid,
-            key_uid(&schema, fresh),
+            key_uid(fresh),
             "an object state never met is minted from its first-sight (type, key)"
         );
 
         // repeated stateful import converges: same state, same answer.
         let again = run_import_with_state(&adapter, &schema, &state).unwrap();
-        assert_eq!(report.inventory.objects, again.inventory.objects);
+        assert_eq!(report.nodes(), again.nodes());
     }
 
     #[test]
@@ -518,7 +500,7 @@ mod tests {
         assert_eq!(object_of(&report, "dcim.site").uid, authored);
         assert_eq!(
             object_of(&report, "dcim.device").fields.get("site"),
-            Some(&json!(authored.to_string()))
+            Some(&Value::Ref(Ref::new("dcim.site", authored)))
         );
     }
 
@@ -570,24 +552,18 @@ mod tests {
 
             assert_eq!(
                 interface.fields.get("device"),
-                Some(&json!(device.uid.to_string())),
+                Some(&Value::Ref(Ref::new("a.device", device.uid))),
                 "b.interface.device resolves to the device uid"
             );
             assert_eq!(
                 interface.uid,
-                key_uid(&schema, interface),
+                key_uid(interface),
                 "b.interface uid derives from the resolved key"
             );
             assert_eq!(
                 object_of(&report, "c.cable").fields.get("interface"),
-                Some(&json!(interface.uid.to_string())),
+                Some(&Value::Ref(Ref::new("b.interface", interface.uid))),
                 "the cable names the uid the interface's resolved key derives"
-            );
-            let validation = alembic_core::validate_inventory(&report.inventory);
-            assert!(
-                validation.errors.is_empty(),
-                "imported inventory must validate: {:?}",
-                validation.errors
             );
         }
     }
@@ -822,7 +798,7 @@ mod tests {
         );
         let report = import(observation, &schema);
 
-        let object = &report.inventory.objects[0];
+        let object = &report.nodes()[0];
         assert!(
             object.fields.contains_key("label"),
             "declared field is kept"
@@ -831,7 +807,7 @@ mod tests {
             !object.fields.contains_key("last_updated"),
             "undeclared field is dropped"
         );
-        assert_eq!(object.fields.get("cable"), Some(&json!("c1")));
+        assert_eq!(object.fields.get("cable"), Some(&Value::str("c1")));
     }
 
     #[test]
@@ -948,7 +924,7 @@ mod tests {
         let (report, logged) =
             crate::test_log::capture(|| import_unlocked(&MockAdapter { observation }, &schema));
 
-        assert_eq!(report.inventory.objects.len(), 3);
+        assert_eq!(report.nodes().len(), 3);
         // one line per type, each field named once however many objects carry it.
         assert_eq!(
             logged.matches("dropped undeclared fields from").count(),

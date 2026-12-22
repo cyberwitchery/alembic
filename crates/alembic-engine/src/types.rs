@@ -852,19 +852,35 @@ mod tests {
         let leaf = json!({ "str": "leaf01" });
         let cases = [
             (
-                plan_creating("dcim.device", &["name"], json!({ "name": leaf, "units": { "str": "2" } })),
-                r#"ops[0]: invalid value for dcim.device.units: expected int, got string"#,
+                plan_creating(
+                    "dcim.device",
+                    &["name"],
+                    json!({ "name": leaf, "units": { "str": "2" } }),
+                ),
+                r#"ops[0]: invalid value for dcim.device.units: expected int, got {"str":"2"}"#,
             ),
             (
-                plan_creating("dcim.device", &["name"], json!({ "name": leaf, "units": { "json": 2 } })),
+                plan_creating(
+                    "dcim.device",
+                    &["name"],
+                    json!({ "name": leaf, "units": { "json": 2 } }),
+                ),
                 r#"ops[0]: invalid value for dcim.device.units: expected int, got {"json":2}"#,
             ),
             (
-                plan_creating("dcim.device", &["name"], json!({ "name": leaf, "site": site_ref("ipam.vlan") })),
-                "ops[0]: reference type mismatch dcim.device.site -> 00000000-0000-0000-0000-000000000001 (expected dcim.site, got ipam.vlan)",
+                plan_creating(
+                    "dcim.device",
+                    &["name"],
+                    json!({ "name": leaf, "site": site_ref("ipam.vlan") }),
+                ),
+                r#"ops[0]: invalid value for dcim.device.site: expected ref(dcim.site), got {"ref":{"id":"00000000-0000-0000-0000-000000000001","type":"ipam.vlan"}}"#,
             ),
             (
-                plan_creating("dcim.device", &["name"], json!({ "name": leaf, "serial": { "str": "x1" } })),
+                plan_creating(
+                    "dcim.device",
+                    &["name"],
+                    json!({ "name": leaf, "serial": { "str": "x1" } }),
+                ),
                 "ops[0]: extra field dcim.device.serial",
             ),
             (

@@ -670,10 +670,11 @@ mod tests {
     use crate::state::StateStore;
     use crate::types::{Observation, ObservedObject, ObservedState};
     use alembic_adapter_sdk::{BackendId, StateData};
-    use alembic_core::tree::{read_value, uid_from_json};
+    use alembic_core::authored::Inventory;
+    use alembic_core::tree::read_value;
     use alembic_core::{
-        uid_v5, FieldSchema, FieldType, Inventory, Key, Observed, Ref, Schema, Tree, Type,
-        TypeName, TypeSchema, Uid,
+        uid_v5, FieldSchema, FieldType, Key, Observed, Ref, Schema, Tree, Type, TypeName,
+        TypeSchema, Uid,
     };
     use serde_json::json;
     use std::collections::BTreeMap;
@@ -806,7 +807,7 @@ mod tests {
             ),
         ];
         for (r#type, existing, desired, changed) in cases {
-            let typed = |raw: &serde_json::Value| read_value(&r#type, raw, &uid_from_json);
+            let typed = |raw: &serde_json::Value| read_value(&r#type, raw);
             let changes = diff_fields(
                 &make_attrs(&[("f", typed(&existing))]),
                 &make_attrs(&[("f", typed(&desired))]),
@@ -874,13 +875,13 @@ mod tests {
             }],
         }))
         .unwrap();
-        Tree::join(&inventory).unwrap()
+        Tree::join(inventory).unwrap()
     }
 
     /// what a backend returns for the site of `asn_tree`, read by the schema.
     fn asn_read(tree: &Tree, raw: serde_json::Value) -> ObservedState {
         let observed = Observed::read(
-            tree.ty("dcim.site").unwrap(),
+            &tree.nodes()[0].ty,
             &tree.schema().types["dcim.site"],
             Some(BackendId::Int(100)),
             &serde_json::from_value(raw).unwrap(),

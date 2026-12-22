@@ -27,9 +27,10 @@ impl NautobotAdapter {
 mod tests {
     use super::NautobotAdapter;
     use alembic_adapter_sdk::{BackendId, FieldChange, Op};
+    use alembic_core::authored::{Inventory, Object};
     use alembic_core::{
-        FieldSchema, FieldType, Fields, Inventory, JsonMap, Key, Node, Object, Ref, Schema, Tree,
-        TypeName, TypeSchema, Uid, Value,
+        FieldSchema, FieldType, Fields, JsonMap, Key, Node, Ref, Schema, Tree, TypeName,
+        TypeSchema, Uid, Value,
     };
     use alembic_engine::{lift, Emitter, Observer, StateStore};
     use httpmock::Method::{DELETE, GET, PATCH, POST};
@@ -80,9 +81,13 @@ mod tests {
         let inventory = Inventory {
             schema: schema.clone(),
             scope: None,
-            objects: vec![Object::new(uid(1), TypeName::new("dcim.site"), attrs(fields)).unwrap()],
+            objects: vec![Object::new(
+                uid(1),
+                TypeName::new("dcim.site"),
+                attrs(fields),
+            )],
         };
-        Tree::join(&inventory).unwrap().nodes()[0].clone()
+        Tree::join(inventory).unwrap().nodes()[0].clone()
     }
 
     fn page(results: serde_json::Value) -> serde_json::Value {
@@ -2053,13 +2058,7 @@ mod tests {
         );
 
         // and core accepts what came back against the schema that declared it.
-        let inventory = Inventory {
-            scope: None,
-            schema,
-            objects: vec![object.node.to_object()],
-        };
-        let report = alembic_core::validate_inventory(&inventory);
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        Tree::of(schema, vec![object.node.clone()]).unwrap();
     }
 
     #[tokio::test]

@@ -1,8 +1,11 @@
 //! validation utilities for the ir.
 
-use crate::ir::BackendId;
-use crate::ir::{FieldFormat, FieldType, Inventory, Object, Schema, SourceLocation, TypeName, Uid};
-use crate::tree::{self, Fields, Key, Misfit, NoUid, Node, Observed, Ref, Value as Read};
+use crate::authored::{self, Inventory};
+use crate::ir::{
+    BackendId, FieldFormat, FieldSchema, FieldType, JsonMap, Schema, SourceLocation, TypeName,
+    TypeSchema, Uid,
+};
+use crate::tree::{self, Fields, Misfit, Node, Observed, Ref, RefId, Type, Value as Read};
 use ipnet::IpNet;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -10,7 +13,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::IpAddr;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use thiserror::Error;
 
 /// validation errors emitted during graph validation.
@@ -115,137 +118,33 @@ pub enum ValidationError {
 }
 
 impl ValidationError {
-    /// return the uid associated with this error, if any.
-    pub fn uid(&self) -> Option<Uid> {
+    /// the type whose declaration, or whose scope, the error is about.
+    fn declared_type(&self) -> Option<&str> {
         match self {
-            ValidationError::DuplicateUid(uid) => Some(*uid),
-            ValidationError::MissingReference { target, .. } => Some(*target),
-            ValidationError::ReferenceTypeMismatch { target, .. } => Some(*target),
-            // exhaustive on purpose (no `_`): a new variant that carries a uid must
-            // be classified here rather than silently returning None.
-            ValidationError::DuplicateKey(_)
-            | ValidationError::MissingType
-            | ValidationError::MissingKeyField { .. }
-            | ValidationError::MissingField { .. }
-            | ValidationError::ExtraField { .. }
-            | ValidationError::InvalidValue { .. }
-            | ValidationError::InvalidUidExpression { .. }
-            | ValidationError::UnknownType(_)
-            | ValidationError::UnknownRefTarget { .. }
-            | ValidationError::InvalidSchemaPattern { .. }
-            | ValidationError::ConstraintOnNonStringField { .. }
-            | ValidationError::ConflictingFormat { .. }
-            | ValidationError::EmptyEnum { .. }
-            | ValidationError::NonScalarKeyField { .. }
-            | ValidationError::NullableKeyField { .. }
-            | ValidationError::EmptyKey { .. }
-            | ValidationError::UnknownKeyField { .. }
-            | ValidationError::DuplicateKeyField { .. }
-            | ValidationError::ScopeUnknownType { .. }
-            | ValidationError::ScopeNonKeyField { .. }
-            | ValidationError::ScopeInvalidValue { .. } => None,
-        }
-    }
-
-    /// return a key-like string associated with this error, if any.
-    pub fn key_hint(&self) -> Option<String> {
-        match self {
-            ValidationError::DuplicateKey(key) => {
-                if let Some((_, k)) = key.split_once("::") {
-                    Some(k.to_string())
-                } else {
-                    Some(key.clone())
-                }
-            }
-            // exhaustive on purpose (see uid())
-            ValidationError::DuplicateUid(_)
-            | ValidationError::MissingType
-            | ValidationError::MissingKeyField { .. }
-            | ValidationError::MissingField { .. }
-            | ValidationError::ExtraField { .. }
-            | ValidationError::InvalidValue { .. }
-            | ValidationError::InvalidUidExpression { .. }
-            | ValidationError::UnknownType(_)
-            | ValidationError::MissingReference { .. }
-            | ValidationError::ReferenceTypeMismatch { .. }
-            | ValidationError::UnknownRefTarget { .. }
-            | ValidationError::InvalidSchemaPattern { .. }
-            | ValidationError::ConstraintOnNonStringField { .. }
-            | ValidationError::ConflictingFormat { .. }
-            | ValidationError::EmptyEnum { .. }
-            | ValidationError::NonScalarKeyField { .. }
-            | ValidationError::NullableKeyField { .. }
-            | ValidationError::EmptyKey { .. }
-            | ValidationError::UnknownKeyField { .. }
-            | ValidationError::DuplicateKeyField { .. }
-            | ValidationError::ScopeUnknownType { .. }
-            | ValidationError::ScopeNonKeyField { .. }
-            | ValidationError::ScopeInvalidValue { .. } => None,
-        }
-    }
-
-    /// return the type name associated with this error, if any.
-    pub fn type_hint(&self) -> Option<String> {
-        match self {
-            ValidationError::UnknownType(t) => Some(t.clone()),
-            ValidationError::MissingKeyField { type_name, .. }
-            | ValidationError::MissingField { type_name, .. }
-            | ValidationError::ExtraField { type_name, .. }
-            | ValidationError::UnknownRefTarget { type_name, .. }
-            | ValidationError::InvalidSchemaPattern { type_name, .. }
-            | ValidationError::ConstraintOnNonStringField { type_name, .. }
-            | ValidationError::ConflictingFormat { type_name, .. }
-            | ValidationError::EmptyEnum { type_name, .. }
-            | ValidationError::NonScalarKeyField { type_name, .. }
-            | ValidationError::NullableKeyField { type_name, .. }
-            | ValidationError::EmptyKey { type_name }
-            | ValidationError::UnknownKeyField { type_name, .. }
-            | ValidationError::DuplicateKeyField { type_name, .. }
-            | ValidationError::ScopeUnknownType { type_name }
-            | ValidationError::ScopeNonKeyField { type_name, .. }
-            | ValidationError::ScopeInvalidValue { type_name, .. } => Some(type_name.clone()),
-            ValidationError::InvalidValue { field, .. }
-            | ValidationError::InvalidUidExpression { field, .. } => {
-                field.split('.').next().map(|s| s.to_string())
-            }
-            ValidationError::MissingReference { field, .. }
-            | ValidationError::ReferenceTypeMismatch { field, .. } => {
-                field.split('.').next().map(|s| s.to_string())
-            }
-            ValidationError::DuplicateKey(key) => key.split("::").next().map(|s| s.to_string()),
-            // exhaustive on purpose (see uid())
-            ValidationError::DuplicateUid(_) | ValidationError::MissingType => None,
-        }
-    }
-
-    /// return the dotted field path for this error, if any.
-    pub fn field(&self) -> Option<&str> {
-        match self {
-            ValidationError::InvalidValue { field, .. }
-            | ValidationError::InvalidUidExpression { field, .. }
-            | ValidationError::MissingReference { field, .. }
-            | ValidationError::ReferenceTypeMismatch { field, .. } => Some(field),
-            // exhaustive on purpose (see uid())
-            ValidationError::DuplicateUid(_)
-            | ValidationError::DuplicateKey(_)
-            | ValidationError::MissingType
-            | ValidationError::MissingKeyField { .. }
-            | ValidationError::MissingField { .. }
-            | ValidationError::ExtraField { .. }
-            | ValidationError::UnknownType(_)
-            | ValidationError::UnknownRefTarget { .. }
-            | ValidationError::InvalidSchemaPattern { .. }
-            | ValidationError::ConstraintOnNonStringField { .. }
-            | ValidationError::ConflictingFormat { .. }
-            | ValidationError::EmptyEnum { .. }
-            | ValidationError::NonScalarKeyField { .. }
-            | ValidationError::NullableKeyField { .. }
-            | ValidationError::EmptyKey { .. }
-            | ValidationError::UnknownKeyField { .. }
-            | ValidationError::DuplicateKeyField { .. }
-            | ValidationError::ScopeUnknownType { .. }
-            | ValidationError::ScopeNonKeyField { .. }
-            | ValidationError::ScopeInvalidValue { .. } => None,
+            Self::UnknownRefTarget { type_name, .. }
+            | Self::InvalidSchemaPattern { type_name, .. }
+            | Self::ConstraintOnNonStringField { type_name, .. }
+            | Self::ConflictingFormat { type_name, .. }
+            | Self::EmptyEnum { type_name, .. }
+            | Self::NonScalarKeyField { type_name, .. }
+            | Self::NullableKeyField { type_name, .. }
+            | Self::EmptyKey { type_name, .. }
+            | Self::UnknownKeyField { type_name, .. }
+            | Self::DuplicateKeyField { type_name, .. }
+            | Self::ScopeUnknownType { type_name, .. }
+            | Self::ScopeNonKeyField { type_name, .. }
+            | Self::ScopeInvalidValue { type_name, .. } => Some(type_name),
+            Self::DuplicateUid(_)
+            | Self::DuplicateKey(_)
+            | Self::MissingType
+            | Self::MissingKeyField { .. }
+            | Self::MissingField { .. }
+            | Self::ExtraField { .. }
+            | Self::InvalidValue { .. }
+            | Self::InvalidUidExpression { .. }
+            | Self::UnknownType(_)
+            | Self::MissingReference { .. }
+            | Self::ReferenceTypeMismatch { .. } => None,
         }
     }
 }
@@ -255,19 +154,6 @@ impl ValidationError {
 pub struct LocatedError {
     pub error: ValidationError,
     pub source: Option<SourceLocation>,
-}
-
-impl LocatedError {
-    pub fn new(error: ValidationError) -> Self {
-        Self {
-            error,
-            source: None,
-        }
-    }
-
-    pub fn with_source(error: ValidationError, source: Option<SourceLocation>) -> Self {
-        Self { error, source }
-    }
 }
 
 impl fmt::Display for LocatedError {
@@ -280,223 +166,198 @@ impl fmt::Display for LocatedError {
     }
 }
 
-/// aggregated validation report.
-#[derive(Debug, Default, Clone)]
-pub struct ValidationReport {
-    pub errors: Vec<ValidationError>,
-}
-
-/// a validation report whose errors carry their source location: the document
-/// form of [`ValidationReport`], and what `alembic validate --output` writes.
-///
-/// `Deserialize` is here so a consumer can read a written report back; it is
-/// never a way to feed errors into validation.
+/// everything validation found, each error with the place it is about. it is
+/// also the document `alembic validate --output` writes.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LocatedReport {
+pub struct ValidationReport {
     pub errors: Vec<LocatedError>,
 }
 
-impl ValidationReport {
-    /// return true when no errors are present.
-    pub fn is_ok(&self) -> bool {
-        self.errors.is_empty()
-    }
-
-    /// return true when errors are present.
-    pub fn is_err(&self) -> bool {
-        !self.errors.is_empty()
-    }
-
-    /// enrich errors with source locations from the inventory's objects.
-    ///
-    /// this matches errors to objects based on UIDs, types, and keys,
-    /// and attaches the object's source location to the error.
-    pub fn with_sources(self, inventory: &Inventory) -> Vec<LocatedError> {
-        let objects = &inventory.objects;
-        let uid_to_source: BTreeMap<Uid, Option<SourceLocation>> =
-            objects.iter().map(|o| (o.uid, o.source.clone())).collect();
-        let key_to_source: BTreeMap<String, Option<SourceLocation>> = objects
-            .iter()
-            .filter_map(|o| {
-                let label = key_label(&inventory.schema, o, &BTreeMap::new())?;
-                Some((label, o.source.clone()))
-            })
-            .collect();
-        let type_to_source: BTreeMap<String, Option<SourceLocation>> = objects
-            .iter()
-            .filter_map(|o| o.source.clone().map(|s| (o.type_name.to_string(), Some(s))))
-            .collect();
-        let known_types: BTreeSet<&str> = objects.iter().map(|o| o.type_name.as_str()).collect();
-
+impl fmt::Display for ValidationReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("validation failed:\n")?;
         self.errors
-            .into_iter()
-            .map(|error| {
-                let source = error
-                    .uid()
-                    // only DuplicateUid's uid is the offending object; ref errors' uid is the referent.
-                    .filter(|_| matches!(error, ValidationError::DuplicateUid(_)))
-                    .and_then(|uid| uid_to_source.get(&uid).cloned().flatten())
-                    .or_else(|| {
-                        error.key_hint().and_then(|_| {
-                            if let ValidationError::DuplicateKey(key) = &error {
-                                key_to_source.get(key).cloned().flatten()
-                            } else {
-                                None
-                            }
-                        })
-                    })
-                    .or_else(|| {
-                        // type names contain dots, so match the longest known type that prefixes `field`.
-                        if let Some(field) = error.field() {
-                            known_types
-                                .iter()
-                                .filter(|t| {
-                                    field.strip_prefix(**t).is_some_and(|rest| {
-                                        rest.is_empty() || rest.starts_with('.')
-                                    })
-                                })
-                                .max_by_key(|t| t.len())
-                                .and_then(|t| type_to_source.get(*t).cloned().flatten())
-                        } else {
-                            error
-                                .type_hint()
-                                .and_then(|t| type_to_source.get(&t).cloned().flatten())
-                        }
-                    });
-                LocatedError::with_source(error, source)
-            })
-            .collect()
-    }
-
-    /// the report as a located document, ready to serialize.
-    ///
-    /// an empty report locates to an empty `errors` list rather than to nothing,
-    /// so a passing run still has a report to write.
-    pub fn located(self, inventory: &Inventory) -> LocatedReport {
-        LocatedReport {
-            errors: self.with_sources(inventory),
-        }
+            .iter()
+            .try_for_each(|error| writeln!(f, "- {error}"))
     }
 }
 
-/// `type::key` for an object whose type is declared and whose key fields are
-/// all there: what a duplicate key is reported under. a ref in the key names
-/// what `aliases` maps it to.
-fn key_label(schema: &Schema, object: &Object, aliases: &BTreeMap<Uid, Uid>) -> Option<String> {
-    let type_schema = schema.types.get(object.type_name.as_str())?;
-    let Key(fields) = Key::read(type_schema, &object.fields)?;
-    let key: Key = fields
-        .into_iter()
-        .map(|(field, value)| {
-            let value = value.map_refs(&mut |reference: Ref| {
-                Read::Ref(Ref {
-                    id: aliases.get(&reference.id).copied().unwrap_or(reference.id),
-                    ..reference
-                })
-            });
-            (field, value)
-        })
-        .collect::<Fields>()
-        .into();
-    Some(format!("{}::{key}", object.type_name))
-}
+impl std::error::Error for ValidationReport {}
 
-/// validate uniqueness and reference integrity for the given inventory.
-pub fn validate_inventory(inventory: &Inventory) -> ValidationReport {
-    join(inventory, &BTreeMap::new()).report
-}
-
-/// what joining an inventory with its schema gives. the nodes are every object
-/// only when the report is empty.
-pub(crate) struct Joined {
-    pub(crate) nodes: Vec<Node>,
-    pub(crate) scope: Option<tree::Scope>,
-    pub(crate) report: ValidationReport,
-}
-
-/// check `inventory` and join each object with its type. a ref that writes a
-/// key of `aliases` names the object the entry maps it to.
-pub(crate) fn join(inventory: &Inventory, aliases: &BTreeMap<Uid, Uid>) -> Joined {
-    let mut report = ValidationReport::default();
-    let mut seen_uids = BTreeSet::new();
-    let mut seen_keys = BTreeSet::new();
-    // what a ref names, by the uid it writes.
-    let mut named = BTreeMap::new();
-
-    for object in &inventory.objects {
-        if object.type_name.is_empty() {
-            report.errors.push(ValidationError::MissingType);
-        }
-        if !seen_uids.insert(object.uid) {
-            report
-                .errors
-                .push(ValidationError::DuplicateUid(object.uid));
-        }
-        if let Some(key) = key_label(&inventory.schema, object, aliases) {
-            if !seen_keys.insert(key.clone()) {
-                report.errors.push(ValidationError::DuplicateKey(key));
-            }
-        }
-        named.insert(object.uid, Ref::new(object.type_name.as_str(), object.uid));
-    }
-    // every alias is read against the objects, so an alias of an alias is not
-    // followed.
-    let renamed: Vec<_> = aliases
-        .iter()
-        .map(|(alias, uid)| (*alias, named.get(uid).cloned()))
-        .collect();
-    for (alias, object) in renamed {
-        match object {
-            Some(object) => named.insert(alias, object),
-            None => named.remove(&alias),
-        };
-    }
-
-    validate_schema_ref_targets(&inventory.schema, &mut report);
-    let pattern_cache = compile_schema_patterns(&inventory.schema, &mut report);
-    validate_schema_constraint_types(&inventory.schema, &mut report);
-    validate_schema_format_agreement(&inventory.schema, &mut report);
-    validate_schema_enums(&inventory.schema, &mut report);
-    validate_schema_keys(&inventory.schema, &mut report);
+/// read every object of `inventory` into a node. a ref that writes a key of
+/// `aliases` names the object the entry maps it to.
+pub(crate) fn join(
+    inventory: &Inventory,
+    aliases: &BTreeMap<Uid, Uid>,
+) -> Result<(Option<tree::Scope>, Vec<Node>), ValidationReport> {
+    let schema = &inventory.schema;
+    let mut declared = Vec::new();
+    let patterns = validate_schema(schema, &mut declared);
     let scope = inventory
         .scope
         .as_ref()
-        .map(|scope| read_scope(scope, &inventory.schema, &pattern_cache, &mut report));
-    validate_schema_types(&inventory.schema, &inventory.objects, &mut report);
-    let types = tree::types(&inventory.schema);
-    let mut nodes = Vec::new();
-    for object in &inventory.objects {
-        let Some(type_schema) = inventory.schema.types.get(object.type_name.as_str()) else {
-            continue;
+        .map(|scope| read_scope(scope, schema, &patterns, &mut declared));
+
+    let types = tree::types(schema);
+    let mut errors = Vec::new();
+    let mut nodes = Vec::with_capacity(inventory.objects.len());
+    for (position, object) in inventory.objects.iter().enumerate() {
+        let mut found = Vec::new();
+        let name = object.type_name.as_str();
+        // an object that does not read is still a node, so what refers to it
+        // is not reported for it.
+        let (ty, fields) = match (types.get(name), schema.types.get(name)) {
+            (Some(ty), Some(type_schema)) => {
+                let raw = &object.fields;
+                let read = read_fields(&object.type_name, type_schema, raw, &patterns, &mut found);
+                (ty.clone(), renamed(read, aliases))
+            }
+            _ => {
+                found.push(undeclared(&object.type_name));
+                (Type::new(name, Vec::<String>::new()).into(), Fields::new())
+            }
         };
-        let Some(ty) = types.get(object.type_name.as_str()) else {
-            continue;
-        };
-        let errors = report.errors.len();
-        let fields = read_object(object, type_schema, &named, &pattern_cache, &mut report);
-        if report.errors.len() == errors {
-            nodes.push(Node {
-                uid: object.uid,
-                ty: Arc::clone(ty),
-                fields,
-                source: object.source.clone(),
+        errors.extend(found.into_iter().map(|error| (position, error)));
+        nodes.push(Node {
+            uid: object.uid,
+            ty,
+            fields,
+            source: object.source.clone(),
+        });
+    }
+    errors.extend(link(&nodes));
+    report(declared, errors, &nodes)?;
+    Ok((scope, nodes))
+}
+
+/// hold nodes that were not read from a file to what [`join`] holds a file's
+/// objects to.
+pub(crate) fn check(schema: &Schema, nodes: &[Node]) -> Result<(), ValidationReport> {
+    let mut declared = Vec::new();
+    validate_schema(schema, &mut declared);
+    let mut errors = check_nodes(schema, nodes);
+    errors.extend(link(nodes));
+    report(declared, errors, nodes)
+}
+
+/// the errors as a report: those about a declaration first, at an object of
+/// the type, then each node's own, where it is written.
+fn report(
+    declared: Vec<ValidationError>,
+    mut errors: Vec<(usize, ValidationError)>,
+    nodes: &[Node],
+) -> Result<(), ValidationReport> {
+    if declared.is_empty() && errors.is_empty() {
+        return Ok(());
+    }
+    errors.sort_by_key(|(position, _)| *position);
+    let of_type = |name: &str| nodes.iter().find(|node| node.type_name().as_str() == name);
+    let declared = declared.into_iter().map(|error| LocatedError {
+        source: error
+            .declared_type()
+            .and_then(of_type)
+            .and_then(|node| node.source.clone()),
+        error,
+    });
+    let own = errors.into_iter().map(|(position, error)| LocatedError {
+        error,
+        source: nodes[position].source.clone(),
+    });
+    Err(ValidationReport {
+        errors: declared.chain(own).collect(),
+    })
+}
+
+/// `fields` with each ref naming what `aliases` maps it to.
+fn renamed(fields: Fields, aliases: &BTreeMap<Uid, Uid>) -> Fields {
+    if aliases.is_empty() {
+        return fields;
+    }
+    let rename = &mut |reference: Ref| {
+        Read::Ref(Ref {
+            id: aliases.get(&reference.id).copied().unwrap_or(reference.id),
+            ..reference
+        })
+    };
+    fields
+        .into_iter()
+        .map(|(field, value)| (field, value.map_refs(rename)))
+        .collect()
+}
+
+/// what `nodes` are to each other: no two share a uid or a key, and every ref
+/// names one of them, of the type its field targets.
+fn link(nodes: &[Node]) -> Vec<(usize, ValidationError)> {
+    let mut errors = Vec::new();
+    let mut by_uid = BTreeMap::new();
+    let mut keys = BTreeSet::new();
+    for (position, node) in nodes.iter().enumerate() {
+        if by_uid.insert(node.uid, node.type_name()).is_some() {
+            errors.push((position, ValidationError::DuplicateUid(node.uid)));
+        }
+        let key = node.key();
+        // a key short of a field is reported for the field.
+        let whole = !key.is_empty() && key.iter().count() == node.ty.key.len();
+        let label = format!("{}::{key}", node.type_name());
+        if whole && !keys.insert(label.clone()) {
+            errors.push((position, ValidationError::DuplicateKey(label)));
+        }
+    }
+    for (position, node) in nodes.iter().enumerate() {
+        for (field, value) in &node.fields {
+            value.for_each_ref(&mut |reference| {
+                let field = || format!("{}.{field}", node.type_name());
+                let error = match by_uid.get(&reference.id) {
+                    None => ValidationError::MissingReference {
+                        field: field(),
+                        target: reference.id,
+                    },
+                    Some(actual) if **actual != reference.target => {
+                        ValidationError::ReferenceTypeMismatch {
+                            field: field(),
+                            target: reference.id,
+                            expected: reference.target.to_string(),
+                            actual: actual.to_string(),
+                        }
+                    }
+                    Some(_) => return,
+                };
+                errors.push((position, error));
             });
         }
     }
+    errors
+}
 
-    Joined {
-        nodes,
-        scope,
-        report,
+fn undeclared(type_name: &TypeName) -> ValidationError {
+    if type_name.is_empty() {
+        ValidationError::MissingType
+    } else {
+        ValidationError::UnknownType(type_name.to_string())
     }
+}
+
+/// check a schema on its own, before any object is read by it.
+pub fn check_schema(schema: &Schema) -> Vec<ValidationError> {
+    let mut errors = Vec::new();
+    validate_schema(schema, &mut errors);
+    errors
+}
+
+/// check a schema, answering its compiled patterns.
+fn validate_schema(schema: &Schema, errors: &mut Vec<ValidationError>) -> BTreeMap<String, Regex> {
+    validate_schema_ref_targets(schema, errors);
+    let patterns = compile_schema_patterns(schema, errors);
+    validate_schema_constraint_types(schema, errors);
+    validate_schema_format_agreement(schema, errors);
+    validate_schema_enums(schema, errors);
+    validate_schema_keys(schema, errors);
+    patterns
 }
 
 /// walk every declared field in the schema. the schema-level validators share
 /// this traversal.
-fn for_each_schema_field(
-    schema: &Schema,
-    mut visit: impl FnMut(&str, &str, &crate::ir::FieldSchema),
-) {
+fn for_each_schema_field(schema: &Schema, mut visit: impl FnMut(&str, &str, &FieldSchema)) {
     for (type_name, type_schema) in &schema.types {
         for (field, field_schema) in &type_schema.fields {
             visit(type_name, field, field_schema);
@@ -511,9 +372,9 @@ fn for_each_schema_field(
 /// would otherwise pass schema validation and only surface later as misleading
 /// per-object reference errors. this catches the mistake at the schema level,
 /// attributed to the declaring type and field.
-fn validate_schema_ref_targets(schema: &Schema, report: &mut ValidationReport) {
+fn validate_schema_ref_targets(schema: &Schema, errors: &mut Vec<ValidationError>) {
     for_each_schema_field(schema, |type_name, field, field_schema| {
-        validate_field_ref_targets(schema, type_name, field, &field_schema.r#type, report);
+        validate_field_ref_targets(schema, type_name, field, &field_schema.r#type, errors);
     });
 }
 
@@ -524,12 +385,12 @@ fn validate_field_ref_targets(
     type_name: &str,
     field: &str,
     field_type: &FieldType,
-    report: &mut ValidationReport,
+    errors: &mut Vec<ValidationError>,
 ) {
     match field_type {
         FieldType::Ref { target } | FieldType::ListRef { target } => {
             if !schema.types.contains_key(target) {
-                report.errors.push(ValidationError::UnknownRefTarget {
+                errors.push(ValidationError::UnknownRefTarget {
                     type_name: type_name.to_string(),
                     field: field.to_string(),
                     target: target.to_string(),
@@ -537,10 +398,10 @@ fn validate_field_ref_targets(
             }
         }
         FieldType::List { item } => {
-            validate_field_ref_targets(schema, type_name, field, item, report);
+            validate_field_ref_targets(schema, type_name, field, item, errors);
         }
         FieldType::Map { value } => {
-            validate_field_ref_targets(schema, type_name, field, value, report);
+            validate_field_ref_targets(schema, type_name, field, value, errors);
         }
         FieldType::String
         | FieldType::Text
@@ -565,7 +426,7 @@ fn validate_field_ref_targets(
 /// reported here as `InvalidSchemaPattern` and left out, so the per-object pass skips it.
 fn compile_schema_patterns(
     schema: &Schema,
-    report: &mut ValidationReport,
+    errors: &mut Vec<ValidationError>,
 ) -> BTreeMap<String, Regex> {
     let mut cache = BTreeMap::new();
     for_each_schema_field(schema, |type_name, field, field_schema| {
@@ -579,7 +440,7 @@ fn compile_schema_patterns(
             Ok(regex) => {
                 cache.insert(pattern.clone(), regex);
             }
-            Err(err) => report.errors.push(ValidationError::InvalidSchemaPattern {
+            Err(err) => errors.push(ValidationError::InvalidSchemaPattern {
                 type_name: type_name.to_string(),
                 field: field.to_string(),
                 pattern: pattern.to_string(),
@@ -596,9 +457,9 @@ fn compile_schema_patterns(
 ///
 /// `format`/`pattern` live only on the top-level `FieldSchema`, so a flat walk
 /// over key and attr fields is complete.
-fn validate_schema_constraint_types(schema: &Schema, report: &mut ValidationReport) {
+fn validate_schema_constraint_types(schema: &Schema, errors: &mut Vec<ValidationError>) {
     for_each_schema_field(schema, |type_name, field, field_schema| {
-        validate_field_constraint_type(type_name, field, field_schema, report);
+        validate_field_constraint_type(type_name, field, field_schema, errors);
     });
 }
 
@@ -607,8 +468,8 @@ fn validate_schema_constraint_types(schema: &Schema, report: &mut ValidationRepo
 fn validate_field_constraint_type(
     type_name: &str,
     field: &str,
-    field_schema: &crate::ir::FieldSchema,
-    report: &mut ValidationReport,
+    field_schema: &FieldSchema,
+    errors: &mut Vec<ValidationError>,
 ) {
     if !is_never_string_type(&field_schema.r#type) {
         return;
@@ -619,14 +480,12 @@ fn validate_field_constraint_type(
         (field_schema.pattern.is_some(), "pattern"),
     ] {
         if present {
-            report
-                .errors
-                .push(ValidationError::ConstraintOnNonStringField {
-                    type_name: type_name.to_string(),
-                    field: field.to_string(),
-                    constraint: constraint.to_string(),
-                    field_type: field_type.clone(),
-                });
+            errors.push(ValidationError::ConstraintOnNonStringField {
+                type_name: type_name.to_string(),
+                field: field.to_string(),
+                constraint: constraint.to_string(),
+                field_type: field_type.clone(),
+            });
         }
     }
 }
@@ -664,7 +523,7 @@ fn is_never_string_type(field_type: &FieldType) -> bool {
 /// declared one alone (`validation_regex_for_schema`), so alembic and the backend
 /// it provisioned mean different things by the field; otherwise it is accepted at
 /// load and only fails per-object, naming the shape the type asked for.
-fn validate_schema_format_agreement(schema: &Schema, report: &mut ValidationReport) {
+fn validate_schema_format_agreement(schema: &Schema, errors: &mut Vec<ValidationError>) {
     for_each_schema_field(schema, |type_name, field, field_schema| {
         let Some(format) = field_schema.format.as_ref() else {
             return;
@@ -677,7 +536,7 @@ fn validate_schema_format_agreement(schema: &Schema, report: &mut ValidationRepo
         if check.is(format) {
             return;
         }
-        report.errors.push(ValidationError::ConflictingFormat {
+        errors.push(ValidationError::ConflictingFormat {
             type_name: type_name.to_string(),
             field: field.to_string(),
             field_type: field_type_label(&field_schema.r#type),
@@ -695,9 +554,9 @@ fn validate_schema_format_agreement(schema: &Schema, report: &mut ValidationRepo
 ///
 /// `list`/`map` item types can nest an enum, and per-object validation recurses
 /// into them keeping the same field label, so this walk recurses the same way.
-fn validate_schema_enums(schema: &Schema, report: &mut ValidationReport) {
+fn validate_schema_enums(schema: &Schema, errors: &mut Vec<ValidationError>) {
     for_each_schema_field(schema, |type_name, field, field_schema| {
-        validate_field_enum(type_name, field, &field_schema.r#type, report);
+        validate_field_enum(type_name, field, &field_schema.r#type, errors);
     });
 }
 
@@ -707,22 +566,22 @@ fn validate_field_enum(
     type_name: &str,
     field: &str,
     field_type: &FieldType,
-    report: &mut ValidationReport,
+    errors: &mut Vec<ValidationError>,
 ) {
     match field_type {
         FieldType::Enum { values } => {
             if values.is_empty() {
-                report.errors.push(ValidationError::EmptyEnum {
+                errors.push(ValidationError::EmptyEnum {
                     type_name: type_name.to_string(),
                     field: field.to_string(),
                 });
             }
         }
         FieldType::List { item } => {
-            validate_field_enum(type_name, field, item, report);
+            validate_field_enum(type_name, field, item, errors);
         }
         FieldType::Map { value } => {
-            validate_field_enum(type_name, field, value, report);
+            validate_field_enum(type_name, field, value, errors);
         }
         FieldType::String
         | FieldType::Text
@@ -749,38 +608,38 @@ fn validate_field_enum(
 /// `list_ref`, `map`) has no scalar form to match or filter a backend by, and
 /// a null has no identity at all, so neither can be a key field (docs/ir.md).
 /// only the top-level type matters; `ref` is scalar, a uid.
-fn validate_schema_keys(schema: &Schema, report: &mut ValidationReport) {
+fn validate_schema_keys(schema: &Schema, errors: &mut Vec<ValidationError>) {
     for (type_name, type_schema) in &schema.types {
         if type_schema.key.is_empty() {
-            report.errors.push(ValidationError::EmptyKey {
+            errors.push(ValidationError::EmptyKey {
                 type_name: type_name.to_string(),
             });
         }
         let mut seen = BTreeSet::new();
         for field in &type_schema.key {
             if !seen.insert(field) {
-                report.errors.push(ValidationError::DuplicateKeyField {
+                errors.push(ValidationError::DuplicateKeyField {
                     type_name: type_name.to_string(),
                     field: field.to_string(),
                 });
                 continue;
             }
             let Some(field_schema) = type_schema.fields.get(field) else {
-                report.errors.push(ValidationError::UnknownKeyField {
+                errors.push(ValidationError::UnknownKeyField {
                     type_name: type_name.to_string(),
                     field: field.to_string(),
                 });
                 continue;
             };
             if is_composite_type(&field_schema.r#type) {
-                report.errors.push(ValidationError::NonScalarKeyField {
+                errors.push(ValidationError::NonScalarKeyField {
                     type_name: type_name.to_string(),
                     field: field.to_string(),
                     field_type: field_type_label(&field_schema.r#type),
                 });
             }
             if field_schema.nullable {
-                report.errors.push(ValidationError::NullableKeyField {
+                errors.push(ValidationError::NullableKeyField {
                     type_name: type_name.to_string(),
                     field: field.to_string(),
                 });
@@ -820,15 +679,15 @@ fn is_composite_type(field_type: &FieldType) -> bool {
 /// ref-typed key field is constrained by uid: the target may be an object the
 /// inventory does not manage, so nothing here requires the uid to resolve.
 fn read_scope(
-    scope: &crate::ir::Scope,
+    scope: &authored::Scope,
     schema: &Schema,
-    pattern_cache: &BTreeMap<String, Regex>,
-    report: &mut ValidationReport,
+    patterns: &BTreeMap<String, Regex>,
+    errors: &mut Vec<ValidationError>,
 ) -> tree::Scope {
     let mut read = tree::Scope::default();
     for (type_name, entry) in &scope.0 {
         let Some(type_schema) = schema.types.get(type_name) else {
-            report.errors.push(ValidationError::ScopeUnknownType {
+            errors.push(ValidationError::ScopeUnknownType {
                 type_name: type_name.clone(),
             });
             continue;
@@ -840,7 +699,7 @@ fn read_scope(
                 .get(field)
                 .filter(|_| type_schema.is_key(field))
             else {
-                report.errors.push(ValidationError::ScopeNonKeyField {
+                errors.push(ValidationError::ScopeNonKeyField {
                     type_name: type_name.clone(),
                     field: field.clone(),
                 });
@@ -850,7 +709,7 @@ fn read_scope(
                 .values()
                 .iter()
                 .filter_map(|value| {
-                    read_scope_value(type_name, field, field_schema, value, pattern_cache, report)
+                    read_scope_value(type_name, field, field_schema, value, patterns, errors)
                 })
                 .collect();
             fields.insert(field.clone(), allowed);
@@ -869,13 +728,13 @@ fn read_scope(
 fn read_scope_value(
     type_name: &str,
     field: &str,
-    field_schema: &crate::ir::FieldSchema,
+    field_schema: &FieldSchema,
     value: &Value,
-    pattern_cache: &BTreeMap<String, Regex>,
-    report: &mut ValidationReport,
+    patterns: &BTreeMap<String, Regex>,
+    errors: &mut Vec<ValidationError>,
 ) -> Option<Read> {
     if value.is_array() || value.is_object() {
-        report.errors.push(ValidationError::ScopeInvalidValue {
+        errors.push(ValidationError::ScopeInvalidValue {
             type_name: type_name.to_string(),
             field: field.to_string(),
             expected: "a scalar value".to_string(),
@@ -885,7 +744,7 @@ fn read_scope_value(
     }
     if let FieldType::Ref { target } = &field_schema.r#type {
         let Some(uid) = parse_uid(value) else {
-            report.errors.push(ValidationError::ScopeInvalidValue {
+            errors.push(ValidationError::ScopeInvalidValue {
                 type_name: type_name.to_string(),
                 field: field.to_string(),
                 expected: "uuid".to_string(),
@@ -895,22 +754,14 @@ fn read_scope_value(
         };
         return Some(Read::Ref(Ref::new(target.as_str(), uid)));
     }
-    let mut scratch = ValidationReport::default();
-    let read = read_field_value(
-        &TypeName::new(type_name),
-        field,
-        field_schema,
-        value,
-        &BTreeMap::new(),
-        pattern_cache,
-        &mut scratch,
-    );
-    for error in scratch.errors {
+    let mut scratch = Vec::new();
+    let read = read_field_value("", field_schema, value, patterns, &mut scratch);
+    for error in scratch {
         if let ValidationError::InvalidValue {
             expected, actual, ..
         } = error
         {
-            report.errors.push(ValidationError::ScopeInvalidValue {
+            errors.push(ValidationError::ScopeInvalidValue {
                 type_name: type_name.to_string(),
                 field: field.to_string(),
                 expected,
@@ -921,195 +772,324 @@ fn read_scope_value(
     read
 }
 
-/// check nodes read back from a plan against `schema`: each must be what the
-/// join reads its plain form as, a ref naming the type it is tagged with.
-/// answers what does not hold, with the position of the node it is about.
+/// check nodes that were not read from a file, such as a plan's, each on its
+/// own: it holds the fields its type declares, each a value of the field's
+/// type. answers what does not hold, with the position of the node it is about.
 pub fn check_nodes<'a>(
     schema: &Schema,
     nodes: impl IntoIterator<Item = &'a Node>,
 ) -> Vec<(usize, ValidationError)> {
-    let mut schema_report = ValidationReport::default();
-    let pattern_cache = compile_schema_patterns(schema, &mut schema_report);
+    let patterns = compile_schema_patterns(schema, &mut Vec::new());
     let mut errors = Vec::new();
     for (position, node) in nodes.into_iter().enumerate() {
-        let type_name = node.type_name();
-        let Some(type_schema) = schema.types.get(type_name.as_str()) else {
-            errors.push((
-                position,
-                ValidationError::UnknownType(type_name.to_string()),
-            ));
-            continue;
-        };
-        let mut named = BTreeMap::new();
-        for value in node.fields.values() {
-            value.for_each_ref(&mut |reference| {
-                named.insert(reference.id, reference.clone());
-            });
-        }
-        let mut report = ValidationReport::default();
-        let read = read_object(
-            &node.to_object(),
-            type_schema,
-            &named,
-            &pattern_cache,
-            &mut report,
-        );
-        if report.errors.is_empty() {
-            // the plain form reads, but under another tag than the node holds.
-            for (field, value) in &node.fields {
-                if read.get(field) == Some(value) {
-                    continue;
-                }
-                let Some(field_schema) = type_schema.fields.get(field) else {
-                    continue;
+        let name = node.type_name();
+        let found = match schema.types.get(name.as_str()) {
+            Some(type_schema) => {
+                let mut found = missing_fields(name, type_schema, &node.fields);
+                found.extend(extra_fields(name, type_schema, &node.fields));
+                let checked = |fault: &Fault<'_, Uid>| match fault {
+                    Fault::Tag | Fault::Target | Fault::Unfit { .. } => true,
                 };
-                report
-                    .errors
-                    .push(mistagged(type_name, field, field_schema, value));
+                let fields = &node.fields;
+                found.extend(field_errors(name, type_schema, fields, &patterns, checked));
+                found
             }
-        }
-        errors.extend(report.errors.into_iter().map(|error| (position, error)));
+            None => vec![undeclared(name)],
+        };
+        errors.extend(found.into_iter().map(|error| (position, error)));
     }
     errors
 }
 
 /// check what a read answered against the type `schema` declares for it: each
-/// declared field is what its type reads its plain form as, so it sits under
-/// its type's own tag, or under `json` where it does not fit the type. a ref
-/// may name any type.
-pub fn check_observed(schema: &crate::ir::TypeSchema, observed: &Observed) -> Vec<ValidationError> {
-    let untargeted = |value: tree::Value<BackendId>| {
-        value.map_refs(&mut |reference| Read::Ref(Ref::new("", reference.id)))
-    };
+/// declared field sits under its type's own tag, or under `json` where the
+/// type cannot read it. a ref may name any type, and a value need not fit.
+pub fn check_observed(schema: &TypeSchema, observed: &Observed) -> Vec<ValidationError> {
     let mut errors = Vec::new();
     for (field, value) in &observed.fields {
         let Some(field_schema) = schema.fields.get(field) else {
             continue;
         };
-        let read = tree::observed_value(&field_schema.r#type, &value.to_json());
-        if untargeted(read) != untargeted(value.clone()) {
-            errors.push(mistagged(observed.type_name(), field, field_schema, value));
+        let mut mistagged = false;
+        let field_type = &field_schema.r#type;
+        for_each_fault(field_type, value, &mut |fault| {
+            mistagged |= matches!(fault, Fault::Tag);
+        });
+        if mistagged {
+            let label = format!("{}.{field}", observed.type_name());
+            errors.push(mistagged_value(&label, field_type, value));
+        }
+    }
+    errors
+}
+
+/// check that a read answered fields its type holds: what [`check_observed`]
+/// lets sit under `json`, this reports, and a field that is missing. what the
+/// schema does not declare is not judged.
+pub fn check_fit(schema: &Schema, observed: &Observed) -> Vec<ValidationError> {
+    let name = observed.type_name();
+    let Some(type_schema) = schema.types.get(name.as_str()) else {
+        return Vec::new();
+    };
+    let patterns = compile_schema_patterns(schema, &mut Vec::new());
+    let mut errors = missing_fields(name, type_schema, &observed.fields);
+    let checked = |fault: &Fault<'_, BackendId>| match fault {
+        Fault::Tag | Fault::Unfit { .. } => true,
+        Fault::Target => false,
+    };
+    let fields = &observed.fields;
+    errors.extend(field_errors(name, type_schema, fields, &patterns, checked));
+    errors
+}
+
+/// where a value and the type of its field part ways.
+enum Fault<'a, I> {
+    /// it is held under another tag than the type gives it.
+    Tag,
+    /// a ref to another type than the field targets.
+    Target,
+    /// `value` is no value `field_type` takes.
+    Unfit {
+        field_type: &'a FieldType,
+        value: &'a Read<I>,
+    },
+}
+
+/// tell `fault` each place `value` is not what `field_type` holds. a top-level
+/// null is its field's schema's to judge.
+fn for_each_fault<'a, I: RefId>(
+    field_type: &'a FieldType,
+    value: &'a Read<I>,
+    fault: &mut dyn FnMut(Fault<'a, I>),
+) {
+    let unfit = Fault::Unfit { field_type, value };
+    match (field_type, value) {
+        (_, Read::Null)
+        | (FieldType::Json, Read::Json(_))
+        | (FieldType::Int, Read::Int(_))
+        | (FieldType::Float, Read::Float(_))
+        | (FieldType::Bool, Read::Bool(_)) => {}
+        // json holds what the type cannot read, and nothing it can.
+        (_, Read::Json(raw)) => match tree::read_value::<I>(field_type, raw) {
+            Read::Json(_) => fault(unfit),
+            _ => fault(Fault::Tag),
+        },
+        (
+            FieldType::String
+            | FieldType::Text
+            | FieldType::Uuid
+            | FieldType::Date
+            | FieldType::Datetime
+            | FieldType::Time
+            | FieldType::IpAddress
+            | FieldType::Cidr
+            | FieldType::Prefix
+            | FieldType::Mac
+            | FieldType::Slug
+            | FieldType::Enum { .. },
+            Read::Str(text),
+        ) => {
+            if !holds_text(field_type, text) {
+                fault(unfit);
+            }
+        }
+        (FieldType::List { item }, Read::List(entries)) => {
+            for entry in entries {
+                for_each_element_fault(item, entry, fault);
+            }
+        }
+        (FieldType::Map { value: item }, Read::Map(entries)) => {
+            for entry in entries.values() {
+                for_each_element_fault(item, entry, fault);
+            }
+        }
+        (FieldType::Ref { target }, Read::Ref(reference)) => {
+            if reference.target.as_str() != target {
+                fault(Fault::Target);
+            }
+        }
+        (FieldType::ListRef { target }, Read::List(entries)) => {
+            for entry in entries {
+                match entry.as_ref() {
+                    Some(reference) if reference.target.as_str() == target => {}
+                    Some(_) => fault(Fault::Target),
+                    None => fault(Fault::Tag),
+                }
+            }
+        }
+        _ => fault(Fault::Tag),
+    }
+}
+
+/// [`for_each_fault`] of a list or map entry, which is never null.
+fn for_each_element_fault<'a, I: RefId>(
+    field_type: &'a FieldType,
+    value: &'a Read<I>,
+    fault: &mut dyn FnMut(Fault<'a, I>),
+) {
+    if value.is_null() {
+        fault(Fault::Unfit { field_type, value });
+    } else {
+        for_each_fault(field_type, value, fault);
+    }
+}
+
+/// the errors in the values of the declared `fields`: a null its field does not
+/// take, a failed text constraint, and each fault `checked` picks.
+fn field_errors<I: RefId + Serialize>(
+    type_name: &TypeName,
+    type_schema: &TypeSchema,
+    fields: &Fields<I>,
+    patterns: &BTreeMap<String, Regex>,
+    checked: impl Fn(&Fault<'_, I>) -> bool,
+) -> Vec<ValidationError> {
+    let mut errors = Vec::new();
+    for (field, value) in fields {
+        let Some(field_schema) = type_schema.fields.get(field) else {
+            continue;
+        };
+        let label = format!("{type_name}.{field}");
+        let field_type = &field_schema.r#type;
+        if value.is_null() && !field_schema.nullable {
+            errors.push(null_value(&label, field_type));
+        }
+        for_each_fault(field_type, value, &mut |fault| {
+            if checked(&fault) {
+                errors.push(match fault {
+                    Fault::Tag | Fault::Target => mistagged_value(&label, field_type, value),
+                    Fault::Unfit { field_type, value } => {
+                        invalid_value(&label, field_type, &value.to_json())
+                    }
+                });
+            }
+        });
+        if let Read::Str(text) = value {
+            check_text_constraints(&label, field_schema, text, patterns, &mut errors);
         }
     }
     errors
 }
 
 /// a value held under another tag than its field's type gives it.
-fn mistagged<I: Serialize + tree::RefId>(
-    type_name: &TypeName,
-    field: &str,
-    field_schema: &crate::ir::FieldSchema,
-    value: &tree::Value<I>,
+fn mistagged_value<I: Serialize + RefId>(
+    label: &str,
+    field_type: &FieldType,
+    value: &Read<I>,
 ) -> ValidationError {
     ValidationError::InvalidValue {
-        field: format!("{type_name}.{field}"),
-        expected: field_type_label(&field_schema.r#type),
+        field: label.to_string(),
+        expected: field_type_label(field_type),
         actual: serde_json::to_value(value)
             .map_or_else(|_| value.to_string(), |tagged| tagged.to_string()),
     }
 }
 
-fn validate_schema_types(schema: &Schema, objects: &[Object], report: &mut ValidationReport) {
-    for object in objects {
-        if !schema.types.contains_key(object.type_name.as_str()) {
-            report
-                .errors
-                .push(ValidationError::UnknownType(object.type_name.to_string()));
-        }
+fn null_value(label: &str, field_type: &FieldType) -> ValidationError {
+    ValidationError::InvalidValue {
+        field: label.to_string(),
+        expected: field_type_label(field_type),
+        actual: "null".to_string(),
     }
 }
 
-/// read one object's fields against its type, reporting what does not fit. a
-/// key field is always held; any other only when it is `required`.
-fn read_object(
-    object: &Object,
-    type_schema: &crate::ir::TypeSchema,
-    named: &BTreeMap<Uid, Ref>,
-    pattern_cache: &BTreeMap<String, Regex>,
-    report: &mut ValidationReport,
-) -> Fields {
-    let mut fields = BTreeMap::new();
-    for field in &type_schema.key {
-        if type_schema.fields.contains_key(field) && !object.fields.contains_key(field) {
-            report.errors.push(ValidationError::MissingKeyField {
-                type_name: object.type_name.to_string(),
-                field: field.to_string(),
-            });
-        }
-    }
-    for (field, field_schema) in &type_schema.fields {
-        let Some(value) = object.fields.get(field) else {
-            if field_schema.required && !type_schema.is_key(field) {
-                report.errors.push(ValidationError::MissingField {
-                    type_name: object.type_name.to_string(),
-                    field: field.to_string(),
-                });
+/// the fields an object of the type cannot do without that `held` lacks: a key
+/// field always, any other when it is `required`.
+fn missing_fields<V>(
+    type_name: &TypeName,
+    type_schema: &TypeSchema,
+    held: &BTreeMap<String, V>,
+) -> Vec<ValidationError> {
+    let absent = type_schema
+        .fields
+        .iter()
+        .filter(|(field, _)| !held.contains_key(*field));
+    absent
+        .filter_map(|(field, field_schema)| {
+            let (type_name, field) = (type_name.to_string(), field.clone());
+            if type_schema.is_key(&field) {
+                Some(ValidationError::MissingKeyField { type_name, field })
+            } else if field_schema.required {
+                Some(ValidationError::MissingField { type_name, field })
+            } else {
+                None
             }
+        })
+        .collect()
+}
+
+/// the fields `held` has that the type does not declare.
+fn extra_fields<V>(
+    type_name: &TypeName,
+    type_schema: &TypeSchema,
+    held: &BTreeMap<String, V>,
+) -> Vec<ValidationError> {
+    held.keys()
+        .filter(|field| !type_schema.fields.contains_key(*field))
+        .map(|field| ValidationError::ExtraField {
+            type_name: type_name.to_string(),
+            field: field.clone(),
+        })
+        .collect()
+}
+
+/// read one object's fields as its type types them, reporting what does not
+/// fit and leaving it out.
+fn read_fields(
+    type_name: &TypeName,
+    type_schema: &TypeSchema,
+    raw: &JsonMap,
+    patterns: &BTreeMap<String, Regex>,
+    errors: &mut Vec<ValidationError>,
+) -> Fields {
+    errors.extend(missing_fields(type_name, type_schema, raw));
+    errors.extend(extra_fields(type_name, type_schema, raw));
+    let mut fields = Fields::new();
+    for (field, value) in raw.iter() {
+        let Some(field_schema) = type_schema.fields.get(field) else {
             continue;
         };
-        let read = read_field_value(
-            &object.type_name,
-            field,
-            field_schema,
-            value,
-            named,
-            pattern_cache,
-            report,
-        );
-        if let Some(read) = read {
+        let label = format!("{type_name}.{field}");
+        if let Some(read) = read_field_value(&label, field_schema, value, patterns, errors) {
             fields.insert(field.clone(), read);
-        }
-    }
-
-    for field in object.fields.keys() {
-        if !type_schema.fields.contains_key(field) {
-            report.errors.push(ValidationError::ExtraField {
-                type_name: object.type_name.to_string(),
-                field: field.to_string(),
-            });
         }
     }
     fields
 }
 
 /// read `value` as its field's schema types it. `None` when it does not fit,
-/// which the report then says.
+/// which `errors` then says of the field `label` names.
 fn read_field_value(
-    type_name: &TypeName,
-    field: &str,
-    field_schema: &crate::ir::FieldSchema,
+    label: &str,
+    field_schema: &FieldSchema,
     value: &Value,
-    named: &BTreeMap<Uid, Ref>,
-    pattern_cache: &BTreeMap<String, Regex>,
-    report: &mut ValidationReport,
+    patterns: &BTreeMap<String, Regex>,
+    errors: &mut Vec<ValidationError>,
 ) -> Option<Read> {
     if value.is_null() {
         if field_schema.nullable {
             return Some(Read::Null);
         }
-        report.errors.push(ValidationError::InvalidValue {
-            field: format!("{type_name}.{field}"),
-            expected: field_type_label(&field_schema.r#type),
-            actual: "null".to_string(),
-        });
+        errors.push(null_value(label, &field_schema.r#type));
         return None;
     }
 
-    let errors = report.errors.len();
-    let label = format!("{type_name}.{field}");
+    let before = errors.len();
     let read = tree::read_value_reporting(
         &field_schema.r#type,
         value,
-        &|target, raw| read_ref(&label, target, raw, named),
+        &tree::read_ref,
         &mut |misfit| {
-            report.errors.push(match misfit {
-                Misfit::Ref(error) => error,
-                Misfit::Value { field_type, raw } => invalid_value(&label, field_type, raw),
+            errors.push(match misfit {
+                Misfit::Value { field_type, raw } => invalid_value(label, field_type, raw),
+                Misfit::Expression(reason) => ValidationError::InvalidUidExpression {
+                    field: label.to_string(),
+                    reason,
+                },
             })
         },
     );
-    validate_string_constraints(type_name, field, field_schema, value, pattern_cache, report);
-    (report.errors.len() == errors).then_some(read)
+    validate_string_constraints(label, field_schema, value, patterns, errors);
+    (errors.len() == before).then_some(read)
 }
 
 /// a value its type does not hold as written, as the error it is: a string
@@ -1137,78 +1117,53 @@ fn parse_uid(value: &Value) -> Option<Uid> {
     Uid::parse_str(raw).ok()
 }
 
-/// read one ref: a uid naming an object of the inventory, of the target type.
-fn read_ref(
-    field: &str,
-    target: &str,
-    value: &Value,
-    named: &BTreeMap<Uid, Ref>,
-) -> Result<Ref, ValidationError> {
-    let field = field.to_string();
-    let uid = match tree::read_uid(value) {
-        Ok(uid) => uid,
-        Err(NoUid::Expression(reason)) => {
-            return Err(ValidationError::InvalidUidExpression { field, reason });
-        }
-        // a string that is no uuid and a value that is no string take the
-        // same split as the field types: the first is a format check.
-        Err(NoUid::NotAUid) => return Err(invalid_value(&field, &FieldType::Uuid, value)),
-    };
-    let Some(object) = named.get(&uid) else {
-        return Err(ValidationError::MissingReference { field, target: uid });
-    };
-    if object.target.as_str() != target {
-        return Err(ValidationError::ReferenceTypeMismatch {
-            field,
-            target: object.id,
-            expected: target.to_string(),
-            actual: object.target.to_string(),
-        });
-    }
-    Ok(object.clone())
-}
-
 fn validate_string_constraints(
-    type_name: &TypeName,
-    field: &str,
-    field_schema: &crate::ir::FieldSchema,
+    label: &str,
+    field_schema: &FieldSchema,
     value: &Value,
-    pattern_cache: &BTreeMap<String, Regex>,
-    report: &mut ValidationReport,
+    patterns: &BTreeMap<String, Regex>,
+    errors: &mut Vec<ValidationError>,
 ) {
     if field_schema.format.is_none() && field_schema.pattern.is_none() {
         return;
     }
-
-    let Some(raw) = value.as_str() else {
-        report.errors.push(ValidationError::InvalidValue {
-            field: format!("{type_name}.{field}"),
+    match value.as_str() {
+        Some(text) => check_text_constraints(label, field_schema, text, patterns, errors),
+        None => errors.push(ValidationError::InvalidValue {
+            field: label.to_string(),
             expected: "string".to_string(),
             actual: value_type_label(value),
-        });
-        return;
-    };
+        }),
+    }
+}
 
+/// hold `text` to its field's `format` and `pattern`.
+fn check_text_constraints(
+    label: &str,
+    field_schema: &FieldSchema,
+    text: &str,
+    patterns: &BTreeMap<String, Regex>,
+    errors: &mut Vec<ValidationError>,
+) {
+    let mut refuse = |expected: String| {
+        errors.push(ValidationError::InvalidValue {
+            field: label.to_string(),
+            expected,
+            actual: text.to_string(),
+        });
+    };
     if let Some(format) = &field_schema.format {
-        if !matches_format(format, raw) {
-            report.errors.push(ValidationError::InvalidValue {
-                field: format!("{type_name}.{field}"),
-                expected: format_label(format),
-                actual: raw.to_string(),
-            });
+        if !matches_format(format, text) {
+            refuse(format_label(format));
         }
     }
-
     if let Some(pattern) = &field_schema.pattern {
         // malformed patterns are absent from the cache (already reported); skip.
-        if let Some(regex) = pattern_cache.get(pattern) {
-            if !regex.is_match(raw) {
-                report.errors.push(ValidationError::InvalidValue {
-                    field: format!("{type_name}.{field}"),
-                    expected: format!("pattern({pattern})"),
-                    actual: raw.to_string(),
-                });
-            }
+        if patterns
+            .get(pattern)
+            .is_some_and(|regex| !regex.is_match(text))
+        {
+            refuse(format!("pattern({pattern})"));
         }
     }
 }
@@ -1303,7 +1258,7 @@ fn is_rfc3339_time(raw: &str) -> bool {
     digits_within(&caps[1], 23) && digits_within(&caps[2], 59) && digits_within(&caps[3], 59)
 }
 
-/// rfc 3339 `date-time`, except that the offset is optional (see `type_check`).
+/// rfc 3339 `date-time`, except that the offset is optional (see `text_check`).
 fn is_rfc3339_datetime(raw: &str) -> bool {
     let Some(caps) = datetime_regex().captures(raw) else {
         return false;
@@ -1397,7 +1352,7 @@ pub fn format_regex(format: &FieldFormat) -> &'static str {
     }
 }
 
-/// the format a field type carries in its own right, for the types `type_check`
+/// the format a field type carries in its own right, for the types `text_check`
 /// validates through `matches_format`. `None` for the rest, `ip_address`
 /// included: core checks that one as a plain string, so any regex would be
 /// stricter than the check.
@@ -1568,7 +1523,7 @@ fn mismatch_actual(value: &Value, field_type: &FieldType) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{FieldFormat, FieldSchema, FieldType, Object, Schema, TypeName, TypeSchema};
+    use crate::authored::Object;
     use serde_json::json;
     use std::collections::BTreeMap;
     use uuid::Uuid;
@@ -1602,7 +1557,23 @@ mod tests {
             TypeName::new(type_name),
             serde_json::from_value(fields).unwrap(),
         )
-        .unwrap()
+    }
+
+    fn at(object: Object, line: usize) -> Object {
+        Object {
+            source: Some(SourceLocation::file_line("inventory.yaml", line)),
+            ..object
+        }
+    }
+
+    fn located(inventory: &Inventory) -> Vec<LocatedError> {
+        join(inventory, &BTreeMap::new())
+            .err()
+            .map_or_else(Vec::new, |report| report.errors)
+    }
+
+    fn validate(inventory: &Inventory) -> Vec<ValidationError> {
+        located(inventory).into_iter().map(|e| e.error).collect()
     }
 
     fn slug_key_schema() -> TypeSchema {
@@ -1613,8 +1584,8 @@ mod tests {
     }
 
     /// validate `objects` against a schema of the one type `site`.
-    fn validate_sites(site: TypeSchema, objects: Vec<Object>) -> ValidationReport {
-        validate_inventory(&Inventory {
+    fn validate_sites(site: TypeSchema, objects: Vec<Object>) -> Vec<ValidationError> {
+        validate(&Inventory {
             scope: None,
             schema: Schema {
                 types: BTreeMap::from([("site".to_string(), site)]),
@@ -1633,7 +1604,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            report.errors,
+            report,
             vec![ValidationError::DuplicateKey(
                 r#"site::{"slug":"fra1"}"#.to_string()
             )]
@@ -1654,7 +1625,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            report.errors,
+            report,
             vec![ValidationError::DuplicateKey(
                 r#"site::{"weight":3.0}"#.to_string()
             )]
@@ -1669,7 +1640,7 @@ mod tests {
             fields: serde_json::from_value(json!({"slug": "fra1"})).unwrap(),
             source: None,
         }];
-        let report = validate_inventory(&Inventory {
+        let report = validate(&Inventory {
             scope: None,
             schema: Schema {
                 types: BTreeMap::new(),
@@ -1677,14 +1648,13 @@ mod tests {
             objects,
         });
         assert!(report
-            .errors
             .iter()
             .any(|err| matches!(err, ValidationError::MissingType)));
     }
 
     #[test]
     fn detects_unknown_type() {
-        let report = validate_inventory(&Inventory {
+        let report = validate(&Inventory {
             scope: None,
             schema: Schema {
                 types: BTreeMap::new(),
@@ -1692,7 +1662,7 @@ mod tests {
             objects: vec![object(uid(40), "device", json!({"slug": "leaf01"}))],
         });
         assert_eq!(
-            report.errors,
+            report,
             vec![ValidationError::UnknownType("device".to_string())]
         );
     }
@@ -1707,14 +1677,14 @@ mod tests {
                 object(uid(1), "site", json!({"slug": "ber1"})),
             ],
         );
-        assert_eq!(report.errors, vec![ValidationError::DuplicateUid(uid(1))]);
+        assert_eq!(report, vec![ValidationError::DuplicateUid(uid(1))]);
     }
 
     #[test]
     fn detects_missing_key_field() {
         let report = validate_sites(slug_key_schema(), vec![object(uid(50), "site", json!({}))]);
         assert_eq!(
-            report.errors,
+            report,
             vec![ValidationError::MissingKeyField {
                 type_name: "site".to_string(),
                 field: "slug".to_string(),
@@ -1731,7 +1701,7 @@ mod tests {
         assert!(!site.fields["slug"].required);
         let report = validate_sites(site, vec![object(uid(50), "site", json!({}))]);
         assert_eq!(
-            report.errors,
+            report,
             vec![ValidationError::MissingKeyField {
                 type_name: "site".to_string(),
                 field: "slug".to_string(),
@@ -1747,7 +1717,7 @@ mod tests {
         );
         let report = validate_sites(site, vec![object(uid(52), "site", json!({"slug": "fra1"}))]);
         assert_eq!(
-            report.errors,
+            report,
             vec![ValidationError::MissingField {
                 type_name: "site".to_string(),
                 field: "name".to_string(),
@@ -1766,7 +1736,7 @@ mod tests {
             )],
         );
         assert_eq!(
-            report.errors,
+            report,
             vec![ValidationError::ExtraField {
                 type_name: "site".to_string(),
                 field: "color".to_string(),
@@ -1782,7 +1752,7 @@ mod tests {
         };
         let report = validate_schema(BTreeMap::from([("site".to_string(), site)]));
         assert_eq!(
-            report.errors,
+            report,
             vec![ValidationError::EmptyKey {
                 type_name: "site".to_string(),
             }]
@@ -1797,7 +1767,7 @@ mod tests {
         };
         let report = validate_schema(BTreeMap::from([("site".to_string(), site)]));
         assert_eq!(
-            report.errors,
+            report,
             vec![ValidationError::UnknownKeyField {
                 type_name: "site".to_string(),
                 field: "slug".to_string(),
@@ -1813,7 +1783,7 @@ mod tests {
         };
         let report = validate_schema(BTreeMap::from([("site".to_string(), site)]));
         assert_eq!(
-            report.errors,
+            report,
             vec![ValidationError::DuplicateKeyField {
                 type_name: "site".to_string(),
                 field: "slug".to_string(),
@@ -1832,7 +1802,7 @@ mod tests {
                 }),
             )]),
         );
-        let report = validate_inventory(&Inventory {
+        let report = validate(&Inventory {
             scope: None,
             schema: Schema {
                 types: BTreeMap::from([("device".to_string(), device)]),
@@ -1844,7 +1814,6 @@ mod tests {
             )],
         });
         assert!(report
-            .errors
             .iter()
             .any(|err| matches!(err, ValidationError::MissingReference { .. })));
     }
@@ -1869,8 +1838,8 @@ mod tests {
     }
 
     /// run schema-only validation (no objects) and return the report.
-    fn validate_schema(types: BTreeMap<String, TypeSchema>) -> ValidationReport {
-        validate_inventory(&Inventory {
+    fn validate_schema(types: BTreeMap<String, TypeSchema>) -> Vec<ValidationError> {
+        validate(&Inventory {
             scope: None,
             schema: Schema { types },
             objects: vec![],
@@ -1878,12 +1847,12 @@ mod tests {
     }
 
     /// a `dcim.site` keyed on a `slug` field, with the given scope, no objects.
-    fn validate_scoped(scope: crate::ir::Scope) -> ValidationReport {
+    fn validate_scoped(scope: authored::Scope) -> Vec<ValidationError> {
         let site = keyed(
             BTreeMap::from([("slug".to_string(), schema_field(FieldType::Slug))]),
             BTreeMap::new(),
         );
-        validate_inventory(&Inventory {
+        validate(&Inventory {
             schema: Schema {
                 types: BTreeMap::from([("dcim.site".to_string(), site)]),
             },
@@ -1892,16 +1861,13 @@ mod tests {
         })
     }
 
-    fn scope_of(type_name: &str, entry: &[(&str, serde_json::Value)]) -> crate::ir::Scope {
-        crate::ir::Scope(BTreeMap::from([(
+    fn scope_of(type_name: &str, entry: &[(&str, serde_json::Value)]) -> authored::Scope {
+        authored::Scope(BTreeMap::from([(
             type_name.to_string(),
             entry
                 .iter()
                 .map(|(field, value)| {
-                    (
-                        field.to_string(),
-                        crate::ir::ScopeValues::One(value.clone()),
-                    )
+                    (field.to_string(), authored::ScopeValues::One(value.clone()))
                 })
                 .collect(),
         )]))
@@ -1913,20 +1879,20 @@ mod tests {
             "dcim.site",
             &[("slug", serde_json::json!("fra1"))],
         ));
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.is_empty(), "{:?}", report);
     }
 
     #[test]
     fn accepts_an_empty_scope_entry() {
         // an empty entry asserts completeness over the whole type.
         let report = validate_scoped(scope_of("dcim.site", &[]));
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.is_empty(), "{:?}", report);
     }
 
     #[test]
     fn rejects_a_scope_on_an_undeclared_type() {
         let report = validate_scoped(scope_of("dcim.device", &[]));
-        assert!(report.errors.iter().any(|e| matches!(
+        assert!(report.iter().any(|e| matches!(
             e,
             ValidationError::ScopeUnknownType { type_name } if type_name == "dcim.device"
         )));
@@ -1938,7 +1904,7 @@ mod tests {
             "dcim.site",
             &[("name", serde_json::json!("FRA1"))],
         ));
-        assert!(report.errors.iter().any(|e| matches!(
+        assert!(report.iter().any(|e| matches!(
             e,
             ValidationError::ScopeNonKeyField { type_name, field }
                 if type_name == "dcim.site" && field == "name"
@@ -1951,7 +1917,7 @@ mod tests {
             "dcim.site",
             &[("slug", serde_json::json!("FRA 1"))],
         ));
-        assert!(report.errors.iter().any(|e| matches!(
+        assert!(report.iter().any(|e| matches!(
             e,
             ValidationError::ScopeInvalidValue { type_name, field, .. }
                 if type_name == "dcim.site" && field == "slug"
@@ -1971,46 +1937,45 @@ mod tests {
         let schema = Schema {
             types: BTreeMap::from([("ops.window".to_string(), window)]),
         };
-        let scope: crate::ir::Scope =
+        let scope: authored::Scope =
             serde_json::from_value(serde_json::json!({ "ops.window": { "identity": [[1, 2]] } }))
                 .unwrap();
-        let report = validate_inventory(&Inventory {
+        let report = validate(&Inventory {
             schema: schema.clone(),
             scope: Some(scope),
             objects: vec![],
         });
         assert!(
-            report.errors.iter().any(|e| matches!(
+            report.iter().any(|e| matches!(
                 e,
                 ValidationError::ScopeInvalidValue { field, expected, .. }
                     if field == "identity" && expected == "a scalar value"
             )),
             "{:?}",
-            report.errors
+            report
         );
         // an object-valued constraint is the same ambiguity through `One`.
-        let scope: crate::ir::Scope =
+        let scope: authored::Scope =
             serde_json::from_value(serde_json::json!({ "ops.window": { "identity": {"a": 1} } }))
                 .unwrap();
-        let report = validate_inventory(&Inventory {
+        let report = validate(&Inventory {
             schema: schema.clone(),
             scope: Some(scope),
             objects: vec![],
         });
         assert!(report
-            .errors
             .iter()
             .any(|e| matches!(e, ValidationError::ScopeInvalidValue { .. })));
         // scalar json values stay legal.
-        let scope: crate::ir::Scope =
+        let scope: authored::Scope =
             serde_json::from_value(serde_json::json!({ "ops.window": { "identity": [1, 2] } }))
                 .unwrap();
-        let report = validate_inventory(&Inventory {
+        let report = validate(&Inventory {
             schema,
             scope: Some(scope),
             objects: vec![],
         });
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.is_empty(), "{:?}", report);
     }
 
     #[test]
@@ -2036,7 +2001,7 @@ mod tests {
                 ("dcim.site".to_string(), site),
             ]),
         };
-        let ok = validate_inventory(&Inventory {
+        let ok = validate(&Inventory {
             schema: schema.clone(),
             scope: Some(scope_of(
                 "dcim.device",
@@ -2044,8 +2009,8 @@ mod tests {
             )),
             objects: vec![],
         });
-        assert!(ok.errors.is_empty(), "{:?}", ok.errors);
-        let bad = validate_inventory(&Inventory {
+        assert!(ok.is_empty(), "{:?}", ok);
+        let bad = validate(&Inventory {
             schema,
             scope: Some(scope_of(
                 "dcim.device",
@@ -2053,7 +2018,7 @@ mod tests {
             )),
             objects: vec![],
         });
-        assert!(bad.errors.iter().any(|e| matches!(
+        assert!(bad.iter().any(|e| matches!(
             e,
             ValidationError::ScopeInvalidValue { field, .. } if field == "site"
         )));
@@ -2068,7 +2033,7 @@ mod tests {
             }),
         )]));
         let report = validate_schema(BTreeMap::from([("device".to_string(), device)]));
-        assert!(report.errors.iter().any(|e| matches!(
+        assert!(report.iter().any(|e| matches!(
             e,
             ValidationError::UnknownRefTarget { type_name, field, target }
                 if type_name == "device" && field == "owner" && target == "person"
@@ -2087,7 +2052,7 @@ mod tests {
             BTreeMap::new(),
         );
         let report = validate_schema(BTreeMap::from([("device".to_string(), device)]));
-        assert!(report.errors.iter().any(|e| matches!(
+        assert!(report.iter().any(|e| matches!(
             e,
             ValidationError::UnknownRefTarget { field, target, .. }
                 if field == "site" && target == "place"
@@ -2115,11 +2080,11 @@ mod tests {
             ),
         ]));
         let report = validate_schema(BTreeMap::from([("group".to_string(), group)]));
-        assert!(report.errors.iter().any(|e| matches!(
+        assert!(report.iter().any(|e| matches!(
             e,
             ValidationError::UnknownRefTarget { target, .. } if target == "ghost"
         )));
-        assert!(report.errors.iter().any(|e| matches!(
+        assert!(report.iter().any(|e| matches!(
             e,
             ValidationError::UnknownRefTarget { target, .. } if target == "phantom"
         )));
@@ -2149,7 +2114,6 @@ mod tests {
             ("person".to_string(), person),
         ]));
         assert!(!report
-            .errors
             .iter()
             .any(|e| matches!(e, ValidationError::UnknownRefTarget { .. })));
     }
@@ -2190,17 +2154,17 @@ mod tests {
             ("dict".to_string(), dict),
             ("device".to_string(), device),
         ]));
-        assert!(report.errors.iter().any(|e| matches!(
+        assert!(report.iter().any(|e| matches!(
             e,
             ValidationError::NonScalarKeyField { type_name, field, field_type }
                 if type_name == "group" && field == "members" && field_type == "list"
         )));
-        assert!(report.errors.iter().any(|e| matches!(
+        assert!(report.iter().any(|e| matches!(
             e,
             ValidationError::NonScalarKeyField { type_name, field, field_type }
                 if type_name == "dict" && field == "labels" && field_type == "map"
         )));
-        assert!(report.errors.iter().any(|e| matches!(
+        assert!(report.iter().any(|e| matches!(
             e,
             ValidationError::NonScalarKeyField { type_name, field, field_type }
                 if type_name == "device"
@@ -2229,7 +2193,6 @@ mod tests {
         );
         let report = validate_schema(BTreeMap::from([("widget".to_string(), widget)]));
         assert!(!report
-            .errors
             .iter()
             .any(|e| matches!(e, ValidationError::NonScalarKeyField { .. })));
     }
@@ -2245,20 +2208,19 @@ mod tests {
             BTreeMap::from([("name".to_string(), schema_field(FieldType::String))]),
             BTreeMap::new(),
         );
-        let report = validate_inventory(&Inventory {
+        let report = validate(&Inventory {
             scope: None,
             schema: Schema {
                 types: BTreeMap::from([("device".to_string(), device)]),
             },
             objects: vec![object(uid(1), "device", json!({"name": ["a", "b"]}))],
         });
-        assert!(report.errors.iter().any(|e| matches!(
+        assert!(report.iter().any(|e| matches!(
             e,
             ValidationError::InvalidValue { field, expected, actual }
                 if field == "device.name" && expected == "string" && actual == "array"
         )));
         assert!(!report
-            .errors
             .iter()
             .any(|e| matches!(e, ValidationError::NonScalarKeyField { .. })));
     }
@@ -2271,7 +2233,7 @@ mod tests {
             BTreeMap::new(),
         );
         let report = validate_schema(BTreeMap::from([("device".to_string(), device)]));
-        assert!(report.errors.iter().any(|e| matches!(
+        assert!(report.iter().any(|e| matches!(
             e,
             ValidationError::NullableKeyField { type_name, field }
                 if type_name == "device" && field == "slug"
@@ -2288,7 +2250,6 @@ mod tests {
         );
         let report = validate_schema(BTreeMap::from([("device".to_string(), device)]));
         assert!(!report
-            .errors
             .iter()
             .any(|e| matches!(e, ValidationError::NullableKeyField { .. })));
     }
@@ -2301,7 +2262,6 @@ mod tests {
         )]));
         let report = validate_schema(BTreeMap::from([("device".to_string(), device)]));
         let count = report
-            .errors
             .iter()
             .filter(|e| {
                 matches!(
@@ -2321,7 +2281,7 @@ mod tests {
             BTreeMap::new(),
         );
         let report = validate_schema(BTreeMap::from([("device".to_string(), device)]));
-        assert!(report.errors.iter().any(|e| matches!(
+        assert!(report.iter().any(|e| matches!(
             e,
             ValidationError::InvalidSchemaPattern { type_name, field, .. }
                 if type_name == "device" && field == "slug"
@@ -2343,7 +2303,6 @@ mod tests {
             ("site".to_string(), site),
         ]));
         let count = report
-            .errors
             .iter()
             .filter(|e| matches!(e, ValidationError::InvalidSchemaPattern { .. }))
             .count();
@@ -2361,7 +2320,6 @@ mod tests {
         );
         let report = validate_schema(BTreeMap::from([("device".to_string(), device)]));
         assert!(!report
-            .errors
             .iter()
             .any(|e| matches!(e, ValidationError::InvalidSchemaPattern { .. })));
     }
@@ -2372,7 +2330,7 @@ mod tests {
         count.format = Some(FieldFormat::Slug);
         let device = fields_only(BTreeMap::from([("count".to_string(), count)]));
         let report = validate_schema(BTreeMap::from([("device".to_string(), device)]));
-        assert!(report.errors.iter().any(|e| matches!(
+        assert!(report.iter().any(|e| matches!(
             e,
             ValidationError::ConstraintOnNonStringField { type_name, field, constraint, field_type }
                 if type_name == "device"
@@ -2390,7 +2348,7 @@ mod tests {
         tags.pattern = Some("^x$".to_string());
         let device = fields_only(BTreeMap::from([("tags".to_string(), tags)]));
         let report = validate_schema(BTreeMap::from([("device".to_string(), device)]));
-        assert!(report.errors.iter().any(|e| matches!(
+        assert!(report.iter().any(|e| matches!(
             e,
             ValidationError::ConstraintOnNonStringField { type_name, field, constraint, field_type }
                 if type_name == "device"
@@ -2408,7 +2366,6 @@ mod tests {
         let device = fields_only(BTreeMap::from([("flag".to_string(), flag)]));
         let report = validate_schema(BTreeMap::from([("device".to_string(), device)]));
         let count = report
-            .errors
             .iter()
             .filter(|e| matches!(e, ValidationError::ConstraintOnNonStringField { .. }))
             .count();
@@ -2443,7 +2400,6 @@ mod tests {
             ("person".to_string(), person),
         ]));
         assert!(!report
-            .errors
             .iter()
             .any(|e| matches!(e, ValidationError::ConstraintOnNonStringField { .. })));
     }
@@ -2461,9 +2417,8 @@ mod tests {
         )])
     }
 
-    fn conflicting_formats(report: &ValidationReport) -> Vec<&ValidationError> {
+    fn conflicting_formats(report: &[ValidationError]) -> Vec<&ValidationError> {
         report
-            .errors
             .iter()
             .filter(|e| matches!(e, ValidationError::ConflictingFormat { .. }))
             .collect()
@@ -2472,7 +2427,7 @@ mod tests {
     #[test]
     fn detects_format_disagreeing_with_its_field_type() {
         let report = validate_schema(formatted_field_schema(FieldType::Mac, FieldFormat::Uuid));
-        assert!(report.errors.iter().any(|e| matches!(
+        assert!(report.iter().any(|e| matches!(
             e,
             ValidationError::ConflictingFormat {
                 type_name,
@@ -2496,13 +2451,13 @@ mod tests {
             let device = keyed(BTreeMap::from([(name.to_string(), field)]), BTreeMap::new());
             let report = validate_schema(BTreeMap::from([("device".to_string(), device)]));
             assert!(
-                report.errors.iter().any(|e| matches!(
+                report.iter().any(|e| matches!(
                     e,
                     ValidationError::ConflictingFormat { type_name, field, .. }
                         if type_name == "device" && field == name
                 )),
                 "{name}: {:?}",
-                report.errors
+                report
             );
         }
     }
@@ -2515,7 +2470,7 @@ mod tests {
         assert!(matches_format(&FieldFormat::Mac, "aa-bb-cc-dd-ee-ff"));
         assert!(matches_format(&FieldFormat::Slug, "aa-bb-cc-dd-ee-ff"));
         let report = validate_schema(formatted_field_schema(FieldType::Mac, FieldFormat::Slug));
-        assert_eq!(conflicting_formats(&report).len(), 1, "{:?}", report.errors);
+        assert_eq!(conflicting_formats(&report).len(), 1, "{:?}", report);
     }
 
     #[test]
@@ -2545,7 +2500,7 @@ mod tests {
             assert!(
                 conflicting_formats(&report).is_empty(),
                 "{field_type:?} conflicts with {format:?}: {:?}",
-                report.errors
+                report
             );
         }
     }
@@ -2558,7 +2513,7 @@ mod tests {
         value.pattern = Some("^00:".to_string());
         let device = fields_only(BTreeMap::from([("value".to_string(), value)]));
         let report = validate_schema(BTreeMap::from([("device".to_string(), device)]));
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.is_empty(), "{:?}", report);
     }
 
     #[test]
@@ -2570,7 +2525,7 @@ mod tests {
         ] {
             let report = validate_schema(formatted_field_schema(field_type, format.clone()));
             let conflicts = conflicting_formats(&report);
-            assert_eq!(conflicts.len(), 1, "{label}: {:?}", report.errors);
+            assert_eq!(conflicts.len(), 1, "{label}: {:?}", report);
             assert!(
                 matches!(
                     conflicts[0],
@@ -2614,7 +2569,7 @@ mod tests {
                     conflicting_formats(&report).len(),
                     1,
                     "{field_type:?} accepts {format:?}: {:?}",
-                    report.errors
+                    report
                 );
             }
         }
@@ -2627,7 +2582,7 @@ mod tests {
             schema_field(FieldType::Enum { values: vec![] }),
         )]));
         let report = validate_schema(BTreeMap::from([("device".to_string(), device)]));
-        assert!(report.errors.iter().any(|e| matches!(
+        assert!(report.iter().any(|e| matches!(
             e,
             ValidationError::EmptyEnum { type_name, field }
                 if type_name == "device" && field == "role"
@@ -2643,7 +2598,7 @@ mod tests {
             }),
         )]));
         let report = validate_schema(BTreeMap::from([("device".to_string(), device)]));
-        assert!(report.errors.iter().any(|e| matches!(
+        assert!(report.iter().any(|e| matches!(
             e,
             ValidationError::EmptyEnum { type_name, field }
                 if type_name == "device" && field == "roles"
@@ -2670,7 +2625,6 @@ mod tests {
         ]));
         let report = validate_schema(BTreeMap::from([("device".to_string(), device)]));
         assert!(!report
-            .errors
             .iter()
             .any(|e| matches!(e, ValidationError::EmptyEnum { .. })));
     }
@@ -2686,14 +2640,14 @@ mod tests {
             )]),
             BTreeMap::new(),
         );
-        let report = validate_inventory(&Inventory {
+        let report = validate(&Inventory {
             scope: None,
             schema: Schema {
                 types: BTreeMap::from([("ghost".to_string(), ghost)]),
             },
             objects: vec![],
         });
-        assert!(report.errors.iter().any(|e| matches!(
+        assert!(report.iter().any(|e| matches!(
             e,
             ValidationError::EmptyEnum { type_name, field }
                 if type_name == "ghost" && field == "role"
@@ -2722,7 +2676,7 @@ mod tests {
             "device",
             json!({"slug": "leaf01", "count": "not-an-int", "enabled": "not-a-bool"}),
         )];
-        let report = validate_inventory(&Inventory {
+        let report = validate(&Inventory {
             scope: None,
             schema: Schema {
                 types: BTreeMap::from([("device".to_string(), type_schema)]),
@@ -2730,84 +2684,82 @@ mod tests {
             objects,
         });
         let invalid = report
-            .errors
             .iter()
             .filter(|e| matches!(e, ValidationError::InvalidValue { .. }))
             .count();
         assert_eq!(invalid, 2);
     }
 
-    /// an inventory of `objects` alone, for locating a report written by hand.
-    fn unschemaed(objects: Vec<Object>) -> Inventory {
-        Inventory {
+    #[test]
+    fn an_error_of_an_object_is_located_at_that_object() {
+        let device = keyed(
+            BTreeMap::from([("name".to_string(), schema_field(FieldType::Slug))]),
+            BTreeMap::from([(
+                "owner".to_string(),
+                schema_field(FieldType::Ref {
+                    target: "device".to_string(),
+                }),
+            )]),
+        );
+        let inventory = Inventory {
             scope: None,
-            schema: Schema::default(),
-            objects,
-        }
-    }
-
-    #[test]
-    fn with_sources_attaches_location_for_dotted_type() {
-        let site = object(uid(50), "dcim.site", json!({"slug": "fra1"}))
-            .with_source(SourceLocation::file_line("inventory.yaml", 42));
-
-        let report = ValidationReport {
-            errors: vec![ValidationError::InvalidValue {
-                field: "dcim.site.slug".to_string(),
-                expected: "slug".to_string(),
-                actual: "FRA1".to_string(),
-            }],
+            schema: Schema {
+                types: BTreeMap::from([
+                    ("device".to_string(), device),
+                    ("site".to_string(), slug_key_schema()),
+                ]),
+            },
+            objects: vec![
+                at(object(uid(1), "site", json!({"slug": "fra1"})), 5),
+                at(object(uid(2), "device", json!({"name": "leaf1"})), 9),
+                at(
+                    object(
+                        uid(3),
+                        "device",
+                        json!({"name": "leaf2", "owner": uid(1).to_string()}),
+                    ),
+                    20,
+                ),
+                at(object(uid(4), "device", json!({"name": "Leaf 3"})), 30),
+                at(object(uid(5), "rack", json!({"name": "r1"})), 40),
+            ],
         };
-
-        let located = report.with_sources(&unschemaed(vec![site]));
-        assert_eq!(located.len(), 1);
+        let lines: Vec<_> = located(&inventory)
+            .into_iter()
+            .map(|e| (e.source.and_then(|s| s.line), e.error.to_string()))
+            .collect();
         assert_eq!(
-            located[0].source,
-            Some(SourceLocation::file_line("inventory.yaml", 42))
+            lines,
+            [
+                (
+                    Some(20),
+                    format!(
+                        "reference type mismatch device.owner -> {} (expected device, got site)",
+                        uid(1)
+                    )
+                ),
+                (
+                    Some(30),
+                    "invalid value for device.name: expected slug, got Leaf 3".to_string()
+                ),
+                (Some(40), "unknown type: rack".to_string()),
+            ]
         );
     }
 
     #[test]
-    fn with_sources_attributes_ref_mismatch_to_referencing_object() {
-        let device = object(uid(1), "dcim.device", json!({"name": "leaf1"}))
-            .with_source(SourceLocation::file_line("inventory.yaml", 20));
-        let site = object(uid(2), "dcim.site", json!({"slug": "fra1"}))
-            .with_source(SourceLocation::file_line("inventory.yaml", 5));
-
-        let report = ValidationReport {
-            errors: vec![ValidationError::ReferenceTypeMismatch {
-                field: "dcim.device.owner".to_string(),
-                target: uid(2),
-                expected: "tenancy.tenant".to_string(),
-                actual: "dcim.site".to_string(),
-            }],
-        };
-
-        let located = report.with_sources(&unschemaed(vec![device, site]));
-        assert_eq!(located.len(), 1);
-        assert_eq!(
-            located[0].source,
-            Some(SourceLocation::file_line("inventory.yaml", 20))
-        );
-    }
-
-    #[test]
-    fn with_sources_attaches_a_duplicate_key_to_an_object_holding_it() {
-        // both objects hold the key; the report names it once, and the lookup
-        // by key answers with the later of the two.
+    fn a_duplicate_key_is_located_at_the_object_that_repeats_it() {
         let inventory = Inventory {
             scope: None,
             schema: Schema {
                 types: BTreeMap::from([("site".to_string(), slug_key_schema())]),
             },
             objects: vec![
-                object(uid(1), "site", json!({"slug": "fra1"}))
-                    .with_source(SourceLocation::file_line("inventory.yaml", 3)),
-                object(uid(2), "site", json!({"slug": "fra1"}))
-                    .with_source(SourceLocation::file_line("inventory.yaml", 9)),
+                at(object(uid(1), "site", json!({"slug": "fra1"})), 3),
+                at(object(uid(2), "site", json!({"slug": "fra1"})), 9),
             ],
         };
-        let located = validate_inventory(&inventory).with_sources(&inventory);
+        let located = located(&inventory);
         assert_eq!(located.len(), 1);
         assert!(matches!(located[0].error, ValidationError::DuplicateKey(_)));
         assert_eq!(
@@ -2817,9 +2769,7 @@ mod tests {
     }
 
     #[test]
-    fn with_sources_attaches_the_declaring_type_location_to_schema_errors() {
-        // schema-load errors carry a `type_name`; with_sources must resolve each
-        // variant to the source line of an object of the declaring type.
+    fn a_schema_error_is_located_at_an_object_of_the_type() {
         let name_key = || BTreeMap::from([("name".to_string(), schema_field(FieldType::String))]);
         let name_field = name_key;
         let mut asset = schema_field(FieldType::Mac);
@@ -2910,8 +2860,7 @@ mod tests {
             ),
         ];
         for (device, fields, matcher, line) in cases {
-            let object = object(uid(1), "device", fields)
-                .with_source(SourceLocation::file_line("inventory.yaml", line));
+            let object = at(object(uid(1), "device", fields), line);
             let inventory = Inventory {
                 scope: None,
                 schema: Schema {
@@ -2919,7 +2868,7 @@ mod tests {
                 },
                 objects: vec![object],
             };
-            let located = validate_inventory(&inventory).with_sources(&inventory);
+            let located = located(&inventory);
             let found = located
                 .iter()
                 .find(|l| matcher(&l.error))
@@ -2935,7 +2884,6 @@ mod tests {
 
     #[test]
     fn test_field_value_validation() {
-        let named = BTreeMap::from([(uid(1), Ref::new("target", uid(1)))]);
         let invalid = |expected: &str, actual: &str| ValidationError::InvalidValue {
             field: "test.field".to_string(),
             expected: expected.to_string(),
@@ -2948,18 +2896,6 @@ mod tests {
                 },
                 json!("c"),
                 vec![invalid("enum(a|b)", "c")],
-            ),
-            (
-                FieldType::Ref {
-                    target: "wrong".to_string(),
-                },
-                json!(uid(1).to_string()),
-                vec![ValidationError::ReferenceTypeMismatch {
-                    field: "test.field".to_string(),
-                    target: uid(1),
-                    expected: "wrong".to_string(),
-                    actual: "target".to_string(),
-                }],
             ),
             (
                 FieldType::ListRef {
@@ -2986,17 +2922,15 @@ mod tests {
             ),
         ];
         for (field_type, value, expected) in cases {
-            let mut report = ValidationReport::default();
+            let mut report = Vec::new();
             read_field_value(
-                &TypeName::new("test"),
-                "field",
+                "test.field",
                 &typed_field(field_type.clone()),
                 &value,
-                &named,
                 &BTreeMap::new(),
                 &mut report,
             );
-            assert_eq!(report.errors, expected, "{field_type:?}");
+            assert_eq!(report, expected, "{field_type:?}");
         }
     }
 
@@ -3010,7 +2944,7 @@ mod tests {
             format: None,
             pattern: None,
         };
-        assert!(check(&nullable, &json!(null)).errors.is_empty());
+        assert!(check(&nullable, &json!(null)).is_empty());
 
         let non_nullable = FieldSchema {
             r#type: FieldType::String,
@@ -3020,13 +2954,10 @@ mod tests {
             format: None,
             pattern: None,
         };
-        assert!(check(&non_nullable, &json!(null))
-            .errors
-            .iter()
-            .any(|e| matches!(
-                e,
-                ValidationError::InvalidValue { actual, .. } if actual == "null"
-            )));
+        assert!(check(&non_nullable, &json!(null)).iter().any(|e| matches!(
+            e,
+            ValidationError::InvalidValue { actual, .. } if actual == "null"
+        )));
     }
 
     // ----- string constraint (format / pattern) tests -----
@@ -3069,16 +3000,15 @@ mod tests {
     }
 
     /// run `read_field_value` against a value and return the report.
-    fn check(schema: &FieldSchema, value: &serde_json::Value) -> ValidationReport {
-        let named: BTreeMap<Uid, Ref> = BTreeMap::new();
-        let mut report = ValidationReport::default();
+    fn check(schema: &FieldSchema, value: &serde_json::Value) -> Vec<ValidationError> {
+        let mut report = Vec::new();
         let mut pattern_cache = BTreeMap::new();
         if let Some(pattern) = &schema.pattern {
             match Regex::new(pattern) {
                 Ok(regex) => {
                     pattern_cache.insert(pattern.clone(), regex);
                 }
-                Err(err) => report.errors.push(ValidationError::InvalidSchemaPattern {
+                Err(err) => report.push(ValidationError::InvalidSchemaPattern {
                     type_name: "test".to_string(),
                     field: "field".to_string(),
                     pattern: pattern.clone(),
@@ -3086,29 +3016,19 @@ mod tests {
                 }),
             }
         }
-        read_field_value(
-            &TypeName::new("test"),
-            "field",
-            schema,
-            value,
-            &named,
-            &pattern_cache,
-            &mut report,
-        );
+        read_field_value("test.field", schema, value, &pattern_cache, &mut report);
         report
     }
 
-    fn has_invalid_value(report: &ValidationReport) -> bool {
+    fn has_invalid_value(report: &[ValidationError]) -> bool {
         report
-            .errors
             .iter()
             .any(|e| matches!(e, ValidationError::InvalidValue { .. }))
     }
 
     /// the `expected`/`actual` pair of the first `InvalidValue` in the report.
-    fn invalid_value_pair(report: &ValidationReport) -> (String, String) {
+    fn invalid_value_pair(report: &[ValidationError]) -> (String, String) {
         report
-            .errors
             .iter()
             .find_map(|e| match e {
                 ValidationError::InvalidValue {
@@ -3120,9 +3040,7 @@ mod tests {
     }
 
     fn accepts(field_type: FieldType, value: &str) -> bool {
-        check(&typed_field(field_type), &json!(value))
-            .errors
-            .is_empty()
+        check(&typed_field(field_type), &json!(value)).is_empty()
     }
 
     fn rejects(field_type: FieldType, value: &str) -> bool {
@@ -3166,16 +3084,12 @@ mod tests {
         for (schema, value, accepted) in cases {
             let report = check(&schema, &json!(value));
             if accepted {
-                assert!(
-                    report.errors.is_empty(),
-                    "{schema:?} {value}: {:?}",
-                    report.errors
-                );
+                assert!(report.is_empty(), "{schema:?} {value}: {:?}", report);
             } else {
                 assert!(
                     has_invalid_value(&report),
                     "{schema:?} {value}: {:?}",
-                    report.errors
+                    report
                 );
             }
         }
@@ -3290,9 +3204,7 @@ mod tests {
             if let Some(format) = expected {
                 for value in FORMAT_CORPUS {
                     assert_eq!(
-                        check(&typed_field(field_type.clone()), &json!(value))
-                            .errors
-                            .is_empty(),
+                        check(&typed_field(field_type.clone()), &json!(value)).is_empty(),
                         matches_format(&format, value),
                         "type {field_type:?} and format {format:?} disagree on {value:?}"
                     );
@@ -3369,9 +3281,7 @@ mod tests {
         // a backend that stores a float as text reads it back quoted, and import
         // hard-validates what it writes, so such a backend field is lossy.
         assert!(rejects(FieldType::Float, "1.5"));
-        assert!(check(&typed_field(FieldType::Float), &json!(1.5))
-            .errors
-            .is_empty());
+        assert!(check(&typed_field(FieldType::Float), &json!(1.5)).is_empty());
     }
 
     #[test]
@@ -3481,9 +3391,7 @@ mod tests {
 
     #[test]
     fn pattern_matches_and_mismatches() {
-        assert!(check(&pattern_field(r"^[a-z]+$"), &json!("abc"))
-            .errors
-            .is_empty());
+        assert!(check(&pattern_field(r"^[a-z]+$"), &json!("abc")).is_empty());
         assert!(has_invalid_value(&check(
             &pattern_field(r"^[a-z]+$"),
             &json!("ABC")
@@ -3506,7 +3414,7 @@ mod tests {
                 )
             })
             .collect();
-        let report = validate_inventory(&Inventory {
+        let report = validate(&Inventory {
             scope: None,
             schema: Schema {
                 types: BTreeMap::from([("device".to_string(), device)]),
@@ -3515,7 +3423,6 @@ mod tests {
         });
         assert_eq!(
             report
-                .errors
                 .iter()
                 .filter(|e| matches!(e, ValidationError::InvalidSchemaPattern { .. }))
                 .count(),
@@ -3523,7 +3430,6 @@ mod tests {
         );
         assert_eq!(
             report
-                .errors
                 .iter()
                 .filter(|e| matches!(
                     e,
@@ -3541,8 +3447,8 @@ mod tests {
         let mut schema = fmt_field(FieldFormat::Slug);
         schema.r#type = FieldType::Json;
         let report = check(&schema, &json!(42));
-        assert_eq!(report.errors.len(), 1);
-        assert!(report.errors.iter().any(|e| matches!(
+        assert_eq!(report.len(), 1);
+        assert!(report.iter().any(|e| matches!(
             e,
             ValidationError::InvalidValue { expected, .. } if expected == "string"
         )));
@@ -3550,8 +3456,8 @@ mod tests {
         let mut schema = pattern_field(r"^\d+$");
         schema.r#type = FieldType::Json;
         let report = check(&schema, &json!(42));
-        assert_eq!(report.errors.len(), 1);
-        assert!(report.errors.iter().any(|e| matches!(
+        assert_eq!(report.len(), 1);
+        assert!(report.iter().any(|e| matches!(
             e,
             ValidationError::InvalidValue { expected, .. } if expected == "string"
         )));
@@ -3715,5 +3621,129 @@ mod tests {
             serde_json::to_value(ValidationError::UnknownType("dcim.nope".into())).unwrap(),
             json!({ "kind": "unknown_type", "detail": "dcim.nope" })
         );
+    }
+
+    /// what each check of nodes and reads says of a `device` holding `value` in
+    /// a `members` field of `field_type`: `(check_nodes, check_observed, check_fit)`.
+    fn judged(field_type: FieldType, value: Read<BackendId>) -> (bool, bool, bool) {
+        let device = fields_only(BTreeMap::from([(
+            "members".to_string(),
+            schema_field(field_type),
+        )]));
+        let ty = Type::of("device", &device);
+        let schema = Schema {
+            types: BTreeMap::from([("device".to_string(), device.clone())]),
+        };
+        let fields = BTreeMap::from([
+            ("id".to_string(), Read::str("d1")),
+            ("members".to_string(), value),
+        ]);
+        let observed = Observed {
+            ty: ty.clone(),
+            fields: fields.clone(),
+            backend_id: None,
+        };
+        let named =
+            |reference: Ref<BackendId>| Read::Ref(Ref::new(reference.target.as_str(), uid(7)));
+        let fields = fields
+            .into_iter()
+            .map(|(field, value)| (field, value.map_refs(&mut |r| named(r))))
+            .collect();
+        (
+            check_nodes(&schema, [&Node::new(uid(1), ty, fields)]).is_empty(),
+            check_observed(&device, &observed).is_empty(),
+            check_fit(&schema, &observed).is_empty(),
+        )
+    }
+
+    #[test]
+    fn a_value_is_held_to_its_fields_type_under_its_own_tag() {
+        let list = |item| FieldType::List {
+            item: Box::new(item),
+        };
+        let map = |value| FieldType::Map {
+            value: Box::new(value),
+        };
+        let entry = |value| Read::Map(BTreeMap::from([("a".to_string(), value)]));
+        let site = || FieldType::Ref {
+            target: "site".to_string(),
+        };
+        let sites = || FieldType::ListRef {
+            target: "site".to_string(),
+        };
+        let to = |target: &str| Read::Ref(Ref::new(target, BackendId::Int(7)));
+        let holds = (true, true, true);
+        // another tag, which no read may answer either.
+        let mistagged = (false, false, false);
+        // under its tag, or json its type cannot read: data a read may answer.
+        let unfit = (false, true, false);
+        // a read may name any type.
+        let elsewhere = (false, true, true);
+        let cases = [
+            (FieldType::Int, Read::int(3), holds),
+            (FieldType::Int, Read::Float(3.0), mistagged),
+            (FieldType::Int, Read::str("3"), mistagged),
+            (FieldType::Int, Read::Json(json!("3")), mistagged),
+            (FieldType::Int, Read::Json(json!("x")), unfit),
+            (FieldType::Int, Read::Null, unfit),
+            (FieldType::Float, Read::int(3), mistagged),
+            (FieldType::Bool, Read::Bool(true), holds),
+            (FieldType::Slug, Read::str("fra1"), holds),
+            (FieldType::Slug, Read::str("FRA 1"), unfit),
+            (FieldType::Json, Read::Json(json!({"a": [null]})), holds),
+            (FieldType::Json, Read::str("a"), mistagged),
+            (list(FieldType::Int), Read::List(vec![Read::int(1)]), holds),
+            (
+                list(FieldType::Int),
+                Read::List(vec![Read::str("1")]),
+                mistagged,
+            ),
+            (list(FieldType::Int), Read::List(vec![Read::Null]), unfit),
+            (list(FieldType::Int), Read::int(1), mistagged),
+            (map(FieldType::Slug), entry(Read::str("a")), holds),
+            (map(FieldType::Slug), entry(Read::str("A b")), unfit),
+            (map(FieldType::Slug), entry(Read::Null), unfit),
+            (site(), to("site"), holds),
+            (site(), to("rack"), elsewhere),
+            (site(), Read::str("fra1"), mistagged),
+            (sites(), Read::List(vec![to("site")]), holds),
+            (sites(), Read::List(vec![to("site"), to("rack")]), elsewhere),
+            (
+                sites(),
+                Read::List(vec![to("site"), Read::int(1)]),
+                mistagged,
+            ),
+            (list(site()), Read::List(vec![to("rack")]), elsewhere),
+        ];
+        for (field_type, value, expected) in cases {
+            let said = format!("{field_type:?}: {value:?}");
+            assert_eq!(judged(field_type, value), expected, "{said}");
+        }
+    }
+
+    #[test]
+    fn check_fit_judges_neither_an_undeclared_field_nor_an_undeclared_type() {
+        let device = keyed(
+            BTreeMap::from([("id".to_string(), schema_field(FieldType::String))]),
+            BTreeMap::from([("serial".to_string(), typed_field(FieldType::String))]),
+        );
+        let schema = Schema {
+            types: BTreeMap::from([("device".to_string(), device.clone())]),
+        };
+        let observed = |ty| Observed {
+            ty,
+            fields: BTreeMap::from([("extra".to_string(), Read::int(1))]),
+            backend_id: None,
+        };
+        let said: Vec<_> = check_fit(&schema, &observed(Type::of("device", &device)))
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            said,
+            ["missing key field device.id", "missing field device.serial"]
+        );
+        let rack = Type::new("rack", ["name"]);
+        assert!(check_fit(&schema, &observed(rack.into())).is_empty());
     }
 }
