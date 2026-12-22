@@ -875,19 +875,18 @@ pub(crate) fn read_value_reporting<'a, I>(
             }
         },
         FieldType::ListRef { target } => raw.as_array().map(|items| {
-            let mut refs = Vec::with_capacity(items.len());
-            for item in items {
-                match read_ref(target, item) {
-                    Ok(reference) => refs.push(Value::Ref(reference)),
-                    Err(none) => misfit(none.at(item)),
+            let items = items.iter().map(|item| match read_ref(target, item) {
+                Ok(reference) => Value::Ref(reference),
+                Err(none) => {
+                    misfit(none.at(item));
+                    if item.is_null() {
+                        Value::Null
+                    } else {
+                        Value::Json(item.clone())
+                    }
                 }
-            }
-            if refs.len() == items.len() {
-                (Value::List(refs), true)
-            } else {
-                // every refused ref is told already.
-                (Value::Json(raw.clone()), true)
-            }
+            });
+            (Value::List(items.collect()), true)
         }),
         FieldType::List { item } => raw.as_array().map(|items| {
             let items = items.iter().map(|entry| element(item, entry));
@@ -1971,7 +1970,7 @@ mod tests {
                 FieldType::ListRef {
                     target: "site".to_string(),
                 },
-                json!([7, true]),
+                json!(7),
             ),
         ];
         for (field_type, raw) in cases {
@@ -2084,11 +2083,11 @@ mod tests {
                 vec!["null".to_string(), r#""x""#.to_string()]
             )
         );
-        // a list of refs is refs throughout or kept as it came.
+        // and so is a ref among refs.
         assert_eq!(
             read(&refs, json!([SITE, "fra1"])),
             (
-                Value::Json(json!([SITE, "fra1"])),
+                Value::List(vec![site_ref(), Value::Json(json!("fra1"))]),
                 vec![r#""fra1""#.to_string()]
             )
         );
@@ -2278,5 +2277,26 @@ mod tests {
         assert_ne!(hash_of(&Value::str("1")), hash_of(&Value::int(1)));
         assert_ne!(hash_of(&Value::int(1)), hash_of(&Value::Float(1.0)));
         assert_eq!(hash_of(&site_ref()), hash_of(&site_ref()));
+    }
+
+    #[test]
+    fn a_key_is_read_by_its_fields_types_and_only_whole() {
+        let schema: TypeSchema = serde_json::from_value(json!({
+            "key": ["weight", "name"],
+            "fields": {"weight": {"type": "float"}, "name": {"type": "string"}},
+        }))
+        .unwrap();
+        let key = |fields: serde_json::Value| {
+            Key::read(&schema, &serde_json::from_value(fields).unwrap())
+        };
+        let whole = key(json!({"weight": 3, "name": "a", "other": 1})).unwrap();
+        assert_eq!(whole.to_string(), r#"{"name":"a","weight":3.0}"#);
+        assert_eq!(Some(whole), key(json!({"weight": 3.0, "name": "a"})));
+        assert_eq!(key(json!({"weight": 3})), None);
+        let keyless = TypeSchema {
+            key: Vec::new(),
+            ..schema.clone()
+        };
+        assert_eq!(Key::read(&keyless, &JsonMap::default()), None);
     }
 }

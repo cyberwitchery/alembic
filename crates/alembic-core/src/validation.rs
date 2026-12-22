@@ -769,7 +769,7 @@ fn read_scope_value(
             });
         }
     }
-    read
+    Some(read)
 }
 
 /// check nodes that were not read from a file, such as a plan's, each on its
@@ -910,15 +910,24 @@ fn for_each_fault<'a, I: RefId>(
         }
         (FieldType::ListRef { target }, Read::List(entries)) => {
             for entry in entries {
-                match entry.as_ref() {
-                    Some(reference) if reference.target.as_str() == target => {}
-                    Some(_) => fault(Fault::Target),
-                    None => fault(Fault::Tag),
+                match entry {
+                    Read::Ref(reference) if reference.target.as_str() == target => {}
+                    Read::Ref(_) => fault(Fault::Target),
+                    _ if entry.is_null() || unread_ref(entry) => fault(Fault::Unfit {
+                        field_type: &FieldType::Uuid,
+                        value: entry,
+                    }),
+                    _ => fault(Fault::Tag),
                 }
             }
         }
         _ => fault(Fault::Tag),
     }
+}
+
+/// whether `value` is json no ref reads from.
+fn unread_ref<I: RefId>(value: &Read<I>) -> bool {
+    matches!(value, Read::Json(raw) if I::from_json(raw).is_err())
 }
 
 /// [`for_each_fault`] of a list or map entry, which is never null.
@@ -1033,7 +1042,7 @@ fn extra_fields<V>(
 }
 
 /// read one object's fields as its type types them, reporting what does not
-/// fit and leaving it out.
+/// fit. what the type does not declare is left out.
 fn read_fields(
     type_name: &TypeName,
     type_schema: &TypeSchema,
@@ -1049,31 +1058,28 @@ fn read_fields(
             continue;
         };
         let label = format!("{type_name}.{field}");
-        if let Some(read) = read_field_value(&label, field_schema, value, patterns, errors) {
-            fields.insert(field.clone(), read);
-        }
+        let read = read_field_value(&label, field_schema, value, patterns, errors);
+        fields.insert(field.clone(), read);
     }
     fields
 }
 
-/// read `value` as its field's schema types it. `None` when it does not fit,
-/// which `errors` then says of the field `label` names.
+/// read `value` as its field's schema types it. where it does not fit, `errors`
+/// says so of the field `label` names.
 fn read_field_value(
     label: &str,
     field_schema: &FieldSchema,
     value: &Value,
     patterns: &BTreeMap<String, Regex>,
     errors: &mut Vec<ValidationError>,
-) -> Option<Read> {
+) -> Read {
     if value.is_null() {
-        if field_schema.nullable {
-            return Some(Read::Null);
+        if !field_schema.nullable {
+            errors.push(null_value(label, &field_schema.r#type));
         }
-        errors.push(null_value(label, &field_schema.r#type));
-        return None;
+        return Read::Null;
     }
 
-    let before = errors.len();
     let read = tree::read_value_reporting(
         &field_schema.r#type,
         value,
@@ -1089,7 +1095,7 @@ fn read_field_value(
         },
     );
     validate_string_constraints(label, field_schema, value, patterns, errors);
-    (errors.len() == before).then_some(read)
+    read
 }
 
 /// a value its type does not hold as written, as the error it is: a string
@@ -2748,6 +2754,37 @@ mod tests {
     }
 
     #[test]
+    fn an_error_in_a_field_hides_no_other() {
+        let site = keyed(
+            BTreeMap::from([("slug".to_string(), schema_field(FieldType::Slug))]),
+            BTreeMap::from([(
+                "peers".to_string(),
+                schema_field(FieldType::ListRef {
+                    target: "site".to_string(),
+                }),
+            )]),
+        );
+        let peers = json!([uid(9).to_string(), "nope", 3]);
+        let errors = validate_sites(
+            site,
+            vec![object(
+                uid(1),
+                "site",
+                json!({"slug": "fra1", "peers": peers}),
+            )],
+        );
+        let said: Vec<_> = errors.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            said,
+            [
+                "invalid value for site.peers: expected uuid, got nope".to_string(),
+                "invalid value for site.peers: expected uuid, got number".to_string(),
+                format!("missing reference site.peers -> {}", uid(9)),
+            ]
+        );
+    }
+
+    #[test]
     fn a_duplicate_key_is_located_at_the_object_that_repeats_it() {
         let inventory = Inventory {
             scope: None,
@@ -3713,6 +3750,12 @@ mod tests {
                 Read::List(vec![to("site"), Read::int(1)]),
                 mistagged,
             ),
+            (sites(), Read::List(vec![to("site"), Read::Null]), unfit),
+            (
+                sites(),
+                Read::List(vec![to("site"), Read::Json(json!(true))]),
+                unfit,
+            ),
             (list(site()), Read::List(vec![to("rack")]), elsewhere),
         ];
         for (field_type, value, expected) in cases {
@@ -3745,5 +3788,54 @@ mod tests {
         );
         let rack = Type::new("rack", ["name"]);
         assert!(check_fit(&schema, &observed(rack.into())).is_empty());
+    }
+
+    #[test]
+    fn a_report_prints_each_error_on_a_line_with_its_place() {
+        let error = |line| LocatedError {
+            error: ValidationError::UnknownType("rack".to_string()),
+            source: line,
+        };
+        let report = ValidationReport {
+            errors: vec![
+                error(Some(SourceLocation::file_line("a.yaml", 3))),
+                error(None),
+            ],
+        };
+        assert_eq!(
+            report.to_string(),
+            "validation failed:\n- a.yaml:3: unknown type: rack\n- unknown type: rack\n"
+        );
+    }
+
+    #[test]
+    fn objects_with_no_key_do_not_share_one() {
+        let rack = |id| object(uid(id), "rack", json!({"name": "r1"}));
+        let unknown = ValidationError::UnknownType("rack".to_string());
+        assert_eq!(
+            validate_sites(slug_key_schema(), vec![rack(1), rack(2)]),
+            [unknown.clone(), unknown]
+        );
+    }
+
+    #[test]
+    fn check_schema_reports_a_bad_declaration_with_no_object_of_it() {
+        let schema = |key: &str| Schema {
+            types: BTreeMap::from([(
+                "site".to_string(),
+                TypeSchema {
+                    key: vec![key.to_string()],
+                    ..slug_key_schema()
+                },
+            )]),
+        };
+        assert_eq!(check_schema(&schema("slug")), []);
+        assert_eq!(
+            check_schema(&schema("name")),
+            [ValidationError::UnknownKeyField {
+                type_name: "site".to_string(),
+                field: "name".to_string(),
+            }]
+        );
     }
 }

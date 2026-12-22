@@ -172,6 +172,7 @@ impl From<&tree::Scope> for Scope {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use uuid::Uuid;
 
     #[test]
@@ -179,33 +180,28 @@ mod tests {
         // untagged tries variants in order and `One(Value)` accepts any json,
         // so `Many` must come first or a list reads as one array-valued
         // constraint and every documented multi-value scope fails validation.
-        let scope: Scope = serde_json::from_value(
-            serde_json::json!({ "dcim.site": { "slug": ["fra1", "fra2"] } }),
-        )
-        .unwrap();
+        let scope: Scope =
+            serde_json::from_value(json!({ "dcim.site": { "slug": ["fra1", "fra2"] } })).unwrap();
         let values = &scope.0["dcim.site"]["slug"];
         assert!(
             matches!(values, ScopeValues::Many(v) if v.len() == 2),
             "{values:?}"
         );
-        assert_eq!(
-            values.values(),
-            [serde_json::json!("fra1"), serde_json::json!("fra2")]
-        );
+        assert_eq!(values.values(), [json!("fra1"), json!("fra2")]);
     }
 
     #[test]
     fn a_scalar_scope_value_still_deserializes_as_one() {
         let scope: Scope =
-            serde_json::from_value(serde_json::json!({ "dcim.site": { "slug": "fra1" } })).unwrap();
+            serde_json::from_value(json!({ "dcim.site": { "slug": "fra1" } })).unwrap();
         let values = &scope.0["dcim.site"]["slug"];
         assert!(matches!(values, ScopeValues::One(v) if v == "fra1"));
-        assert_eq!(values.values(), [serde_json::json!("fra1")]);
+        assert_eq!(values.values(), [json!("fra1")]);
     }
 
     #[test]
     fn object_rejects_an_unknown_key() {
-        let err = serde_json::from_value::<Object>(serde_json::json!({
+        let err = serde_json::from_value::<Object>(json!({
             "uid": Uuid::from_u128(1).to_string(),
             "type": "dcim.site",
             "fields": { "slug": "fra1" },
@@ -220,7 +216,7 @@ mod tests {
     fn object_rejects_a_key_or_attrs_map() {
         // the key is fields, so an object holds one map and no other.
         for stray in ["key", "attrs"] {
-            let err = serde_json::from_value::<Object>(serde_json::json!({
+            let err = serde_json::from_value::<Object>(json!({
                 "uid": Uuid::from_u128(1).to_string(),
                 "type": "dcim.site",
                 "fields": { "name": "FRA1" },
@@ -237,7 +233,7 @@ mod tests {
 
     #[test]
     fn inventory_rejects_an_unknown_key() {
-        let err = serde_json::from_value::<Inventory>(serde_json::json!({
+        let err = serde_json::from_value::<Inventory>(json!({
             "schema": { "types": {} },
             "object": [],
         }))
@@ -247,7 +243,7 @@ mod tests {
     }
 
     fn site(slug: &str) -> Object {
-        let fields = BTreeMap::from([("slug".to_string(), serde_json::json!(slug))]);
+        let fields = BTreeMap::from([("slug".to_string(), json!(slug))]);
         Object::new(
             Uuid::from_u128(1),
             TypeName::new("dcim.site"),
@@ -267,7 +263,7 @@ mod tests {
 
     #[test]
     fn object_roundtrips_with_its_fields() {
-        let json = serde_json::json!({
+        let json = json!({
             "uid": Uuid::from_u128(1).to_string(),
             "type": "dcim.site",
             "fields": { "slug": "fra1", "name": "FRA1" },
@@ -279,7 +275,7 @@ mod tests {
 
     #[test]
     fn object_keeps_the_kind_alias_and_rejects_the_skipped_source_field() {
-        let object: Object = serde_json::from_value(serde_json::json!({
+        let object: Object = serde_json::from_value(json!({
             "uid": Uuid::from_u128(1).to_string(),
             "kind": "dcim.site",
             "fields": { "slug": "fra1" },
@@ -289,7 +285,7 @@ mod tests {
         assert!(object.source.is_none());
 
         // `source` is `#[serde(skip)]`, so it is not an accepted input key.
-        let err = serde_json::from_value::<Object>(serde_json::json!({
+        let err = serde_json::from_value::<Object>(json!({
             "uid": Uuid::from_u128(1).to_string(),
             "type": "dcim.site",
             "fields": { "slug": "fra1" },
@@ -302,7 +298,7 @@ mod tests {
 
     #[test]
     fn inventory_roundtrip() {
-        let json = serde_json::json!({
+        let json = json!({
             "schema": {
                 "types": {
                     "dcim.site": {
@@ -326,5 +322,28 @@ mod tests {
         let back = serde_json::to_value(&inv).unwrap();
         let back_inv: Inventory = serde_json::from_value(back).unwrap();
         assert_eq!(back_inv, inv);
+    }
+
+    #[test]
+    fn an_object_uid_is_a_uuid_or_what_it_derives_from() {
+        let read = |uid: Value| {
+            serde_json::from_value::<Object>(json!({"uid": uid, "type": "site", "fields": {}}))
+                .map(|object| object.uid)
+                .map_err(|err| err.to_string())
+        };
+        let uuid = "00000000-0000-0000-0000-000000000001";
+        assert_eq!(read(json!(uuid)), Ok(uuid.parse().unwrap()));
+        assert_eq!(
+            read(json!({"v5": {"type": "site", "stable": "fra1"}})),
+            Ok(crate::uid_v5("site", "fra1"))
+        );
+        let quote_it = "uid reads as a number; quote it";
+        assert_eq!(read(json!(1e31)), Err(quote_it.to_string()));
+        let digits = de::value::U128Deserializer::<de::value::Error>::new(u128::MAX);
+        assert_eq!(authored_uid(digits).unwrap_err().to_string(), quote_it);
+        let refused = |uid| read(uid).unwrap_err();
+        assert!(refused(json!({"v5": {"type": " ", "stable": "fra1"}})).contains("non-empty"));
+        assert!(refused(json!({"v5": {"type": "site", "stabel": "x"}})).contains("`stabel`"));
+        assert!(refused(json!(true)).contains("a uuid string or a `v5:` mapping"));
     }
 }
