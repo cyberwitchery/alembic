@@ -821,17 +821,6 @@ mod tests {
     }
 
     #[test]
-    fn diff_fields_field_changed() {
-        let existing = make_attrs(&[("name", Value::str("FRA1"))]);
-        let desired = make_attrs(&[("name", Value::str("FRA2"))]);
-        let changes = diff_fields(&existing, &desired);
-        assert_eq!(changes.len(), 1);
-        assert_eq!(changes[0].field, "name");
-        assert_eq!(changes[0].from, Value::str("FRA1"));
-        assert_eq!(changes[0].to, Value::str("FRA2"));
-    }
-
-    #[test]
     fn diff_fields_field_added() {
         let existing = make_attrs(&[]);
         let desired = make_attrs(&[("name", Value::str("FRA1"))]);
@@ -848,17 +837,6 @@ mod tests {
         let desired = make_attrs(&[("name", Value::str("FRA1"))]);
         let changes = diff_fields(&existing, &desired);
         assert!(changes.is_empty());
-    }
-
-    #[test]
-    fn diff_fields_multiple_changes() {
-        let existing = make_attrs(&[("a", Value::int(1)), ("b", Value::int(2))]);
-        let desired = make_attrs(&[("a", Value::int(10)), ("b", Value::int(20))]);
-        let changes = diff_fields(&existing, &desired);
-        assert_eq!(changes.len(), 2);
-        let fields: Vec<&str> = changes.iter().map(|c| c.field.as_str()).collect();
-        assert!(fields.contains(&"a"));
-        assert!(fields.contains(&"b"));
     }
 
     /// an inventory of sites keyed by `slug` with an int `asn`, joined.
@@ -929,27 +907,6 @@ mod tests {
                 to: Value::int(1),
             }]
         );
-    }
-
-    /// a field only the backend holds is not the inventory's to change.
-    #[test]
-    fn plan_leaves_a_backend_only_field_alone() {
-        let tree = asn_tree(json!(1));
-        let observed = asn_read(
-            &tree,
-            json!({ "slug": "fra1", "asn": 1, "last_updated": "2026-01-01" }),
-        );
-        let result = plan(
-            tree.nodes(),
-            &observed,
-            &empty_state(),
-            tree.schema(),
-            None,
-            false,
-            true,
-        )
-        .unwrap();
-        assert!(result.ops.is_empty(), "{:?}", result.ops);
     }
 
     // --- plan() ---

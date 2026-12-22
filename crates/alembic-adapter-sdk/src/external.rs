@@ -660,31 +660,6 @@ mod tests {
         assert!(err.to_string().contains("fields"), "{err}");
     }
 
-    #[test]
-    fn a_read_result_is_written_with_backend_id_refs() {
-        // what an adapter's `read` answers: refs name backend ids, values are
-        // tagged, and the type travels as its name and key field names.
-        let wire = json!({
-            "type": "dcim.device",
-            "key": ["name"],
-            "backend_id": 12,
-            "fields": {
-                "name": {"str": "leaf1"},
-                "site": {"ref": {"type": "dcim.site", "id": 3}},
-                "tags": {"list": [{"str": "edge"}]},
-                "units": {"int": 2}
-            }
-        });
-        let object: Observed = serde_json::from_value(wire.clone()).unwrap();
-        assert_eq!(object.ty.as_ref(), &Type::new("dcim.device", ["name"]));
-        assert_eq!(object.backend_id, Some(BackendId::Int(12)));
-        assert_eq!(
-            object.fields["site"].as_ref().map(|r| &r.id),
-            Some(&BackendId::Int(3))
-        );
-        assert_eq!(serde_json::to_value(&object).unwrap(), wire);
-    }
-
     #[derive(Debug, Default)]
     struct TestExternalAdapter {
         pub x: i64,

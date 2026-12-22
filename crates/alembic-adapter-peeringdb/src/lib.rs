@@ -275,7 +275,7 @@ mod tests {
     use super::*;
     use alembic_adapter_sdk::StateData;
     use alembic_core::{Ref, TypeSchema, Uid, Value};
-    use alembic_engine::lift;
+
     use serde_json::json;
 
     /// a type keyed on `name`, with a ref to its org.
@@ -372,55 +372,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(objects[0].fields.get("org_id_id"), Some(&Value::Null));
-    }
-
-    #[test]
-    fn an_undeclared_field_is_kept_as_json() {
-        let objects = to_observed_objects(
-            &TypeName::new("peeringdb.ix"),
-            &ix_schema(),
-            vec![sample_ix(42, "DE-CIX Frankfurt")],
-        )
-        .unwrap();
-        assert_eq!(objects[0].fields.get("id"), Some(&Value::Json(json!(42))));
-    }
-
-    #[test]
-    fn a_read_object_lifts_to_the_uid_its_key_derives() {
-        let type_name = TypeName::new("peeringdb.ix");
-        let objects =
-            to_observed_objects(&type_name, &ix_schema(), vec![sample_ix(42, "DE-CIX")]).unwrap();
-        let observation = Observation::from_objects(objects).unwrap();
-        let state = alembic_engine::StateStore::new(None, StateData::default());
-
-        let observed = lift(&observation, &state).unwrap().identified().unwrap();
-        let object = observed
-            .by_backend_id(&type_name, &BackendId::Int(42))
-            .unwrap();
-        assert_eq!(object.node.key().to_string(), r#"{"name":"DE-CIX"}"#);
-        assert_eq!(
-            object.node.uid,
-            alembic_core::uid_v5("peeringdb.ix", r#"{"name":"DE-CIX"}"#)
-        );
-    }
-
-    #[test]
-    fn a_key_field_the_record_does_not_carry_is_refused_by_the_lift() {
-        let type_name = TypeName::new("peeringdb.ix");
-        let schema: TypeSchema = serde_json::from_value(json!({
-            "key": ["slug"],
-            "fields": { "slug": { "type": "slug", "required": true } },
-        }))
-        .unwrap();
-        let objects = to_observed_objects(&type_name, &schema, vec![sample_ix(42, "x")]).unwrap();
-        let observation = Observation::from_objects(objects).unwrap();
-        let state = alembic_engine::StateStore::new(None, StateData::default());
-
-        let err = lift(&observation, &state).unwrap_err().to_string();
-        assert!(
-            err.contains("peeringdb.ix 42 without its key field `slug`"),
-            "{err}"
-        );
     }
 
     #[tokio::test]

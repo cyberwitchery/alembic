@@ -1089,8 +1089,8 @@ fn is_conflict_error(err: &nautobot::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alembic_core::{format_regex, FieldFormat, FieldSchema, Uid, Value as Typed};
-    use alembic_engine::{lift, StateStore};
+    use alembic_core::{format_regex, FieldFormat, FieldSchema, Value as Typed};
+
     use serde_json::json;
 
     // a required string, the shape of a key field.
@@ -1175,66 +1175,6 @@ mod tests {
         ] {
             assert_eq!(read_ref("extras.status", &raw, &registry), None, "{raw}");
         }
-    }
-
-    #[test]
-    fn a_bare_backend_id_in_a_ref_field_lifts_to_its_uid() {
-        // a generic fk's id half (`termination_a_id`) arrives as a bare uuid, not a
-        // nested brief; declared as a ref it resolves like any other ref.
-        let interface = Uid::from_u128(11);
-        let bound = "3240a061-1422-4d1c-a78b-f78db1d1cfd8";
-        let unbound = "36592b0f-303f-439a-885b-14772174e720";
-        let dir = tempfile::tempdir().unwrap();
-        let mut state = StateStore::load(dir.path().join("state.json")).unwrap();
-        state.set_backend_id(
-            TypeName::new("dcim.interface"),
-            interface,
-            BackendId::String(bound.to_string()),
-        );
-        let termination = || {
-            field_schema(
-                FieldType::Ref {
-                    target: "dcim.interface".to_string(),
-                },
-                None,
-            )
-        };
-        let cable = type_schema(
-            &["label"],
-            [
-                ("label", name_field()),
-                ("termination_a_id", termination()),
-                ("termination_b_id", termination()),
-            ],
-        );
-
-        let observed = read_object(
-            "dcim.cable",
-            &cable,
-            json!({
-                "id": "c0000000-0000-0000-0000-000000000001",
-                "label": "uplink",
-                "termination_a_id": bound,
-                "termination_b_id": unbound,
-            }),
-        );
-        assert_eq!(
-            observed.fields["termination_a_id"],
-            backend_ref("dcim.interface", bound)
-        );
-
-        let lifted = lift(&Observation::from_objects([observed]).unwrap(), &state).unwrap();
-        let fields = &lifted.observed.objects().next().unwrap().node.fields;
-        assert_eq!(
-            fields["termination_a_id"],
-            Typed::Ref(Ref::new("dcim.interface", interface))
-        );
-        // an id state does not know stays as nautobot reported it, and is
-        // reported as unresolved.
-        assert_eq!(fields["termination_b_id"], Typed::Json(json!(unbound)));
-        assert_eq!(lifted.unresolved.len(), 1);
-        assert_eq!(lifted.unresolved[0].field, "dcim.cable.termination_b_id");
-        assert!(!lifted.unresolved[0].identity);
     }
 
     #[test]

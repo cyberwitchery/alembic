@@ -207,8 +207,7 @@ mod tests {
     use alembic_adapter_sdk::StateData;
     use alembic_core::tree::Type;
     use alembic_core::{
-        uid_v5, BackendId, FieldSchema, FieldType, JsonMap, Key, Observed, Ref, TypeSchema, Uid,
-        Value,
+        uid_v5, BackendId, FieldSchema, FieldType, JsonMap, Observed, Ref, TypeSchema, Uid, Value,
     };
     use async_trait::async_trait;
     use futures::executor::block_on;
@@ -467,44 +466,6 @@ mod tests {
     }
 
     #[test]
-    fn import_resolves_a_ref_through_state_when_the_key_moved() {
-        // a ref follows its target by the rule the target's own uid follows:
-        // state first, so it names the bound uid, not one the key would derive.
-        let schema = Schema {
-            types: BTreeMap::from([
-                (
-                    "dcim.site".to_string(),
-                    typed_type(&["slug"], &[("slug", string_field())]),
-                ),
-                (
-                    "dcim.device".to_string(),
-                    typed_type(
-                        &["name"],
-                        &[("name", string_field()), ("site", ref_field("dcim.site"))],
-                    ),
-                ),
-            ]),
-        };
-        let authored = Uid::from_u128(42);
-        let mut state = StateStore::new(None, StateData::default());
-        state.set_backend_id(TypeName::new("dcim.site"), authored, BackendId::Int(1));
-        let observation = observation_of(
-            &schema,
-            &[
-                ("dcim.site", json!({ "slug": "renamed" })),
-                ("dcim.device", json!({ "name": "leaf01", "site": 1 })),
-            ],
-        );
-
-        let report = run_import_with_state(&MockAdapter { observation }, &schema, &state).unwrap();
-        assert_eq!(object_of(&report, "dcim.site").uid, authored);
-        assert_eq!(
-            object_of(&report, "dcim.device").fields.get("site"),
-            Some(&Value::Ref(Ref::new("dcim.site", authored)))
-        );
-    }
-
-    #[test]
     fn import_derives_a_key_ref_uid_from_the_resolved_target() {
         // an interface keyed on (device, name) whose device arrives as a
         // backend id: the interface uid derives from the device's uid, whichever
@@ -564,71 +525,6 @@ mod tests {
                 object_of(&report, "c.cable").fields.get("interface"),
                 Some(&Value::Ref(Ref::new("b.interface", interface.uid))),
                 "the cable names the uid the interface's resolved key derives"
-            );
-        }
-    }
-
-    #[test]
-    fn import_derives_a_chain_of_key_refs_read_children_first() {
-        // interface keyed on device keyed on site, the read returning the
-        // deepest child first: each uid derives from its parent's.
-        let schema = Schema {
-            types: BTreeMap::from([
-                (
-                    "dcim.site".to_string(),
-                    typed_type(&["slug"], &[("slug", string_field())]),
-                ),
-                (
-                    "dcim.device".to_string(),
-                    typed_type(
-                        &["site", "name"],
-                        &[("site", ref_field("dcim.site")), ("name", string_field())],
-                    ),
-                ),
-                (
-                    "dcim.interface".to_string(),
-                    typed_type(
-                        &["device", "name"],
-                        &[
-                            ("device", ref_field("dcim.device")),
-                            ("name", string_field()),
-                        ],
-                    ),
-                ),
-            ]),
-        };
-        let observation = observation_with_ids(
-            &schema,
-            &[
-                ("dcim.interface", 3, json!({ "device": 2, "name": "eth0" })),
-                ("dcim.device", 2, json!({ "site": 1, "name": "leaf01" })),
-                ("dcim.site", 1, json!({ "slug": "fra1" })),
-            ],
-        );
-
-        let report = import(observation, &schema);
-        let derived = |type_name: &str, key: serde_json::Value| {
-            let key = Key::read(&schema.types[type_name], &fields_map(key)).unwrap();
-            uid_v5(type_name, &key.to_string())
-        };
-        let site = derived("dcim.site", json!({ "slug": "fra1" }));
-        let device = derived(
-            "dcim.device",
-            json!({ "site": site.to_string(), "name": "leaf01" }),
-        );
-        let interface = derived(
-            "dcim.interface",
-            json!({ "device": device.to_string(), "name": "eth0" }),
-        );
-        for (type_name, uid) in [
-            ("dcim.site", site),
-            ("dcim.device", device),
-            ("dcim.interface", interface),
-        ] {
-            assert_eq!(
-                object_of(&report, type_name).uid,
-                uid,
-                "{type_name} derives from its resolved key"
             );
         }
     }

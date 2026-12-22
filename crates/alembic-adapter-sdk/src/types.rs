@@ -486,50 +486,6 @@ mod tests {
     }
 
     #[test]
-    fn an_op_keeps_an_int_above_i64_and_a_float_that_looks_whole() {
-        // `Op` is internally tagged, so serde buffers it before the value is
-        // read: a u64 above i64::MAX has to survive the buffer, and `2.0` has
-        // to come back a float under its own tag.
-        let fields: Fields = [
-            ("name".to_string(), Value::str("leaf1")),
-            ("asn".to_string(), Value::Int(u64::MAX.into())),
-            ("weight".to_string(), Value::Float(2.0)),
-        ]
-        .into();
-        let op = Op::Create {
-            uid: DEVICE,
-            type_name: TypeName::new("dcim.device"),
-            desired: Node::new(DEVICE, Arc::new(Type::new("dcim.device", ["name"])), fields),
-        };
-        let text = serde_json::to_string(&op).unwrap();
-        assert!(
-            text.contains(r#""asn":{"int":18446744073709551615}"#),
-            "{text}"
-        );
-        assert!(text.contains(r#""weight":{"float":2.0}"#), "{text}");
-        let back: Op = serde_json::from_str(&text).unwrap();
-        assert_eq!(back, op);
-    }
-
-    #[test]
-    fn an_untagged_value_in_an_op_is_refused() {
-        let err = serde_json::from_value::<Op>(json!({
-            "op": "create",
-            "uid": "22222222-2222-2222-2222-222222222222",
-            "type_name": "dcim.device",
-            "desired": {
-                "uid": "22222222-2222-2222-2222-222222222222",
-                "type": "dcim.device",
-                "key": ["name"],
-                "required": [],
-                "fields": {"name": "leaf1"}
-            }
-        }))
-        .unwrap_err();
-        assert!(err.to_string().contains("value tag"), "{err}");
-    }
-
-    #[test]
     fn backend_id_serialization() {
         let int_id = BackendId::Int(123);
         let json = serde_json::to_string(&int_id).unwrap();

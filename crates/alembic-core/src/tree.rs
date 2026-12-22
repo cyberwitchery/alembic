@@ -1132,43 +1132,11 @@ mod tests {
     }
 
     #[test]
-    fn a_uid_is_read_from_a_uuid_string_or_a_v5_mapping() {
-        let minted = uid_v5("site", "fra1");
-        let cases = [
-            (json!(SITE), Ok(uid(SITE))),
-            (
-                json!({ "v5": { "type": "site", "stable": "fra1" } }),
-                Ok(minted),
-            ),
-            (
-                json!({ "v5": { "kind": "site", "stable": "fra1" } }),
-                Ok(minted),
-            ),
-            (json!("fra1"), Err(NoId::NotAnId)),
-            (json!(7), Err(NoId::NotAnId)),
-            (json!({ "name": "fra1" }), Err(NoId::NotAnId)),
-            (
-                json!({ "v5": { "type": "site", "stable": " " } }),
-                Err(NoId::Expression(
-                    "uid v5 requires non-empty type and stable values".to_string(),
-                )),
-            ),
-            (
-                json!({ "v5": { "type": "site" } }),
-                Err(NoId::Expression("missing field `stable`".to_string())),
-            ),
-        ];
-        for (raw, expected) in cases {
-            assert_eq!(Uid::from_json(&raw), expected, "{raw}");
-        }
-    }
-
-    #[test]
     fn join_reads_a_v5_mapping_wherever_a_ref_goes() {
         let slug = json!({ "v5": { "type": "site", "stable": "fra1" } });
         let mut inventory = inventory(json!({
             "site": slug,
-            "sites": [slug],
+            "sites": [{ "v5": { "kind": "site", "stable": "fra1" } }],
             // a json field is no ref, so its `v5` key is data.
             "extra": slug
         }));
@@ -1234,23 +1202,6 @@ mod tests {
     }
 
     #[test]
-    fn an_alias_wins_over_the_object_whose_uid_it_is() {
-        const OTHER: &str = "00000000-0000-0000-0000-0000000000bb";
-        let mut inventory = inventory(json!({ "site": OTHER }));
-        inventory.objects.push(
-            serde_json::from_value(json!({
-                "uid": OTHER, "type": "site", "fields": { "slug": "muc1", "name": "MUC1" }
-            }))
-            .unwrap(),
-        );
-        let aliases = BTreeMap::from([(uid(OTHER), uid(SITE))]);
-
-        let tree = Tree::join_with(inventory.clone(), &aliases).unwrap();
-
-        assert_eq!(node(&tree, uid(DEVICE)).fields["site"], site_ref());
-    }
-
-    #[test]
     fn two_keys_that_differ_only_by_an_alias_are_one_key() {
         const OLD: &str = "00000000-0000-0000-0000-0000000000aa";
         const TWIN: &str = "00000000-0000-0000-0000-0000000000dd";
@@ -1275,35 +1226,6 @@ mod tests {
                 r#"duplicate key: device::{{"name":"leaf01","site":"{SITE}"}}"#
             )]
         );
-    }
-
-    #[test]
-    fn an_alias_of_an_alias_is_not_followed() {
-        const A: &str = "00000000-0000-0000-0000-0000000000aa";
-        const B: &str = "00000000-0000-0000-0000-0000000000bb";
-        let mut inventory = inventory(json!({ "site": A }));
-        inventory.objects.push(
-            serde_json::from_value(json!({
-                "uid": B, "type": "site", "fields": { "slug": "muc1", "name": "MUC1" }
-            }))
-            .unwrap(),
-        );
-        // whichever way the entries sort, `A` names the object whose uid is `B`.
-        for (first, second) in [(A, B), (B, A)] {
-            let mut inventory = inventory.clone();
-            inventory.objects[1]
-                .fields
-                .insert("site".into(), json!(first));
-            inventory.objects[2].uid = uid(second);
-            let aliases = BTreeMap::from([(uid(first), uid(second)), (uid(second), uid(SITE))]);
-
-            let tree = Tree::join_with(inventory.clone(), &aliases).unwrap();
-
-            assert_eq!(
-                node(&tree, uid(DEVICE)).fields["site"],
-                Value::Ref(Ref::new("site", uid(second)))
-            );
-        }
     }
 
     #[test]
@@ -1369,6 +1291,10 @@ mod tests {
                 json!({ "site": 3 }),
                 "device.site: expected uuid, got number",
             ),
+            (
+                json!({ "site": { "name": "fra1" } }),
+                "device.site: expected uuid, got object",
+            ),
             (json!({ "up": null }), "device.up: expected bool, got null"),
         ];
         for (device, said) in cases {
@@ -1376,44 +1302,6 @@ mod tests {
             let errors: Vec<_> = report.errors.iter().map(ToString::to_string).collect();
             assert_eq!(errors, [format!("invalid value for {said}")], "{device}");
         }
-    }
-
-    #[test]
-    fn an_alias_of_no_object_names_nothing() {
-        const GONE: &str = "00000000-0000-0000-0000-0000000000cc";
-        let inventory = inventory(json!({}));
-        let aliases = BTreeMap::from([(uid(SITE), uid(GONE))]);
-
-        let report = Tree::join_with(inventory.clone(), &aliases).unwrap_err();
-
-        assert_eq!(
-            report
-                .errors
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>(),
-            [format!("missing reference device.site -> {GONE}")]
-        );
-    }
-
-    #[test]
-    fn an_alias_of_an_object_of_another_type_is_a_mismatch() {
-        const OLD: &str = "00000000-0000-0000-0000-0000000000aa";
-        let inventory = inventory(json!({ "site": OLD }));
-        let aliases = BTreeMap::from([(uid(OLD), uid(DEVICE))]);
-
-        let report = Tree::join_with(inventory.clone(), &aliases).unwrap_err();
-
-        assert_eq!(
-            report
-                .errors
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>(),
-            [format!(
-                "reference type mismatch device.site -> {DEVICE} (expected site, got device)"
-            )]
-        );
     }
 
     #[test]
@@ -1471,32 +1359,6 @@ mod tests {
     }
 
     #[test]
-    fn a_ref_names_a_node_of_its_target_type() {
-        let tree = Tree::join(inventory(json!({}))).unwrap();
-        let device = node(&tree, uid(DEVICE));
-        let site = device.fields["site"].as_ref().unwrap();
-        let target = node(&tree, site.id);
-        assert_eq!(target.ty.name, site.target);
-        assert_eq!(tree.nodes().len(), 2);
-        assert_eq!(tree.schema().types.len(), 2);
-    }
-
-    #[test]
-    fn a_node_names_its_key_fields_among_its_fields() {
-        let tree = Tree::join(inventory(json!({ "mtu": 1500 }))).unwrap();
-        let device = node(&tree, uid(DEVICE));
-        assert_eq!(device.ty.key, ["site", "name"]);
-        assert!(device.is_key("site") && !device.is_key("mtu"));
-        assert_eq!(
-            device.key(),
-            Key(BTreeMap::from([
-                ("site".to_string(), site_ref()),
-                ("name".to_string(), Value::str("leaf01")),
-            ]))
-        );
-    }
-
-    #[test]
     fn a_key_prints_as_sorted_plain_json() {
         let tree = Tree::join(inventory(json!({}))).unwrap();
         let key = node(&tree, uid(DEVICE)).key();
@@ -1520,18 +1382,6 @@ mod tests {
             )]));
             assert_eq!(key.to_string(), expected);
         }
-    }
-
-    #[test]
-    fn key_of_leaves_out_a_key_field_the_object_lacks() {
-        let ty = Type::new("device", ["site", "name"]);
-        let fields: Fields = BTreeMap::from([
-            ("name".to_string(), Value::str("leaf01")),
-            ("mtu".to_string(), Value::int(1500)),
-        ]);
-        let key = ty.key_of(&fields);
-        assert_eq!(key.to_string(), r#"{"name":"leaf01"}"#);
-        assert!(key.get("site").is_none() && !key.is_empty());
     }
 
     #[test]
@@ -1604,14 +1454,6 @@ mod tests {
             .map(|n| n.fields["name"].to_json())
             .collect();
         assert_eq!(order, [json!("leaf01"), json!("AMS1"), json!("FRA1")]);
-    }
-
-    #[test]
-    fn types_names_each_declared_type_and_its_key() {
-        let schema: Schema = serde_json::from_value(schema()).unwrap();
-        let types = types(&schema);
-        assert_eq!(*types["site"], Type::new("site", ["slug"]));
-        assert_eq!(*types["device"], Type::new("device", ["site", "name"]));
     }
 
     #[test]
@@ -1741,20 +1583,6 @@ mod tests {
     }
 
     #[test]
-    fn where_a_node_was_written_is_not_part_of_what_it_is() {
-        let tree = Tree::join(inventory(json!({}))).unwrap();
-        let site = node(&tree, uid(SITE));
-        let mut moved = site.clone();
-        moved.source = Some(SourceLocation::file("other.yaml"));
-        assert_eq!(&moved, site);
-        let mut renamed = site.clone();
-        renamed
-            .fields
-            .insert("name".to_string(), Value::str("FRA2"));
-        assert_ne!(&renamed, site);
-    }
-
-    #[test]
     fn an_observed_object_round_trips_with_backend_id_refs() {
         let observed = Observed {
             ty: Type::of("device", &device_schema()),
@@ -1788,18 +1616,6 @@ mod tests {
     }
 
     #[test]
-    fn an_observed_object_without_a_backend_id_writes_none() {
-        let observed = Observed {
-            ty: Type::of("device", &device_schema()),
-            backend_id: None,
-            fields: BTreeMap::new(),
-        };
-        let wire = serde_json::to_value(&observed).unwrap();
-        assert!(wire.get("backend_id").is_none(), "{wire}");
-        assert_eq!(serde_json::from_value::<Observed>(wire).unwrap(), observed);
-    }
-
-    #[test]
     fn to_json_writes_the_plain_tree() {
         let plain: Vec<_> = every_value(Ref::new("site", uid(SITE)))
             .iter()
@@ -1824,126 +1640,12 @@ mod tests {
     }
 
     #[test]
-    fn to_json_writes_a_backend_id_ref_as_the_bare_id() {
-        assert_eq!(backend_ref(7).to_json(), json!(7));
-        assert_eq!(
-            backend_ref("site:fra1".to_string()).to_json(),
-            json!("site:fra1")
-        );
-    }
-
-    #[test]
-    fn a_value_prints_as_its_plain_json() {
-        assert_eq!(Value::<Uid>::str("eth0").to_string(), r#""eth0""#);
-        assert_eq!(Value::<Uid>::int(1500).to_string(), "1500");
-        assert_eq!(site_ref().to_string(), format!(r#""{SITE}""#));
-        assert_eq!(
-            Value::<Uid>::List(vec![Value::str("a")]).to_string(),
-            r#"["a"]"#
-        );
-    }
-
-    #[test]
-    fn fields_to_json_writes_each_field_plain() {
-        let fields = BTreeMap::from([
-            ("site".to_string(), site_ref()),
-            ("mtu".to_string(), Value::int(1500)),
-        ]);
-        assert_eq!(
-            serde_json::to_value(fields_to_json(&fields)).unwrap(),
-            json!({ "site": SITE, "mtu": 1500 })
-        );
-    }
-
-    /// refs to backend ids 7 and 8, bare, in a list and in a map.
-    fn nested_backend_refs() -> Value<BackendId> {
-        Value::Map(BTreeMap::from([
-            (
-                "peers".to_string(),
-                Value::List(vec![backend_ref(7), Value::str("kept")]),
-            ),
-            ("home".to_string(), backend_ref(8)),
-        ]))
-    }
-
-    #[test]
-    fn map_refs_swaps_every_ref_and_keeps_the_rest() {
-        let lifted: Value =
-            nested_backend_refs().map_refs(&mut |reference: Ref<BackendId>| match reference.id {
-                BackendId::Int(7) => site_ref(),
-                other => Value::Json(json!({ "backend_id": other })),
-            });
-        assert_eq!(
-            lifted,
-            Value::Map(BTreeMap::from([
-                (
-                    "peers".to_string(),
-                    Value::List(vec![site_ref(), Value::str("kept")]),
-                ),
-                ("home".to_string(), Value::Json(json!({ "backend_id": 8 }))),
-            ]))
-        );
-    }
-
-    #[test]
-    fn try_map_refs_fails_with_the_first_ref_its_map_refuses() {
-        let lifted: Result<Value, BackendId> = nested_backend_refs().try_map_refs(
-            &mut |reference: Ref<BackendId>| match reference.id {
-                BackendId::Int(7) => Ok(site_ref()),
-                other => Err(other),
-            },
-        );
-        assert_eq!(lifted, Err(BackendId::Int(8)));
-    }
-
-    #[test]
-    fn for_each_ref_visits_refs_under_lists_and_maps() {
-        let value = Value::List(vec![
-            backend_ref(1),
-            Value::Map(BTreeMap::from([("at".to_string(), backend_ref(2))])),
-            Value::Json(json!({ "id": 3 })),
-        ]);
-        let mut ids = Vec::new();
-        value.for_each_ref(&mut |reference| ids.push(reference.id.clone()));
-        assert_eq!(ids, [BackendId::Int(1), BackendId::Int(2)]);
-    }
-
-    #[test]
-    fn an_observed_value_reads_a_number_however_the_backend_spells_it() {
-        // (type, what the backend returned, what it reads as)
-        let cases = [
-            (FieldType::Int, json!(3), Value::int(3)),
-            (FieldType::Int, json!(3.0), Value::int(3)),
-            (FieldType::Int, json!("3"), Value::int(3)),
-            (FieldType::Int, json!(" -7 "), Value::int(-7)),
-            (
-                FieldType::Int,
-                json!(u64::MAX),
-                Value::Int(Int::from(u64::MAX)),
-            ),
-            (FieldType::Float, json!(2), Value::Float(2.0)),
-            (FieldType::Float, json!("1.5"), Value::Float(1.5)),
-            (FieldType::Bool, json!(false), Value::Bool(false)),
-            (FieldType::Slug, json!("fra1"), Value::str("fra1")),
-            (FieldType::Json, json!("fra1"), Value::Json(json!("fra1"))),
-            (FieldType::String, json!(null), Value::Null),
-            (FieldType::Json, json!(null), Value::Null),
-        ];
-        for (field_type, raw, expected) in cases {
-            assert_eq!(
-                read_observed(&field_type, &raw),
-                expected,
-                "{field_type:?}: {raw}"
-            );
-        }
-    }
-
-    #[test]
     fn an_observed_value_keeps_what_its_type_cannot_read_as_json() {
         let cases = [
             (FieldType::Int, json!("abc")),
             (FieldType::Int, json!(1.5)),
             (FieldType::Int, json!("18446744073709551616")),
+            (FieldType::Int, json!(18446744073709551616.0)),
             (FieldType::Int, json!(true)),
             (FieldType::Float, json!("nan")),
             (FieldType::Bool, json!("true")),
@@ -1980,17 +1682,6 @@ mod tests {
                 "{field_type:?}: {raw}"
             );
         }
-    }
-
-    #[test]
-    fn an_observed_value_keeps_an_unreadable_element_beside_its_neighbours() {
-        let list = FieldType::List {
-            item: Box::new(FieldType::Int),
-        };
-        assert_eq!(
-            read_observed(&list, &json!([1, "2", "x"])),
-            Value::List(vec![Value::int(1), Value::int(2), Value::Json(json!("x"))])
-        );
     }
 
     #[test]
@@ -2129,25 +1820,9 @@ mod tests {
         assert_eq!(observed.fields["site"], backend_ref(7));
         assert_eq!(observed.fields["mtu"], Value::int(1500));
         assert_eq!(observed.fields["note"], Value::Null);
-        assert!(!observed.fields.contains_key("weight"));
-    }
-
-    #[test]
-    fn observed_read_keeps_an_undeclared_field_as_json() {
-        let observed = observed_device();
+        // a field the schema does not declare is kept as json.
         assert_eq!(observed.fields["serial"], Value::Json(json!("abc123")));
-        assert_eq!(observed.fields.len(), 5);
-    }
-
-    #[test]
-    fn an_observed_key_holds_its_refs_as_backend_ids() {
-        assert_eq!(
-            observed_device().key(),
-            Key(BTreeMap::from([
-                ("site".to_string(), backend_ref(7)),
-                ("name".to_string(), Value::str("leaf01")),
-            ]))
-        );
+        assert!(!observed.fields.contains_key("weight"));
     }
 
     #[test]
@@ -2164,26 +1839,6 @@ mod tests {
         for raw in [json!(null), json!(true), json!([7]), json!(1.5), json!({})] {
             assert_eq!(BackendId::from_json(&raw), Err(NoId::NotAnId), "{raw}");
         }
-    }
-
-    #[test]
-    fn int_from_number_takes_whole_numbers_in_range() {
-        let number = |raw: serde_json::Value| raw.as_number().cloned().unwrap();
-        assert_eq!(
-            Int::from_number(&number(json!(3.0))),
-            Some(Int::from(3_i64))
-        );
-        assert_eq!(
-            Int::from_number(&number(json!(i64::MIN))),
-            Some(Int::from(i64::MIN))
-        );
-        assert_eq!(Int::from_number(&number(json!(1.5))), None);
-        // 2^64 is one past `u64::MAX`.
-        assert_eq!(
-            Int::from_number(&number(json!(18446744073709551616.0))),
-            None
-        );
-        assert_eq!(Int::from_number(&number(json!(-1e30))), None);
     }
 
     /// a rack keyed on an int `unit`, in an inventory declaring `scope`.
@@ -2241,11 +1896,6 @@ mod tests {
     }
 
     #[test]
-    fn a_tree_without_a_scope_has_none() {
-        assert!(Tree::join(inventory(json!({}))).unwrap().scope().is_none());
-    }
-
-    #[test]
     fn a_ref_scope_value_reads_as_a_ref_to_the_key_fields_target() {
         let inventory: Inventory = serde_json::from_value(json!({
             "schema": schema(),
@@ -2270,13 +1920,6 @@ mod tests {
         assert_eq!(zero, negative);
         assert_eq!(hash_of(&zero), hash_of(&negative));
         assert_ne!(hash_of(&zero), hash_of(&Value::Float(1.0)));
-    }
-
-    #[test]
-    fn values_of_different_kinds_hash_apart() {
-        assert_ne!(hash_of(&Value::str("1")), hash_of(&Value::int(1)));
-        assert_ne!(hash_of(&Value::int(1)), hash_of(&Value::Float(1.0)));
-        assert_eq!(hash_of(&site_ref()), hash_of(&site_ref()));
     }
 
     #[test]

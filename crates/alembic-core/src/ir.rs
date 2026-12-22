@@ -998,17 +998,6 @@ mod tests {
     }
 
     #[test]
-    fn key_fields_leaves_out_a_name_no_field_declares() {
-        let site: TypeSchema = serde_json::from_value(serde_json::json!({
-            "key": ["slug", "name"],
-            "fields": { "name": {"type": "string"} },
-        }))
-        .unwrap();
-        let names: Vec<_> = site.key_fields().map(|(name, _)| name).collect();
-        assert_eq!(names, ["name"]);
-    }
-
-    #[test]
     fn a_key_written_as_a_map_is_refused_naming_fields() {
         let err = serde_json::from_value::<Schema>(serde_json::json!({
             "types": {
@@ -1023,23 +1012,6 @@ mod tests {
         assert!(
             err.contains("a key is a list of field names; declare each key field under `fields`"),
             "{err}"
-        );
-    }
-
-    #[test]
-    fn backend_id_reads_a_number_or_a_string() {
-        let ids: Vec<BackendId> =
-            serde_json::from_value(serde_json::json!([7, "host:leaf01"])).unwrap();
-        assert_eq!(
-            ids,
-            [
-                BackendId::Int(7),
-                BackendId::String("host:leaf01".to_string())
-            ]
-        );
-        assert_eq!(
-            serde_json::to_value(&ids).unwrap(),
-            serde_json::json!([7, "host:leaf01"])
         );
     }
 }

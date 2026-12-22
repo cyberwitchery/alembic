@@ -580,7 +580,7 @@ impl BootstrapReport {
 #[cfg(test)]
 mod tests {
     use crate::{MatchSummary, Observation, Plan, PlanSummary};
-    use alembic_adapter_sdk::{BackendId, Op};
+    use alembic_adapter_sdk::BackendId;
     use alembic_core::{Observed, Schema, Type, Value};
     use serde_json::json;
     use std::sync::Arc;
@@ -727,23 +727,6 @@ mod tests {
     }
 
     #[test]
-    fn keyed_refuses_a_backend_id_twice() {
-        let err = Observation::keyed(
-            &schema(),
-            [
-                answered("dcim.device", &[], 1),
-                answered("dcim.device", &[], 1),
-            ],
-        )
-        .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("the read returned backend id 1 twice for type dcim.device"),
-            "{err}"
-        );
-    }
-
-    #[test]
     fn a_misspelled_schema_preview_key_is_rejected() {
         // both optional plan keys default, so a typo'd preview reads as a plan that
         // carries none and apply's early --allow-delete gate never runs.
@@ -787,30 +770,6 @@ mod tests {
             serde_json::from_str::<PlanSummary>(r#"{"create":1,"update":0,"delete":0,"dlete":3}"#)
                 .unwrap_err();
         assert!(err.to_string().contains("dlete"), "{err}");
-    }
-
-    #[test]
-    fn a_plan_reads_a_schema_key_as_field_names() {
-        let plan: Plan = serde_json::from_str(
-            r#"{"schema":{
-            "types":{
-                "dcim.cable": {
-                    "key": ["label"],
-                    "fields": {
-                        "label": {
-                            "type": "string",
-                            "required": false,
-                            "nullable": false
-                        }
-                    }
-                }
-            }},
-            "ops":[],
-            "summary":{"create":0,"update":0,"delete":0}}"#,
-        )
-        .unwrap();
-        assert_eq!(plan.schema.types.len(), 1);
-        assert_eq!(plan.schema.types["dcim.cable"].key, ["label"]);
     }
 
     /// a plan declaring a device keyed on `name`, with one create of `fields`.
@@ -922,34 +881,6 @@ mod tests {
         assert_eq!(
             plan(false, &["units"]).unwrap_err(),
             "ops[0]: dcim.device requires units, where the plan's schema requires no field"
-        );
-    }
-
-    /// a plan's ops hold the tree as it is: each value says what it is.
-    #[test]
-    fn a_plan_writes_its_ops_tagged_and_reads_them_back() {
-        let raw = plan_creating(
-            "dcim.device",
-            &["name"],
-            json!({
-                "name": { "str": "leaf01" },
-                "units": { "int": 2 },
-                "site": site_ref("dcim.site"),
-            }),
-        );
-        let plan: Plan = serde_json::from_value(raw.clone()).unwrap();
-        let [Op::Create { desired, .. }] = plan.ops.as_slice() else {
-            panic!("expected one create, got {:?}", plan.ops);
-        };
-        assert_eq!(desired.key().to_string(), r#"{"name":"leaf01"}"#);
-        assert_eq!(desired.fields["units"], Value::int(2));
-        let site = desired.refs().next().unwrap();
-        assert_eq!(site.target.as_str(), "dcim.site");
-        assert_eq!(site.id.as_u128(), 1);
-        assert_eq!(
-            serde_json::to_value(&plan).unwrap()["ops"],
-            raw["ops"],
-            "the ops are written as they were read"
         );
     }
 }

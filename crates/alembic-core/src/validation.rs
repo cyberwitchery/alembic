@@ -3537,9 +3537,13 @@ mod tests {
     fn every_error_variant_serializes_its_pinned_kind() {
         // `kind` is the consumer contract (docs/cli.md), so renaming a variant is
         // a breaking change to the wire format rather than a refactor. the table
-        // is hand-maintained: a twentieth variant gets its wire_kind arm from the
+        // is hand-maintained: a new variant gets its wire_kind arm from the
         // compiler, but is neither serialized nor compared until it is added here.
-        let all: [ValidationError; 23] = [
+        let all: [ValidationError; 24] = [
+            ValidationError::InvalidUidExpression {
+                field: "dcim.device.site".into(),
+                reason: "missing field `stable`".into(),
+            },
             ValidationError::DuplicateUid(uid(1)),
             ValidationError::DuplicateKey("dcim.site::fra1".into()),
             ValidationError::MissingType,

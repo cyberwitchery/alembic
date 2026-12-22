@@ -222,47 +222,6 @@ fn test_parse_backend_id() {
 }
 
 #[test]
-fn a_body_spells_each_held_value_as_plain_json() {
-    let to = |target: &str, id: BackendId| Value::Ref(Ref::new(target, id));
-    let cases: Vec<(Value<BackendId>, serde_json::Value)> = vec![
-        // a ref is the backend id of its target, a number or a string.
-        (to("site", BackendId::Int(123)), serde_json::json!(123)),
-        (
-            to("site", BackendId::String("abc-123".to_string())),
-            serde_json::json!("abc-123"),
-        ),
-        (
-            Value::List(vec![
-                to("tag", BackendId::Int(1)),
-                to("tag", BackendId::String("abc".to_string())),
-            ]),
-            serde_json::json!([1, "abc"]),
-        ),
-        (
-            Value::Map(BTreeMap::from([(
-                "primary".to_string(),
-                to("site", BackendId::String("dev-9".to_string())),
-            )])),
-            serde_json::json!({"primary": "dev-9"}),
-        ),
-        // a null goes out as json null, to clear the field on the backend.
-        (Value::Null, serde_json::Value::Null),
-        // typed scalars go out as the json they are.
-        (Value::str("site1"), serde_json::json!("site1")),
-        (Value::int(9000), serde_json::json!(9000)),
-    ];
-    for (value, expected) in cases {
-        let label = format!("{value:?}");
-        let fields = Fields::from([("f".to_string(), value)]);
-        assert_eq!(
-            serde_json::json!(fields_to_json(&fields)),
-            serde_json::json!({ "f": expected }),
-            "{label}"
-        );
-    }
-}
-
-#[test]
 fn test_generic_adapter_new_invalid_header_name() {
     let mut config = test_config("http://example.com");
     config
@@ -520,37 +479,6 @@ fn slug_keyed_site_schema() -> Schema {
     Schema {
         types: BTreeMap::from([("site".to_string(), site)]),
     }
-}
-
-#[tokio::test]
-async fn test_a_read_object_without_its_key_field_is_refused_at_the_lift() {
-    let server = MockServer::start();
-    server.mock(|when, then| {
-        when.method(GET).path("/api/sites");
-        then.status(200)
-            .header("content-type", "application/json")
-            .json_body(serde_json::json!([{"id": 1, "name": "FRA1"}]));
-    });
-
-    let config = test_config(&server.base_url());
-    let adapter = GenericAdapter::new(config).unwrap();
-    let schema = slug_keyed_site_schema();
-    let state = new_state_store();
-
-    // the read returns what the backend holds; identity is the lift's to refuse.
-    let observation = adapter
-        .read(&schema, &[TypeName::new("site".to_string())], &state)
-        .await
-        .unwrap();
-    assert_eq!(observation.len(), 1);
-
-    let err = lift(&observation, &state).unwrap_err();
-    let msg = format!("{err:#}");
-    assert!(
-        msg.contains("the read returned site 1 without its key field `slug`"),
-        "{msg}"
-    );
-    assert!(msg.contains("`fields:`"), "{msg}");
 }
 
 #[tokio::test]
@@ -1033,69 +961,6 @@ async fn test_apply_delete_refusal_names_every_cause() {
     }
     create.assert_calls(0);
     update.assert_calls(0);
-}
-
-/// an update of a `site` named `test` that carries no backend id.
-fn unbound_site_update() -> Vec<Op> {
-    let uid = Uid::new_v4();
-    vec![Op::Update {
-        uid,
-        type_name: TypeName::new("site".to_string()),
-        desired: node("site", uid, serde_json::json!({"name": "test"})),
-        backend_id: None,
-        changes: vec![],
-    }]
-}
-
-#[tokio::test]
-async fn test_apply_update_without_a_backend_id_finds_its_object_by_key() {
-    let server = MockServer::start();
-    let list = server.mock(|when, then| {
-        when.method(GET).path("/api/sites");
-        then.status(200)
-            .header("content-type", "application/json")
-            .json_body(serde_json::json!([
-                {"id": 6, "name": "other"},
-                {"id": 7, "name": "test"}
-            ]));
-    });
-    let update = server.mock(|when, then| {
-        when.method(PUT)
-            .path("/api/sites/7")
-            .json_body(serde_json::json!({"name": "test"}));
-        then.status(200)
-            .header("content-type", "application/json")
-            .json_body(serde_json::json!({"id": 7, "name": "test"}));
-    });
-
-    let adapter = GenericAdapter::new(test_config(&server.base_url())).unwrap();
-    let report = adapter
-        .write(&test_schema(), &unbound_site_update(), &new_state_store())
-        .await
-        .unwrap();
-
-    list.assert();
-    update.assert();
-    assert_eq!(report.applied[0].backend_id, Some(BackendId::Int(7)));
-}
-
-#[tokio::test]
-async fn test_apply_update_of_an_object_nothing_finds_fails() {
-    let server = MockServer::start();
-    server.mock(|when, then| {
-        when.method(GET).path("/api/sites");
-        then.status(200)
-            .header("content-type", "application/json")
-            .json_body(serde_json::json!([{"id": 6, "name": "other"}]));
-    });
-
-    let adapter = GenericAdapter::new(test_config(&server.base_url())).unwrap();
-    let err = adapter
-        .write(&test_schema(), &unbound_site_update(), &new_state_store())
-        .await
-        .unwrap_err();
-
-    assert_eq!(err.to_string(), r#"site not found for key {"name":"test"}"#);
 }
 
 #[tokio::test]

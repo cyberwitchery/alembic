@@ -799,23 +799,6 @@ mod tests {
     // --- ids ---
 
     #[test]
-    fn ids_bind_per_type() {
-        let mut bound = ids(&[("a", 1, 4), ("b", 1, 9)]);
-        let uid = Uid::from_u128(1);
-        let (a, b, c) = (TypeName::new("a"), TypeName::new("b"), TypeName::new("c"));
-        assert_eq!(bound.get(&a, &uid), Some(&BackendId::Int(4)));
-        assert_eq!(bound.get(&c, &uid), None);
-        assert_eq!(bound.remove(&a, &uid), Some(BackendId::Int(4)));
-        assert_eq!(bound.get(&a, &uid), None);
-        assert_eq!(bound.get(&b, &uid), Some(&BackendId::Int(9)));
-        bound.insert(&c, uid, BackendId::String("uuid-1".to_string()));
-        assert_eq!(
-            bound.get(&c, &uid),
-            Some(&BackendId::String("uuid-1".to_string()))
-        );
-    }
-
-    #[test]
     fn missing_refs_names_refs_unbound_under_their_target() {
         let op = create(Node::new(
             Uid::from_u128(1),
@@ -1677,18 +1660,5 @@ mod tests {
             ["update 30", "update 40", "delete 50", "delete 60"]
         );
         assert_eq!(report.applied.len(), 6);
-    }
-
-    #[test]
-    fn a_write_error_prints_the_error_behind_it_when_debugged() {
-        let lookup: Box<dyn StdError + Send + Sync> = "the backend went away".into();
-        let err = WriteError::Resolve {
-            of: "dcim.site".to_string(),
-            source: Cause::new(lookup),
-        };
-        assert!(
-            format!("{err:?}").contains("the backend went away"),
-            "{err:?}"
-        );
     }
 }

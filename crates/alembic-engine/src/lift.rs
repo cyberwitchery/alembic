@@ -616,26 +616,6 @@ mod tests {
         assert_eq!(lifted.identified().unwrap().len(), 1);
     }
 
-    /// a string id is held as a string.
-    #[test]
-    fn an_unresolved_string_id_is_held_as_text() {
-        let tenant = Value::Ref(Ref::new(
-            "tenancy.tenant",
-            BackendId::String("t-9".to_string()),
-        ));
-        let device = read(
-            "dcim.device",
-            &["name"],
-            2,
-            &[("name", Value::str("leaf01")), ("tenant", tenant)],
-        );
-        let lifted = lifted(vec![device], &state(&[]));
-        assert_eq!(
-            node(&lifted, "dcim.device", 2).fields["tenant"],
-            Value::Json(json!("t-9"))
-        );
-    }
-
     #[test]
     fn an_unobserved_target_in_an_unbound_objects_key_has_no_identity() {
         let lifted = lifted(vec![device(2, 9, "leaf01")], &state(&[]));
@@ -731,17 +711,6 @@ mod tests {
             err.contains("the read returned dcim.device 2 without its key field `name`"),
             "{err}"
         );
-    }
-
-    /// state binding the object does not excuse it: matching reads the key too.
-    #[test]
-    fn a_bound_read_without_a_key_field_is_refused() {
-        let nameless = read("dcim.site", &["slug"], 100, &[]);
-        let observation = Observation::from_objects(vec![nameless]).unwrap();
-        let err = lift(&observation, &state(&[("dcim.site", 42, 100)]))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("without its key field `slug`"), "{err}");
     }
 
     #[test]

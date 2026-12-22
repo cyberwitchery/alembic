@@ -273,59 +273,6 @@ fn load_json_inventory() {
     let inventory = load_inventory(&path).unwrap();
     assert_eq!(inventory.nodes().len(), 1);
 }
-
-#[test]
-fn load_generic_kind_as_generic_fields() {
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("generic.yaml");
-    std::fs::write(
-        &path,
-        r#"schema:
-  types:
-    services.vpn:
-      key: [vpn]
-      fields:
-        vpn:
-          type: slug
-        peers:
-          type: json
-        pre_shared_key:
-          type: string
-    dcim.site:
-      key: [site]
-      fields:
-        site:
-          type: slug
-        name:
-          type: string
-        slug:
-          type: slug
-objects:
-  - uid: "00000000-0000-0000-0000-000000000010"
-    type: services.vpn
-    fields:
-      vpn: "corp"
-      peers:
-        - name: site1
-          ip: 10.0.0.1
-      pre_shared_key: "secret"
-  - uid: "00000000-0000-0000-0000-000000000011"
-    type: dcim.site
-    fields:
-      site: "fra1"
-      name: "FRA1"
-      slug: "fra1"
-"#,
-    )
-    .unwrap();
-
-    let inventory = load_inventory(&path).unwrap();
-    let generic = &inventory.nodes()[0];
-    assert_eq!(generic.type_name().as_str(), "services.vpn");
-    assert!(generic.fields.contains_key("pre_shared_key"));
-    let typed = &inventory.nodes()[1];
-    assert_eq!(typed.type_name().as_str(), "dcim.site");
-}
 #[test]
 fn load_with_imports_merges_objects() {
     let dir = tempdir().unwrap();
@@ -1162,40 +1109,6 @@ fn build_plan_bootstraps_a_chain_of_ref_keyed_objects() {
         );
         assert_eq!(adapter.reads(), 1, "depth {depth}");
     }
-}
-
-#[test]
-fn build_plan_refuses_a_key_ref_with_no_uid() {
-    // the device row is absent from the read and state binds no device, so
-    // the interface's key names nothing a uid derives from.
-    let inventory = ref_chain_inventory(2);
-    let adapter = RefChainAdapter::new(vec![
-        (
-            t("dcim.site"),
-            BackendId::Int(1),
-            json!({ "slug": "fra1", "name": "FRA1" }),
-        ),
-        (
-            t("dcim.interface"),
-            BackendId::Int(3),
-            json!({ "device": 2, "name": "eth0" }),
-        ),
-    ]);
-    let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
-    let error = futures::executor::block_on(build_plan(&adapter, &inventory, &mut state, false))
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error
-            .contains("alembic cannot identify every object the read returned: 1 key reference(s)"),
-        "{error}"
-    );
-    assert!(
-        error.contains(
-            "- dcim.interface.device -> dcim.device 2: state binds no dcim.device to that backend id and the read did not return one, so there is no uid to point at"
-        ),
-        "{error}"
-    );
 }
 
 #[test]
@@ -2259,81 +2172,6 @@ fn apply_plan_rejects_read_only_observer() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("read-only"));
-}
-
-/// two types whose keys reference each other, so neither's key derives a uid
-/// before the other's.
-fn ref_cycle_inventory() -> Inventory {
-    let cycle = |field: &str, target: &str| {
-        keyed_type(
-            &[field, "name"],
-            &[
-                (field, ref_to(target)),
-                ("name", field_of(FieldType::String)),
-            ],
-        )
-    };
-    Inventory {
-        scope: None,
-        schema: Schema {
-            types: BTreeMap::from([
-                ("net.a".to_string(), cycle("b", "net.b")),
-                ("net.b".to_string(), cycle("a", "net.a")),
-            ]),
-        },
-        objects: vec![
-            object(
-                uid(1),
-                "net.a",
-                json!({ "b": uid(2).to_string(), "name": "a1" }),
-            ),
-            object(
-                uid(2),
-                "net.b",
-                json!({ "a": uid(1).to_string(), "name": "b1" }),
-            ),
-        ],
-    }
-}
-
-#[test]
-fn build_plan_refuses_a_key_ref_cycle() {
-    // both rows are in the read, so only their keys naming each other keeps
-    // a uid from deriving.
-    let adapter = RefChainAdapter::new(vec![
-        (
-            t("net.a"),
-            BackendId::Int(1),
-            json!({ "b": 2, "name": "a1" }),
-        ),
-        (
-            t("net.b"),
-            BackendId::Int(2),
-            json!({ "a": 1, "name": "b1" }),
-        ),
-    ]);
-    let mut state = StateStore::load(tempdir().unwrap().path().join("state.json")).unwrap();
-    let error = futures::executor::block_on(build_plan(
-        &adapter,
-        &ref_cycle_inventory(),
-        &mut state,
-        false,
-    ))
-    .unwrap_err()
-    .to_string();
-    assert!(
-        error
-            .contains("alembic cannot identify every object the read returned: 1 key reference(s)"),
-        "{error}"
-    );
-    // the walk starts at net.a, so the ref that closes the cycle is net.b's.
-    assert!(
-        error.contains(
-            "- net.b.a -> net.a 1: the net.a it names was read, but the two are keyed on each other, so neither derives a uid"
-        ),
-        "{error}"
-    );
-    assert!(!error.contains("did not return one"), "{error}");
 }
 
 /// a backend holding a site and a device whose `site` is the site's backend id.

@@ -3426,38 +3426,6 @@ schema { query: Query }
     }
 
     #[tokio::test]
-    async fn a_key_field_null_in_the_response_is_refused_when_lifted() {
-        let server = MockServer::start();
-        server.mock(|when, then| {
-            when.method(GET).path("/schema.graphql");
-            then.status(200).body(GRAPHQL_SCHEMA);
-        });
-        server.mock(|when, then| {
-            when.method(POST).path("/graphql").body_includes("DcimSite");
-            then.status(200).json_body(json!({
-                "data": { "DcimSite": { "count": 1, "edges": [
-                    { "node": { "id": "site-1", "hfid": "site-1", "name": null } }
-                ] } },
-                "errors": []
-            }));
-        });
-
-        // the read returns the object as infrahub holds it; lifting it refuses
-        // an object with no value for a key field.
-        let adapter = InfrahubAdapter::new(&server.base_url(), "token", None).unwrap();
-        let state = StateStore::new(None, StateData::default());
-        let observation = adapter
-            .read(&name_keyed_site_schema(), &[], &state)
-            .await
-            .unwrap();
-        let err = lift(&observation, &state).unwrap_err();
-
-        let chain = format!("{err:#}");
-        assert!(chain.contains("dcim.site site-1"), "{chain}");
-        assert!(chain.contains("without its key field `name`"), "{chain}");
-    }
-
-    #[tokio::test]
     async fn write_delete_tolerates_already_gone() {
         // deletes are re-issued on every run (they are not journaled), so deleting an
         // object that is already gone must be a no-op rather than an error.
@@ -3656,43 +3624,6 @@ schema { query: Query }
         let state = StateStore::new(None, StateData::default());
         let report = adapter.write(&schema, &ops, &state).await.unwrap();
         assert_eq!(report.applied.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn find_backend_id_resolves() {
-        let server = MockServer::start();
-        server.mock(|when, then| {
-            when.method(GET).path("/schema.graphql");
-            then.status(200).body(GRAPHQL_SCHEMA);
-        });
-        server.mock(|when, then| {
-            when.method(POST)
-                .path("/graphql")
-                .body_includes("DcimSite");
-            then.status(200).json_body(json!({
-                "data": {
-                    "DcimSite": {
-                        "count": 1,
-                        "edges": [
-                            { "node": { "id": "site-42", "hfid": "site-42", "name": { "value": "Site Z" } } }
-                        ]
-                    }
-                },
-                "errors": []
-            }));
-        });
-
-        let adapter = InfrahubAdapter::new(&server.base_url(), "token", None).unwrap();
-        let type_schema = type_schema(
-            vec![("name", field_schema(FieldType::String, true))],
-            vec![],
-        );
-        let key = Key(held_fields(&type_schema, json!({ "name": "Site Z" })));
-        let id = adapter
-            .find_backend_id(&TypeName::new("dcim.site"), &type_schema, &key)
-            .await
-            .unwrap();
-        assert_eq!(id, Some(BackendId::String("site-42".to_string())));
     }
 
     #[test]

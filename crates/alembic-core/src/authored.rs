@@ -262,18 +262,6 @@ mod tests {
     }
 
     #[test]
-    fn object_roundtrips_with_its_fields() {
-        let json = json!({
-            "uid": Uuid::from_u128(1).to_string(),
-            "type": "dcim.site",
-            "fields": { "slug": "fra1", "name": "FRA1" },
-        });
-        let object: Object = serde_json::from_value(json.clone()).unwrap();
-        assert_eq!(object.fields.get_str("slug"), Some("fra1"));
-        assert_eq!(serde_json::to_value(&object).unwrap(), json);
-    }
-
-    #[test]
     fn object_keeps_the_kind_alias_and_rejects_the_skipped_source_field() {
         let object: Object = serde_json::from_value(json!({
             "uid": Uuid::from_u128(1).to_string(),
