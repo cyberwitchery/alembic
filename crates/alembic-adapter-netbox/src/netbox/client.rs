@@ -1,3 +1,4 @@
+use alembic_adapter_netbox_common::custom_fields::CustomFieldDef;
 use anyhow::{anyhow, Result};
 use netbox::{Client, ClientConfig};
 use serde::de::DeserializeOwned;
@@ -34,19 +35,6 @@ pub(super) struct CustomObjectField {
     pub(super) id: u64,
     pub(super) custom_object_type: u64,
     pub(super) name: String,
-    pub(super) current: ExistingCustomField,
-}
-
-/// an existing custom field, reduced to what a provision needs: its backend id
-/// and the properties convergence compares.
-#[derive(Debug, Clone)]
-pub(super) struct CustomFieldDef {
-    /// `None` for a field netbox listed without one: it can be detected, not patched.
-    pub(super) id: Option<u64>,
-    /// the wire spelling (`text`, `select`, ...), which decides whether it takes choices.
-    pub(super) field_type: Option<String>,
-    /// the choice set a `select`/`multiselect` offers its values from.
-    pub(super) choice_set: Option<u64>,
     pub(super) current: ExistingCustomField,
 }
 
@@ -116,10 +104,10 @@ impl NetBoxClient {
     /// provisioning can converge one that already exists.
     pub(super) async fn fetch_custom_field_defs(
         &self,
-    ) -> Result<BTreeMap<String, BTreeMap<String, CustomFieldDef>>> {
+    ) -> Result<BTreeMap<String, BTreeMap<String, CustomFieldDef<u64>>>> {
         let fields: Vec<netbox::models::CustomField> =
             self.list_all("extras/custom-fields/", None).await?;
-        let mut by_type: BTreeMap<String, BTreeMap<String, CustomFieldDef>> = BTreeMap::new();
+        let mut by_type: BTreeMap<String, BTreeMap<String, CustomFieldDef<u64>>> = BTreeMap::new();
         for field in fields {
             let def = CustomFieldDef {
                 id: field.id.map(|id| id as u64),
@@ -128,7 +116,7 @@ impl NetBoxClient {
                     .value
                     .and_then(|value| serde_json::to_value(value).ok())
                     .and_then(|value| value.as_str().map(str::to_string)),
-                choice_set: field
+                choice_source: field
                     .choice_set
                     .flatten()
                     .and_then(|set| set.id)

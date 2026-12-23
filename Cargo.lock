@@ -125,6 +125,7 @@ dependencies = [
  "alembic-core",
  "anyhow",
  "serde_json",
+ "tracing",
 ]
 
 [[package]]

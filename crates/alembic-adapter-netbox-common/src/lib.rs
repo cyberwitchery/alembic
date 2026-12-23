@@ -1,5 +1,6 @@
 //! support shared by the netbox and nautobot adapters.
 
+pub mod custom_fields;
 mod endpoint;
 pub mod mapping;
 mod tags;

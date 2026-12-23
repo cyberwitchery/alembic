@@ -1,3 +1,4 @@
+use alembic_adapter_netbox_common::custom_fields::CustomFieldDef;
 use anyhow::Result;
 use nautobot::{Client, ClientConfig, QueryBuilder};
 use serde::de::DeserializeOwned;
@@ -10,19 +11,6 @@ use super::registry::ObjectTypeRegistry;
 /// the page size a listing asks for. a server that caps it lower answers with
 /// shorter pages, and the listing follows them.
 const PAGE_SIZE: usize = 200;
-
-/// an existing custom field, reduced to what a provision needs: its backend id,
-/// its type and the properties convergence compares.
-#[derive(Debug, Clone)]
-pub(super) struct CustomFieldDef {
-    /// `None` for a field nautobot listed without one: it can be detected, not patched.
-    pub(super) id: Option<String>,
-    /// the wire spelling a create writes (`text`, `select`, ...), `None` for a
-    /// field nautobot listed without one. read, never patched: a live field is
-    /// not retyped.
-    pub(super) field_type: Option<String>,
-    pub(super) current: ExistingCustomField,
-}
 
 /// the wire spelling of a field type. the generated enum carries it in its serde
 /// renames and nowhere else.
@@ -75,16 +63,19 @@ impl NautobotClient {
     /// provisioning can converge one that already exists.
     pub(super) async fn fetch_custom_field_defs(
         &self,
-    ) -> Result<BTreeMap<String, BTreeMap<String, CustomFieldDef>>> {
+    ) -> Result<BTreeMap<String, BTreeMap<String, CustomFieldDef<String>>>> {
         let fields = self
             .list_all(&self.client.extras().custom_fields(), None)
             .await?;
-        let mut by_type: BTreeMap<String, BTreeMap<String, CustomFieldDef>> = BTreeMap::new();
+        let mut by_type: BTreeMap<String, BTreeMap<String, CustomFieldDef<String>>> =
+            BTreeMap::new();
         for field in fields {
             let key = field.key.clone().unwrap_or_else(|| slugify(&field.label));
+            let id = field.id.map(|id| id.to_string());
             let def = CustomFieldDef {
-                id: field.id.map(|id| id.to_string()),
+                id: id.clone(),
                 field_type: field_type_name(&field.r#type),
+                choice_source: id,
                 current: ExistingCustomField {
                     required: field.required.unwrap_or(false),
                     description: field.description.clone().unwrap_or_default(),
