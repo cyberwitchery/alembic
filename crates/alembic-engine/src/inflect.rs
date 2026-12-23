@@ -1,4 +1,4 @@
-//! string inflection for rest-api endpoint segments.
+//! string inflection for rest-api endpoint segments, and slugs.
 
 /// pluralize a django/drf endpoint segment, the way django's url router does.
 /// the django emitter names the routes it generates with it.
@@ -21,6 +21,32 @@ pub fn pluralize(value: &str) -> String {
         return format!("{value}es");
     }
     format!("{value}s")
+}
+
+/// convert a human-readable label into a URL-safe slug.
+///
+/// lowercases all characters, replaces runs of non-alphanumeric characters
+/// with a single dash, and strips leading/trailing dashes.
+pub fn slugify(input: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in input.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            out.push(lower);
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    while out.starts_with('-') {
+        out.remove(0);
+    }
+    out
 }
 
 #[cfg(test)]

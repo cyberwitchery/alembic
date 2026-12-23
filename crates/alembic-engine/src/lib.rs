@@ -7,12 +7,10 @@ mod adapter_ops;
 mod apply_retry;
 mod document;
 mod drift;
-mod endpoint;
 mod extract;
 mod inflect;
 mod input_error;
 mod loader;
-pub mod mapping;
 mod pipeline;
 mod plan_view;
 mod planner;
@@ -38,18 +36,16 @@ use anyhow::{Context, Result};
 mod tests;
 
 pub use adapter_ops::{
-    build_key_from_schema, build_request_body, collect_tag_names, describe_missing_refs,
-    normalize_attrs_refs, query_filters_from_key, resolve_nested_ref_uid,
-    resolve_ref_keyed_identity, resolve_value_for_type, resolved_ids_identity,
-    state_mappings_from_state, RawNode, ResolvedIds,
+    build_key_from_schema, build_request_body, describe_missing_refs, normalize_attrs_refs,
+    query_filters_from_key, resolve_nested_ref_uid, resolve_ref_keyed_identity,
+    resolve_value_for_type, resolved_ids_identity, state_mappings_from_state, RawNode, ResolvedIds,
 };
 pub use alembic_adapter_sdk::journal::Journal;
 pub use apply_retry::{apply_journaled, ApplyDriver, UnresolvedReferences};
 pub use document::{explain_parse_error, DocumentKind};
 pub use drift::{ChangedEntry, DriftEntry, DriftReport};
-pub use endpoint::normalize_endpoint;
 pub use extract::{import_inventory, ImportReport};
-pub use inflect::pluralize;
+pub use inflect::{pluralize, slugify};
 pub use input_error::InputError;
 pub use loader::{load_inventory, load_inventory_unvalidated};
 pub use pipeline::{

@@ -578,13 +578,13 @@ fn apply_builtin(
         Builtin::Upper => value.to_uppercase(),
         Builtin::Lower => value.to_lowercase(),
         Builtin::Trim => value.trim().to_string(),
-        // `mapping::slugify` lowercases, collapses runs of non-`[a-z0-9]`
+        // `slugify` lowercases, collapses runs of non-`[a-z0-9]`
         // to a single `-`, and trims leading/trailing `-`, producing a valid
         // `slug` value. an input with no ascii alphanumerics (e.g. `---`)
         // slugifies to an empty string, which is not a valid slug, so we
         // error rather than emit it.
         Builtin::Slug => {
-            let slug = crate::mapping::slugify(&value);
+            let slug = crate::inflect::slugify(&value);
             if slug.is_empty() {
                 return Err(anyhow!(
                     "rule {}: slug transform produced an empty slug in {context}",

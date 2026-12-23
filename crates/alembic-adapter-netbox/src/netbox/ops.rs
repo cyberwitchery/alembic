@@ -8,6 +8,7 @@ use super::mapping::{
 };
 use super::registry::ObjectTypeRegistry;
 use super::NetBoxAdapter;
+use alembic_adapter_netbox_common::collect_tag_names;
 use alembic_adapter_sdk::apply_retry::{is_missing_ref_error, RetryApplyDriver};
 use alembic_adapter_sdk::{
     AdapterApplyError, AppliedOp, ApplyReport, BackendId, Op, ProvisionReport, StateMappings,
@@ -16,10 +17,10 @@ use alembic_core::{
     key_string, FieldSchema, FieldType, JsonMap, Key, Schema, TypeName, TypeSchema, Uid,
 };
 use alembic_engine::{
-    apply_journaled, build_key_from_schema, collect_tag_names, describe_missing_refs,
-    query_filters_from_key, resolve_nested_ref_uid, resolve_ref_keyed_identity,
-    resolved_ids_identity, state_mappings_from_state, Adapter, ApplyDriver, Emitter, ObservedState,
-    Observer, RawNode, ResolvedIds,
+    apply_journaled, build_key_from_schema, describe_missing_refs, query_filters_from_key,
+    resolve_nested_ref_uid, resolve_ref_keyed_identity, resolved_ids_identity,
+    state_mappings_from_state, Adapter, ApplyDriver, Emitter, ObservedState, Observer, RawNode,
+    ResolvedIds,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
