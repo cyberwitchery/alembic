@@ -68,7 +68,10 @@ in `crates/alembic-cli/src/app/tests.rs`. the tests under
 process shows: exit codes, what goes to stdout and what to stderr, stdin, a real
 external adapter or example binary, and the documented walkthroughs. a check
 with one chokepoint, such as the output-path preflight, is tested case by case
-at the chokepoint, with one test that a command reaches it.
+at the chokepoint, with one test that a command reaches it. which custom fields
+netbox and nautobot create and converge is tested on plain data in
+`alembic-adapter-netbox-common`, and each of the two adapters tests the requests
+it sends for them.
 
 ## adapter contract
 

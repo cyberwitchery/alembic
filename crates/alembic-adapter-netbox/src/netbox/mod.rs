@@ -2329,70 +2329,6 @@ mod tests {
         cf_create.assert_calls(0);
     }
 
-    // a field that already agrees is not written at all: no patch, nothing reported.
-    #[tokio::test]
-    async fn ensure_schema_leaves_an_agreeing_field_alone() {
-        let server = MockServer::start();
-        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
-        let _object_types = mock_site_object_type(&server);
-        mock_existing_custom_field(
-            &server,
-            json!({
-                "required": true,
-                "description": "asset tag",
-                "validation_regex": "^SITE-",
-            }),
-        );
-        let cf_patch = server.mock(|when, then| {
-            when.method(PATCH)
-                .path(format!("/api/extras/custom-fields/{EXISTING_FIELD_ID}/"));
-            then.status(200).json_body(json!({}));
-        });
-
-        let report = adapter
-            .ensure_schema(&declaring_schema(Some("^SITE-"), Some("asset tag"), true))
-            .await
-            .unwrap();
-
-        assert!(report.updated_fields.is_empty());
-        cf_patch.assert_calls(0);
-    }
-
-    // additive-only, one level up: a property the schema does not declare keeps
-    // whatever the backend holds. the patch matcher is an exact body, so a
-    // description or required key sneaking in fails to match and the test goes red.
-    #[tokio::test]
-    async fn ensure_schema_does_not_blank_an_undeclared_property() {
-        let server = MockServer::start();
-        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
-        let _object_types = mock_site_object_type(&server);
-        mock_existing_custom_field(
-            &server,
-            json!({
-                "required": true,
-                "description": "written by an operator",
-                "validation_regex": "",
-            }),
-        );
-        let cf_patch = server.mock(|when, then| {
-            when.method(PATCH)
-                .path(format!("/api/extras/custom-fields/{EXISTING_FIELD_ID}/"))
-                .json_body(json!({"validation_regex": "^SITE-"}));
-            then.status(200).json_body(json!({}));
-        });
-
-        let report = adapter
-            .ensure_schema(&declaring_schema(Some("^SITE-"), None, false))
-            .await
-            .unwrap();
-
-        assert_eq!(
-            report.updated_fields,
-            vec!["dcim.site.asset_tag: validation_regex \"\" -> \"^SITE-\"".to_string(),],
-        );
-        cf_patch.assert_calls(1);
-    }
-
     // preview and ensure make the same decision, and preview writes nothing.
     #[tokio::test]
     async fn preview_schema_reports_the_update_without_writing() {
@@ -2530,209 +2466,6 @@ mod tests {
             vec![
                 "dcim.device.asset_tag: required false -> true, description \"\" -> \"asset tag\", validation_regex \"\" -> \"^ASSET-\"".to_string(),
                 "dcim.site.asset_tag: required false -> true, description \"\" -> \"asset tag\", validation_regex \"\" -> \"^ASSET-\"".to_string(),
-            ],
-        );
-        cf_patch.assert_calls(1);
-    }
-
-    // the fixed point: a second provision against the backend the first one
-    // produced plans nothing and writes nothing.
-    #[tokio::test]
-    async fn a_shared_field_converges_in_one_run() {
-        let server = MockServer::start();
-        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
-        let _object_types = mock_two_object_types(&server);
-        // what the first run's patch left behind.
-        let _fields = mock_shared_custom_field(
-            &server,
-            json!({
-                "required": true,
-                "description": "asset tag",
-                "validation_regex": "^ASSET-",
-            }),
-        );
-        let cf_patch = server.mock(|when, then| {
-            when.method(PATCH)
-                .path(format!("/api/extras/custom-fields/{EXISTING_FIELD_ID}/"));
-            then.status(200).json_body(json!({}));
-        });
-
-        let schema = schema_declaring_on_both("^ASSET-", "^ASSET-");
-        let preview = adapter.preview_schema(&schema).await.unwrap().unwrap();
-        let report = adapter.ensure_schema(&schema).await.unwrap();
-
-        assert!(preview.updated_fields.is_empty());
-        assert!(report.updated_fields.is_empty());
-        cf_patch.assert_calls(0);
-    }
-
-    // two types declaring different values for one shared backend field cannot
-    // both be honoured, so the run says so rather than writing whichever comes
-    // last. the create path already fails loudly on the same inventory.
-    #[tokio::test]
-    async fn ensure_schema_refuses_conflicting_declarations_on_a_shared_field() {
-        let server = MockServer::start();
-        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
-        let _object_types = mock_two_object_types(&server);
-        let _fields = mock_shared_custom_field(
-            &server,
-            json!({"required": true, "description": "asset tag", "validation_regex": ""}),
-        );
-        let cf_patch = server.mock(|when, then| {
-            when.method(PATCH)
-                .path(format!("/api/extras/custom-fields/{EXISTING_FIELD_ID}/"));
-            then.status(200).json_body(json!({}));
-        });
-
-        let schema = schema_declaring_on_both("^SITE-", "^DEV-");
-        let err = adapter
-            .ensure_schema(&schema)
-            .await
-            .unwrap_err()
-            .to_string();
-
-        assert!(err.contains("asset_tag"), "{err}");
-        assert!(err.contains("validation_regex"), "{err}");
-        assert!(err.contains("dcim.site.asset_tag"), "{err}");
-        assert!(err.contains("dcim.device.asset_tag"), "{err}");
-        // the preview refuses the same inventory, so a plan cannot pass what an
-        // apply would reject.
-        assert!(adapter.preview_schema(&schema).await.is_err());
-        cf_patch.assert_calls(0);
-    }
-
-    // a provision never writes the type, but one field has one type, so two
-    // declarations disagreeing about it is the disagreement that cannot be
-    // honoured for both. it is refused rather than accepted in silence and
-    // reported as converged.
-    #[tokio::test]
-    async fn ensure_schema_refuses_a_type_disagreement_on_a_shared_field() {
-        let server = MockServer::start();
-        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
-        let _object_types = mock_two_object_types(&server);
-        let _fields = mock_shared_custom_field(
-            &server,
-            json!({"required": true, "description": "asset tag", "validation_regex": ""}),
-        );
-        let cf_patch = server.mock(|when, then| {
-            when.method(PATCH)
-                .path(format!("/api/extras/custom-fields/{EXISTING_FIELD_ID}/"));
-            then.status(200).json_body(json!({}));
-        });
-
-        // `dcim.site` a string held to a pattern, `dcim.device` an integer:
-        // netbox `text` against `integer`, and the pattern is the string side's
-        // alone, so nothing but the type disagrees.
-        let mut schema = schema_declaring_on_both("^SITE-", "^SITE-");
-        let device = schema
-            .types
-            .get_mut("dcim.device")
-            .and_then(|type_schema| type_schema.fields.get_mut("asset_tag"))
-            .unwrap();
-        device.r#type = alembic_core::FieldType::Int;
-        device.pattern = None;
-
-        let err = adapter
-            .ensure_schema(&schema)
-            .await
-            .unwrap_err()
-            .to_string();
-
-        assert!(err.contains("asset_tag"), "{err}");
-        assert!(err.contains("different type"), "{err}");
-        assert!(err.contains("dcim.site.asset_tag"), "{err}");
-        assert!(err.contains("dcim.device.asset_tag"), "{err}");
-        assert!(adapter.preview_schema(&schema).await.is_err());
-        cf_patch.assert_calls(0);
-    }
-
-    // `required` is outside that guard: the create payload omits a declared
-    // `false`, so two types disagreeing about it is a union rather than a
-    // conflict, and the field is tightened for both.
-    #[tokio::test]
-    async fn a_shared_field_takes_the_union_of_required() {
-        let server = MockServer::start();
-        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
-        let _object_types = mock_two_object_types(&server);
-        let _fields = mock_shared_custom_field(
-            &server,
-            json!({
-                "required": false,
-                "description": "asset tag",
-                "validation_regex": "^ASSET-",
-            }),
-        );
-        let cf_patch = server.mock(|when, then| {
-            when.method(PATCH)
-                .path(format!("/api/extras/custom-fields/{EXISTING_FIELD_ID}/"))
-                .json_body(json!({"required": true}));
-            then.status(200).json_body(json!({}));
-        });
-
-        let mut schema = schema_declaring_on_both("^ASSET-", "^ASSET-");
-        schema
-            .types
-            .get_mut("dcim.device")
-            .and_then(|type_schema| type_schema.fields.get_mut("asset_tag"))
-            .unwrap()
-            .required = false;
-
-        let report = adapter.ensure_schema(&schema).await.unwrap();
-
-        // `dcim.device` asked for the opposite and is still listed as converged.
-        assert_eq!(
-            report.updated_fields,
-            vec![
-                "dcim.device.asset_tag: required false -> true".to_string(),
-                "dcim.site.asset_tag: required false -> true".to_string(),
-            ],
-        );
-        cf_patch.assert_calls(1);
-    }
-
-    // `description` and `validation_regex` are omitted from the create payload
-    // the same way when a declaration does not carry them, so the guard needs
-    // both sides to have declared one: a silent declaration takes its sibling's.
-    #[tokio::test]
-    async fn a_silent_declaration_takes_a_shared_field_constraint() {
-        let server = MockServer::start();
-        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
-        let _object_types = mock_two_object_types(&server);
-        let _fields = mock_shared_custom_field(
-            &server,
-            json!({"required": true, "description": "asset tag", "validation_regex": ""}),
-        );
-        let mac_regex = alembic_core::format_regex(&alembic_core::FieldFormat::Mac);
-        let cf_patch = server.mock(|when, then| {
-            when.method(PATCH)
-                .path(format!("/api/extras/custom-fields/{EXISTING_FIELD_ID}/"))
-                .json_body(json!({"validation_regex": mac_regex}));
-            then.status(200).json_body(json!({}));
-        });
-
-        // `dcim.site` declares a mac, `dcim.device` a plain string constrained
-        // by nothing at all. both map to netbox `text`.
-        let mut schema = schema_declaring_on_both("^ASSET-", "^ASSET-");
-        for (type_name, format) in [
-            ("dcim.site", Some(alembic_core::FieldFormat::Mac)),
-            ("dcim.device", None),
-        ] {
-            let field = schema
-                .types
-                .get_mut(type_name)
-                .and_then(|type_schema| type_schema.fields.get_mut("asset_tag"))
-                .unwrap();
-            field.pattern = None;
-            field.format = format;
-        }
-
-        let report = adapter.ensure_schema(&schema).await.unwrap();
-
-        assert_eq!(
-            report.updated_fields,
-            vec![
-                "dcim.device.asset_tag: validation_regex \"\" -> \"^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$\"".to_string(),
-                "dcim.site.asset_tag: validation_regex \"\" -> \"^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$\"".to_string(),
             ],
         );
         cf_patch.assert_calls(1);
@@ -3990,44 +3723,6 @@ mod tests {
         );
     }
 
-    // a custom field netbox already holds for the type answers the question the
-    // columns cannot, so it still converges with neither OPTIONS nor a sample.
-    #[tokio::test]
-    async fn ensure_schema_converges_an_existing_field_with_columns_unknown() {
-        let server = MockServer::start();
-        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
-        let _object_types = mock_site_object_type(&server);
-        server.mock(|when, then| {
-            when.method(GET).path("/api/extras/custom-fields/");
-            then.status(200).json_body(page(json!([{
-                "id": EXISTING_FIELD_ID,
-                "name": "asset_tag",
-                "object_types": ["dcim.site"],
-                "type": {"value": "text", "label": "Text"},
-                "required": false,
-                "description": "",
-                "validation_regex": "",
-            }])));
-        });
-        server.mock(|when, then| {
-            when.method(GET)
-                .path("/api/dcim/sites/")
-                .query_param("limit", "1");
-            then.status(200).json_body(page(json!([])));
-        });
-        let cf_patch = server.mock(|when, then| {
-            when.method(PATCH)
-                .path(format!("/api/extras/custom-fields/{EXISTING_FIELD_ID}/"));
-            then.status(200).json_body(json!({}));
-        });
-
-        adapter
-            .ensure_schema(&declaring_schema(None, Some("asset tag"), true))
-            .await
-            .unwrap();
-        cf_patch.assert_calls(1);
-    }
-
     // netbox 4.x names its model features with underscores (`custom_fields`),
     // as its object-types api reports them; a declared field the type lacks is
     // still provisioned as a custom field.
@@ -4095,22 +3790,18 @@ mod tests {
         })
     }
 
-    /// an existing `tier` field on `dcim.site` of `field_type`, using the
-    /// `tier` choice set when it is a select.
-    fn existing_tier_field(field_type: &str) -> serde_json::Value {
-        let mut field = json!({
+    /// an existing `tier` select on `dcim.site`, using the `tier` choice set.
+    fn existing_tier_field() -> serde_json::Value {
+        json!({
             "id": EXISTING_FIELD_ID,
             "name": "tier",
             "object_types": ["dcim.site"],
-            "type": {"value": field_type},
+            "type": {"value": "select"},
+            "choice_set": {"id": CHOICE_SET_ID, "name": "tier"},
             "required": false,
             "description": "",
             "validation_regex": "",
-        });
-        if matches!(field_type, "select" | "multiselect") {
-            field["choice_set"] = json!({"id": CHOICE_SET_ID, "name": "tier"});
-        }
-        field
+        })
     }
 
     fn tier_choice_set(choices: serde_json::Value) -> serde_json::Value {
@@ -4143,53 +3834,13 @@ mod tests {
                     json!({"name": "tier", "type": "select", "choice_set": CHOICE_SET_ID})
                         .to_string(),
                 );
-            then.status(201).json_body(existing_tier_field("select"));
+            then.status(201).json_body(existing_tier_field());
         });
 
         let report = adapter
             .ensure_schema(&schema_declaring_tier(&[(
                 "dcim.site",
                 tier_enum(&["core", "edge", "colo"]),
-            )]))
-            .await
-            .unwrap();
-
-        assert_eq!(report.created_fields, vec!["dcim.site.tier".to_string()]);
-        set_create.assert_calls(1);
-        cf_create.assert_calls(1);
-    }
-
-    // a `list` of `enum` is a `multiselect` over the same kind of choice set.
-    #[tokio::test]
-    async fn ensure_schema_creates_a_multiselect_for_a_list_of_enum() {
-        let server = MockServer::start();
-        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
-        let _object_types = mock_site_object_type(&server);
-        mock_custom_fields(&server, json!([]));
-        let _sets = mock_choice_sets(&server, json!([]));
-        let set_create = server.mock(|when, then| {
-            when.method(POST)
-                .path("/api/extras/custom-field-choice-sets/")
-                .json_body(json!({
-                    "name": "tier",
-                    "extra_choices": [["core", "core"], ["edge", "edge"]],
-                }));
-            then.status(201).json_body(tier_choice_set(json!([])));
-        });
-        let cf_create = server.mock(|when, then| {
-            when.method(POST)
-                .path("/api/extras/custom-fields/")
-                .json_body_includes(
-                    json!({"type": "multiselect", "choice_set": CHOICE_SET_ID}).to_string(),
-                );
-            then.status(201)
-                .json_body(existing_tier_field("multiselect"));
-        });
-
-        let report = adapter
-            .ensure_schema(&schema_declaring_tier(&[(
-                "dcim.site",
-                json!({"type": "list", "item": tier_enum(&["core", "edge"])}),
             )]))
             .await
             .unwrap();
@@ -4236,7 +3887,7 @@ mod tests {
                 .json_body_includes(
                     json!({"type": "select", "choice_set": CHOICE_SET_ID}).to_string(),
                 );
-            then.status(201).json_body(existing_tier_field("select"));
+            then.status(201).json_body(existing_tier_field());
         });
 
         let report = adapter
@@ -4261,7 +3912,7 @@ mod tests {
         let server = MockServer::start();
         let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
         let _object_types = mock_site_object_type(&server);
-        mock_custom_fields(&server, json!([existing_tier_field("select")]));
+        mock_custom_fields(&server, json!([existing_tier_field()]));
         let _sets = mock_choice_sets(
             &server,
             json!([tier_choice_set(json!([
@@ -4308,7 +3959,7 @@ mod tests {
         let server = MockServer::start();
         let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
         let _object_types = mock_site_object_type(&server);
-        mock_custom_fields(&server, json!([existing_tier_field("select")]));
+        mock_custom_fields(&server, json!([existing_tier_field()]));
         let _sets = mock_choice_sets(
             &server,
             json!([tier_choice_set(json!([["edge", "edge"], ["core", "core"]]))]),
@@ -4339,7 +3990,7 @@ mod tests {
         let server = MockServer::start();
         let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
         let _object_types = mock_site_object_type(&server);
-        mock_custom_fields(&server, json!([existing_tier_field("select")]));
+        mock_custom_fields(&server, json!([existing_tier_field()]));
         let _sets = mock_choice_sets(&server, json!([tier_choice_set(json!([["core", "core"]]))]));
         let set_create = server.mock(|when, then| {
             when.method(POST)
@@ -4429,78 +4080,5 @@ mod tests {
         assert!(err.contains("dcim.device.tier"), "{err}");
         assert!(adapter.preview_schema(&schema).await.is_err());
         writes.assert_calls(0);
-    }
-
-    // the same holds for one existing select both types already share.
-    #[tokio::test]
-    async fn a_shared_select_declared_with_different_choices_is_refused() {
-        let server = MockServer::start();
-        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
-        let _object_types = mock_two_object_types(&server);
-        let mut field = existing_tier_field("select");
-        field["object_types"] = json!(["dcim.site", "dcim.device"]);
-        let _fields = server.mock(|when, then| {
-            when.method(GET).path("/api/extras/custom-fields/");
-            then.status(200).json_body(page(json!([field])));
-        });
-        let _sets = mock_choice_sets(&server, json!([tier_choice_set(json!([]))]));
-        let set_patch = server.mock(|when, then| {
-            when.method(PATCH).path(format!(
-                "/api/extras/custom-field-choice-sets/{CHOICE_SET_ID}/"
-            ));
-            then.status(200).json_body(tier_choice_set(json!([])));
-        });
-
-        let schema = schema_declaring_tier(&[
-            ("dcim.site", tier_enum(&["core", "edge"])),
-            ("dcim.device", tier_enum(&["core"])),
-        ]);
-        let err = adapter
-            .ensure_schema(&schema)
-            .await
-            .unwrap_err()
-            .to_string();
-
-        assert!(err.contains("different choices"), "{err}");
-        assert!(err.contains("dcim.site.tier"), "{err}");
-        assert!(err.contains("dcim.device.tier"), "{err}");
-        set_patch.assert_calls(0);
-    }
-
-    // an enum declared on a field netbox holds as `text` is not retyped and gets
-    // no choice set, but its other declared properties still converge.
-    #[tokio::test]
-    async fn an_enum_on_an_existing_text_field_is_not_retyped() {
-        let server = MockServer::start();
-        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
-        let _object_types = mock_site_object_type(&server);
-        mock_custom_fields(&server, json!([existing_tier_field("text")]));
-        let sets = mock_choice_sets(&server, json!([]));
-        let set_write = server.mock(|when, then| {
-            when.method(POST)
-                .path("/api/extras/custom-field-choice-sets/");
-            then.status(201).json_body(tier_choice_set(json!([])));
-        });
-        let cf_patch = server.mock(|when, then| {
-            when.method(PATCH)
-                .path(format!("/api/extras/custom-fields/{EXISTING_FIELD_ID}/"))
-                .json_body(json!({"description": "site tier"}));
-            then.status(200).json_body(json!({}));
-        });
-
-        let mut tier = tier_enum(&["core", "edge"]);
-        tier["description"] = json!("site tier");
-        let report = adapter
-            .ensure_schema(&schema_declaring_tier(&[("dcim.site", tier)]))
-            .await
-            .unwrap();
-
-        assert_eq!(
-            report.updated_fields,
-            vec!["dcim.site.tier: description \"\" -> \"site tier\"".to_string()],
-        );
-        cf_patch.assert_calls(1);
-        set_write.assert_calls(0);
-        sets.assert_calls(0);
     }
 }

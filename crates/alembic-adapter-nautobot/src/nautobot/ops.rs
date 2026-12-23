@@ -1148,7 +1148,6 @@ fn is_conflict_error(err: &nautobot::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alembic_core::{format_regex, FieldFormat, FieldSchema};
     use serde_json::json;
 
     #[test]
@@ -1636,116 +1635,25 @@ mod tests {
         }
     }
 
+    // nautobot's CustomFieldTypeChoices spells these `select` / `multi-select`. it has
+    // no `decimal`, and its `text` reads back as a json string, which the ir's float
+    // check rejects.
     #[test]
-    fn test_custom_field_payload_types_and_constrains_by_schema() {
-        let with_format = |r#type: FieldType, pattern: Option<&str>, format: FieldFormat| {
-            let mut schema = field_schema(r#type, pattern);
-            schema.format = Some(format);
-            schema
+    fn test_custom_field_types() {
+        let list_of = |item| FieldType::List {
+            item: Box::new(item),
         };
-        let tiers = || FieldType::Enum {
+        let tiers = FieldType::Enum {
             values: vec!["core".to_string(), "edge".to_string()],
         };
-        let mut cases = vec![
-            // a declared pattern rides along on text
-            (
-                field_schema(FieldType::String, Some("^[A-Z]{3}$")),
-                "text",
-                Some("^[A-Z]{3}$".to_string()),
-            ),
-            (field_schema(FieldType::String, None), "text", None),
-            // core allows a pattern on `json`; the backend field it maps to would
-            // enforce nothing, so the regex stays home.
-            (
-                field_schema(FieldType::Json, Some("^[A-Z]{3}$")),
-                "json",
-                None,
-            ),
-            (
-                with_format(FieldType::String, None, FieldFormat::Mac),
-                "text",
-                Some(format_regex(&FieldFormat::Mac).to_string()),
-            ),
-            // core checks an `ip_address`-typed value as a plain string, so any
-            // regex here would reject values alembic's own validator accepts.
-            (field_schema(FieldType::IpAddress, None), "text", None),
-            (
-                with_format(FieldType::Mac, Some("^[A-Z]{3}$"), FieldFormat::Mac),
-                "text",
-                Some("^[A-Z]{3}$".to_string()),
-            ),
-            // an enum maps to `select`, which the text gate excludes; a `format:`
-            // on one goes the same way a `pattern:` does.
-            (
-                with_format(
-                    FieldType::Enum {
-                        values: vec!["a".to_string(), "b".to_string()],
-                    },
-                    None,
-                    FieldFormat::Slug,
-                ),
-                "select",
-                None,
-            ),
-            // nautobot's CustomFieldTypeChoices spells these `select` / `multi-select`.
-            (field_schema(tiers(), None), "select", None),
-            (
-                field_schema(
-                    FieldType::List {
-                        item: Box::new(FieldType::Enum {
-                            values: vec!["core".to_string()],
-                        }),
-                    },
-                    None,
-                ),
-                "multi-select",
-                None,
-            ),
-            // only a list *of enum* is a multi-select; every other list stays json.
-            (
-                field_schema(
-                    FieldType::List {
-                        item: Box::new(FieldType::String),
-                    },
-                    None,
-                ),
-                "json",
-                None,
-            ),
-            // core allows a pattern alongside enum values; a select constrains by
-            // its choices, and nautobot enforces validation_regex on text only.
-            (field_schema(tiers(), Some("^[a-z]+$")), "select", None),
-            // nautobot's CustomFieldTypeChoices has no `decimal`, and its `text`
-            // reads back as a json string, which the ir's float check rejects.
-            (field_schema(FieldType::Float, None), "json", None),
-        ];
-        // nautobot flattens every one of these to `text`, so the regex is the
-        // only place the declared semantic survives.
-        for (r#type, format) in [
-            (FieldType::Mac, FieldFormat::Mac),
-            (FieldType::Uuid, FieldFormat::Uuid),
-            (FieldType::Cidr, FieldFormat::Cidr),
-            (FieldType::Prefix, FieldFormat::Prefix),
-            (FieldType::Slug, FieldFormat::Slug),
+        for (r#type, expected) in [
+            (FieldType::Float, "json"),
+            (tiers.clone(), "select"),
+            (list_of(tiers), "multi-select"),
+            (list_of(FieldType::String), "json"),
         ] {
-            cases.push((
-                field_schema(r#type, None),
-                "text",
-                Some(format_regex(&format).to_string()),
-            ));
-        }
-        for (schema, nautobot_type, regex) in cases {
-            let payload = CUSTOM_FIELDS.create_payload("dcim.device", "f", &schema);
-            assert_eq!(
-                payload.get("type").unwrap(),
-                &json!(nautobot_type),
-                "{schema:?}"
-            );
-            assert_eq!(
-                payload.get("validation_regex"),
-                regex.map(Value::from).as_ref(),
-                "{schema:?}"
-            );
+            let schema = field_schema(r#type, None);
+            assert_eq!(nautobot_custom_field_type(&schema), expected, "{schema:?}");
         }
     }
 

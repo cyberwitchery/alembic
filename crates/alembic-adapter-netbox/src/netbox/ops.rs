@@ -2462,7 +2462,6 @@ mod tests {
 #[cfg(test)]
 mod test_normalization {
     use super::*;
-    use alembic_core::{format_regex, FieldFormat, FieldSchema};
     use serde_json::json;
 
     fn resolved_ids(entries: &[(&str, u128, u64)]) -> ResolvedIds {
@@ -2912,110 +2911,28 @@ mod test_normalization {
     }
 
     #[test]
-    fn test_custom_field_payload_types_and_constrains_by_schema() {
-        let with_format = |r#type: FieldType, pattern: Option<&str>, format: FieldFormat| {
-            let mut schema = field_schema(r#type, pattern);
-            schema.format = Some(format);
-            schema
+    fn test_custom_field_types() {
+        let list_of = |item| FieldType::List {
+            item: Box::new(item),
         };
-        let mac = format_regex(&FieldFormat::Mac);
-        let enum_values = vec!["core".to_string(), "edge".to_string()];
-        let mut cases = vec![
-            // a declared pattern rides along on text
-            (
-                field_schema(FieldType::String, Some("^[A-Z]{3}$")),
-                "text",
-                Some("^[A-Z]{3}$".to_string()),
-            ),
-            (field_schema(FieldType::String, None), "text", None),
-            // core allows a pattern on `json`; the backend field it maps to would
-            // enforce nothing, so the regex stays home.
-            (
-                field_schema(FieldType::Json, Some("^[A-Z]{3}$")),
-                "json",
-                None,
-            ),
-            (
-                with_format(FieldType::String, None, FieldFormat::Mac),
-                "text",
-                Some(mac.to_string()),
-            ),
-            // core checks an `ip_address`-typed value as a plain string, so any
-            // regex here would reject values alembic's own validator accepts.
-            (field_schema(FieldType::IpAddress, None), "text", None),
-            (
-                with_format(FieldType::Mac, Some("^[A-Z]{3}$"), FieldFormat::Mac),
-                "text",
-                Some("^[A-Z]{3}$".to_string()),
-            ),
-            (field_schema(FieldType::Float, None), "decimal", None),
-            (field_schema(FieldType::Text, None), "longtext", None),
-            // `longtext` is still text, so a declared pattern still constrains it.
-            (
-                field_schema(FieldType::Text, Some("^[A-Z]{3}$")),
-                "longtext",
-                Some("^[A-Z]{3}$".to_string()),
-            ),
-            // netbox enforces a regex on text only: the choices are the constraint.
-            (
-                field_schema(
-                    FieldType::Enum {
-                        values: enum_values.clone(),
-                    },
-                    Some("^[a-z]+$"),
-                ),
-                "select",
-                None,
-            ),
-            (
-                field_schema(
-                    FieldType::List {
-                        item: Box::new(FieldType::Enum {
-                            values: enum_values,
-                        }),
-                    },
-                    Some("^[a-z]+$"),
-                ),
-                "multiselect",
-                None,
-            ),
-        ];
-        // netbox flattens every one of these to `text`, so the regex is the
-        // only place the declared semantic survives.
-        for (r#type, format) in [
-            (FieldType::Mac, FieldFormat::Mac),
-            (FieldType::Uuid, FieldFormat::Uuid),
-            (FieldType::Cidr, FieldFormat::Cidr),
-            (FieldType::Prefix, FieldFormat::Prefix),
-            (FieldType::Slug, FieldFormat::Slug),
+        let tiers = FieldType::Enum {
+            values: vec!["core".to_string(), "edge".to_string()],
+        };
+        for (r#type, expected) in [
+            (FieldType::Float, "decimal"),
+            (FieldType::Text, "longtext"),
+            (tiers.clone(), "select"),
+            (list_of(tiers), "multiselect"),
+            (list_of(FieldType::String), "json"),
         ] {
-            cases.push((
-                field_schema(r#type, None),
-                "text",
-                Some(format_regex(&format).to_string()),
-            ));
-        }
-        for (schema, netbox_type, regex) in cases {
-            let payload = CUSTOM_FIELDS.create_payload("dcim.device", "f", &schema);
-            assert_eq!(
-                payload.get("type").unwrap(),
-                &json!(netbox_type),
-                "{schema:?}"
-            );
-            assert_eq!(
-                payload.get("validation_regex"),
-                regex.map(Value::from).as_ref(),
-                "{schema:?}"
-            );
+            let schema = field_schema(r#type, None);
+            assert_eq!(native_custom_field_type(&schema), expected, "{schema:?}");
         }
         // the two provisioning paths agree on the types both can express.
         for r#type in [FieldType::Float, FieldType::Text] {
             assert_eq!(
-                CUSTOM_FIELDS
-                    .create_payload("dcim.device", "f", &field_schema(r#type.clone(), None))
-                    .get("type")
-                    .unwrap(),
-                &json!(custom_object_field_type(&r#type)),
+                native_custom_field_type(&field_schema(r#type.clone(), None)),
+                custom_object_field_type(&r#type),
             );
         }
     }
