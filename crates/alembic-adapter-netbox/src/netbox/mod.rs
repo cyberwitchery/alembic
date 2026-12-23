@@ -2295,7 +2295,7 @@ mod tests {
         let _object_types = mock_site_object_type(&server);
         mock_existing_custom_field(
             &server,
-            json!({"required": false, "description": "", "validation_regex": ""}),
+            json!({"required": false, "description": "old tag", "validation_regex": "^OLD-"}),
         );
         let cf_create = server.mock(|when, then| {
             when.method(POST).path("/api/extras/custom-fields/");
@@ -2320,7 +2320,7 @@ mod tests {
         assert_eq!(
             report.updated_fields,
             vec![
-                "dcim.site.asset_tag: required false -> true, description \"\" -> \"asset tag\", validation_regex \"\" -> \"^SITE-\"".to_string(),
+                "dcim.site.asset_tag: required false -> true, description \"old tag\" -> \"asset tag\", validation_regex \"^OLD-\" -> \"^SITE-\"".to_string(),
             ],
         );
         assert!(report.created_fields.is_empty());
@@ -2443,13 +2443,12 @@ mod tests {
         let _object_types = mock_two_object_types(&server);
         let _fields = mock_shared_custom_field(
             &server,
-            json!({"required": false, "description": "", "validation_regex": ""}),
+            json!({"required": true, "description": "", "validation_regex": ""}),
         );
         let cf_patch = server.mock(|when, then| {
             when.method(PATCH)
                 .path(format!("/api/extras/custom-fields/{EXISTING_FIELD_ID}/"))
                 .json_body(json!({
-                    "required": true,
                     "description": "asset tag",
                     "validation_regex": "^ASSET-",
                 }));
@@ -2464,8 +2463,8 @@ mod tests {
         assert_eq!(
             report.updated_fields,
             vec![
-                "dcim.device.asset_tag: required false -> true, description \"\" -> \"asset tag\", validation_regex \"\" -> \"^ASSET-\"".to_string(),
-                "dcim.site.asset_tag: required false -> true, description \"\" -> \"asset tag\", validation_regex \"\" -> \"^ASSET-\"".to_string(),
+                "dcim.device.asset_tag: description \"\" -> \"asset tag\", validation_regex \"\" -> \"^ASSET-\"".to_string(),
+                "dcim.site.asset_tag: description \"\" -> \"asset tag\", validation_regex \"\" -> \"^ASSET-\"".to_string(),
             ],
         );
         cf_patch.assert_calls(1);
@@ -3841,6 +3840,45 @@ mod tests {
             .ensure_schema(&schema_declaring_tier(&[(
                 "dcim.site",
                 tier_enum(&["core", "edge", "colo"]),
+            )]))
+            .await
+            .unwrap();
+
+        assert_eq!(report.created_fields, vec!["dcim.site.tier".to_string()]);
+        set_create.assert_calls(1);
+        cf_create.assert_calls(1);
+    }
+
+    // a `list` of `enum` is a `multiselect` over the same kind of choice set.
+    #[tokio::test]
+    async fn ensure_schema_creates_a_multiselect_for_a_list_of_enum() {
+        let server = MockServer::start();
+        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
+        let _object_types = mock_site_object_type(&server);
+        mock_custom_fields(&server, json!([]));
+        let _sets = mock_choice_sets(&server, json!([]));
+        let set_create = server.mock(|when, then| {
+            when.method(POST)
+                .path("/api/extras/custom-field-choice-sets/")
+                .json_body(json!({
+                    "name": "tier",
+                    "extra_choices": [["core", "core"], ["edge", "edge"]],
+                }));
+            then.status(201).json_body(tier_choice_set(json!([])));
+        });
+        let cf_create = server.mock(|when, then| {
+            when.method(POST)
+                .path("/api/extras/custom-fields/")
+                .json_body_includes(
+                    json!({"type": "multiselect", "choice_set": CHOICE_SET_ID}).to_string(),
+                );
+            then.status(201).json_body(existing_tier_field());
+        });
+
+        let report = adapter
+            .ensure_schema(&schema_declaring_tier(&[(
+                "dcim.site",
+                json!({"type": "list", "item": tier_enum(&["core", "edge"])}),
             )]))
             .await
             .unwrap();

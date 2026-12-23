@@ -305,14 +305,20 @@ mod tests {
         schema
     }
 
-    /// the site type, its native-field probe, an `asset_tag` select holding
-    /// `description`, and the choices that field already offers.
-    fn mock_select_backend(server: &MockServer, description: &str, offering: &[&str]) {
+    /// the site type, its native-field probe, an `asset_tag` field of
+    /// `field_type` holding `description`, and the choices that field already
+    /// offers.
+    fn mock_select_backend(
+        server: &MockServer,
+        field_type: Option<&str>,
+        description: &str,
+        offering: &[&str],
+    ) {
         mock_content_types(server);
         mock_native_fields_from_options(server, "/api/dcim/sites/", &["name", "slug"]);
         mock_typed_custom_field(
             server,
-            Some("select"),
+            field_type,
             json!({"required": true, "description": description, "validation_regex": ""}),
         );
         mock_custom_field_choices(server, offering);
@@ -327,7 +333,7 @@ mod tests {
         mock_two_content_types(&server);
         mock_shared_custom_field(
             &server,
-            json!({"required": false, "description": "", "validation_regex": ""}),
+            json!({"required": false, "description": "", "validation_regex": "^OLD-"}),
         );
         let cf_patch = server.mock(|when, then| {
             when.method(PATCH)
@@ -348,8 +354,8 @@ mod tests {
         assert_eq!(
             report.updated_fields,
             vec![
-                "dcim.device.asset_tag: required false -> true, description \"\" -> \"asset tag\", validation_regex \"\" -> \"^ASSET-\"".to_string(),
-                "dcim.site.asset_tag: required false -> true, description \"\" -> \"asset tag\", validation_regex \"\" -> \"^ASSET-\"".to_string(),
+                "dcim.device.asset_tag: required false -> true, description \"\" -> \"asset tag\", validation_regex \"^OLD-\" -> \"^ASSET-\"".to_string(),
+                "dcim.site.asset_tag: required false -> true, description \"\" -> \"asset tag\", validation_regex \"^OLD-\" -> \"^ASSET-\"".to_string(),
             ],
         );
         cf_patch.assert_calls(1);
@@ -363,7 +369,7 @@ mod tests {
     async fn ensure_schema_posts_only_the_choices_a_select_lacks() {
         let server = MockServer::start();
         let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
-        mock_select_backend(&server, "asset tag", &["gold", "silver"]);
+        mock_select_backend(&server, Some("select"), "asset tag", &["gold", "silver"]);
         let cf_patch = server.mock(|when, then| {
             when.method(PATCH)
                 .path(format!("/api/extras/custom-fields/{EXISTING_FIELD_ID}/"));
@@ -384,13 +390,39 @@ mod tests {
         cf_patch.assert_calls(0);
     }
 
+    // a `list` of `enum` is a `multi-select`, whose choices are the same list and
+    // converge the same way.
+    #[tokio::test]
+    async fn ensure_schema_posts_only_the_choices_a_multi_select_lacks() {
+        let server = MockServer::start();
+        let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
+        mock_select_backend(
+            &server,
+            Some("multi-select"),
+            "asset tag",
+            &["gold", "silver"],
+        );
+        let bronze = expect_choice_post(&server, EXISTING_FIELD_ID, "bronze", 300);
+
+        let schema = schema_declaring_choices(FieldType::List {
+            item: Box::new(enum_of(&["gold", "silver", "bronze"])),
+        });
+        let report = adapter.ensure_schema(&schema).await.unwrap();
+
+        assert_eq!(
+            report.updated_fields,
+            vec!["dcim.site.asset_tag: choices + [\"bronze\"]".to_string()],
+        );
+        bronze.assert_calls(1);
+    }
+
     // a property and the choices moving together is one patch, one post and one
     // report line: the entry a `None` patch used to skip whole.
     #[tokio::test]
     async fn ensure_schema_patches_and_posts_choices_in_one_entry() {
         let server = MockServer::start();
         let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
-        mock_select_backend(&server, "", &["gold"]);
+        mock_select_backend(&server, Some("select"), "", &["gold"]);
         let cf_patch = server.mock(|when, then| {
             when.method(PATCH)
                 .path(format!("/api/extras/custom-fields/{EXISTING_FIELD_ID}/"))

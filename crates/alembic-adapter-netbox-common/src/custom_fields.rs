@@ -410,6 +410,11 @@ mod tests {
             "type": "string", "required": true, "description": "the tier", "pattern": "^T",
         }))?;
         assert_eq!(BACKEND.create_payload("dcim.site", "tier", &field), full);
+
+        // a backend enforces a pattern on text only.
+        let field = serde_json::from_value(json!({ "type": "int", "pattern": "^1" }))?;
+        let payload = BACKEND.create_payload("dcim.site", "tier", &field);
+        assert_eq!(payload.get("validation_regex"), None);
         Ok(())
     }
 
