@@ -8,7 +8,7 @@ schema for the endpoint that type reads from.
 
 the weekly e2e workflow (`.github/workflows/e2e.yml`, `scripts/e2e_nautobot.sh`) runs
 against `ghcr.io/nautobot/nautobot:3.2.8`, which is the version the adapter is validated
-against. nautobot.rs v0.11.0, the client release alembic builds on, runs its integration
+against. nautobot.rs v0.12.0, the client release alembic builds on, runs its integration
 ci against the same image. use that pin when reporting a compatibility issue.
 
 ## object types and endpoints
@@ -19,6 +19,12 @@ ci against the same image. use that pin when reporting a compatibility issue.
   unsupported, and a schema nautobot cannot render fails the run.
 - unlike netbox, nautobot uses UUIDs for all identifiers. alembic stores these as string
   `BackendId` values.
+- apply sends creates and updates of one type in bulk requests of up to 25 objects, and deletes
+  in requests of up to 10, which nautobot writes all or nothing. a batch nautobot refuses is sent
+  again one object at a time.
+- a bulk create nautobot does not confirm, because the request timed out or a gateway answered
+  instead, may have been saved, so the apply stops there. make a new plan, which finds the saved
+  objects by key.
 
 ## credentials
 

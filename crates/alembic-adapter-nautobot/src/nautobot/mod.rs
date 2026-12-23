@@ -1339,16 +1339,23 @@ mod tests {
         mock_empty_custom_fields(&server);
         let [gone_id, new_id] = [21, 22].map(|n| uid(n).to_string());
         let mut state = state(dir.path());
-        state.set_backend_id(TypeName::new("dcim.site"), uid(1), gone_id.into());
-        let create = |body| {
+        state.set_backend_id(TypeName::new("dcim.site"), uid(1), gone_id.clone().into());
+        let create = |body, answer| {
             server.mock(|when, then| {
                 when.method(POST).path("/api/dcim/sites/").json_body(body);
-                then.status(201).json_body(json!({ "id": new_id }));
+                then.status(201).json_body(answer);
             })
         };
+        let bulk = create(
+            json!([{ "name": "s2", "parent": gone_id }, { "name": "s1" }]),
+            json!([{ "id": uid(23) }, { "id": new_id }]),
+        );
         let requests = [
-            create(json!({ "name": "s1" })),
-            create(json!({ "name": "s2", "parent": new_id })),
+            create(json!({ "name": "s1" }), json!({ "id": new_id })),
+            create(
+                json!({ "name": "s2", "parent": new_id }),
+                json!({ "id": uid(23) }),
+            ),
         ];
 
         let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
@@ -1360,6 +1367,281 @@ mod tests {
             .write(&site_parent_schema(), &ops, &state)
             .await
             .unwrap();
+
+        bulk.assert_calls(0);
+        requests.iter().for_each(|request| request.assert_calls(1));
+    }
+
+    /// the nautobot id of site `n` in the bulk tests.
+    fn site_id(n: u128) -> String {
+        uid(n + 20).to_string()
+    }
+
+    fn site_update(n: u128) -> Op {
+        let name = json!(format!("s{n}"));
+        let type_name = TypeName::new("dcim.site");
+        let desired = json!({ "name": name });
+        Op::Update {
+            uid: uid(n),
+            type_name: type_name.clone(),
+            desired: Object::new(uid(n), type_name, key("name", name), attrs(desired)).unwrap(),
+            changes: vec![],
+            backend_id: Some(site_id(n).into()),
+        }
+    }
+
+    fn site_delete(n: u128) -> Op {
+        Op::Delete {
+            uid: uid(n),
+            type_name: TypeName::new("dcim.site"),
+            key: key("name", json!(format!("s{n}"))),
+            backend_id: Some(site_id(n).into()),
+            refs: Default::default(),
+        }
+    }
+
+    /// `ops` on sites, written to `server` with sites 3 and 4 bound in state.
+    async fn write_sites(
+        server: &MockServer,
+        ops: &[Op],
+    ) -> anyhow::Result<alembic_adapter_sdk::ApplyReport> {
+        let dir = tempdir().unwrap();
+        mock_content_types(server);
+        mock_empty_custom_fields(server);
+        let mut state = state(dir.path());
+        for n in [3, 4] {
+            state.set_backend_id(TypeName::new("dcim.site"), uid(n), site_id(n).into());
+        }
+        let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
+        adapter.write(&site_schema(), ops, &state).await
+    }
+
+    /// a request to the site list endpoint, matched on its whole body.
+    fn mock_bulk<'a>(
+        server: &'a MockServer,
+        method: httpmock::Method,
+        body: serde_json::Value,
+        status: u16,
+        answer: serde_json::Value,
+    ) -> httpmock::Mock<'a> {
+        server.mock(|when, then| {
+            when.method(method).path("/api/dcim/sites/").json_body(body);
+            then.status(status).json_body(answer);
+        })
+    }
+
+    /// a patch of site `n` on its own.
+    fn mock_site_patch(server: &MockServer, n: u128, status: u16) -> httpmock::Mock<'_> {
+        server.mock(|when, then| {
+            when.method(PATCH)
+                .path(format!("/api/dcim/sites/{}/", site_id(n)))
+                .json_body(json!({ "name": format!("s{n}") }));
+            then.status(status).json_body(json!({ "id": site_id(n) }));
+        })
+    }
+
+    /// the bulk patch of sites 1 and 2, answered with the sites in `answer`.
+    fn mock_bulk_patch<'a>(server: &'a MockServer, answer: &[u128]) -> httpmock::Mock<'a> {
+        let site = |n: u128| json!({ "id": site_id(n), "name": format!("s{n}") });
+        let answer: Vec<_> = answer.iter().map(|n| site(*n)).collect();
+        mock_bulk(server, PATCH, json!([site(1), site(2)]), 200, json!(answer))
+    }
+
+    #[tokio::test]
+    async fn creates_of_one_type_go_in_one_bulk_request() {
+        let server = MockServer::start();
+        let bulk = mock_bulk(
+            &server,
+            POST,
+            json!([{ "name": "s2" }, { "name": "s1" }]),
+            201,
+            json!([{ "id": site_id(2) }, { "id": site_id(1) }]),
+        );
+
+        let ops = [2, 1].map(|n| site_create(n, json!({ "name": format!("s{n}") })));
+        let report = write_sites(&server, &ops).await.unwrap();
+
+        bulk.assert_calls(1);
+        let ids: Vec<_> = report
+            .applied
+            .iter()
+            .map(|op| (op.uid, op.backend_id.clone()))
+            .collect();
+        assert_eq!(ids, [2, 1].map(|n| (uid(n), Some(site_id(n).into()))));
+    }
+
+    /// an error nautobot answered with means it saved none of the batch.
+    #[tokio::test]
+    async fn a_refused_bulk_create_goes_again_one_op_at_a_time() {
+        for status in [400, 500] {
+            let server = MockServer::start();
+            let [first, second] = [1, 2].map(|n| json!({ "name": format!("s{n}") }));
+            let id = |n| json!({ "id": site_id(n) });
+            let requests = [
+                mock_bulk(&server, POST, json!([first, second]), status, json!(null)),
+                mock_bulk(&server, POST, first.clone(), 201, id(1)),
+                mock_bulk(&server, POST, second.clone(), 201, id(2)),
+            ];
+
+            let ops = [site_create(1, first), site_create(2, second)];
+            write_sites(&server, &ops).await.unwrap();
+
+            requests.iter().for_each(|request| request.assert_calls(1));
+        }
+    }
+
+    /// a gateway's error, or an answer that does not name every site, leaves open what
+    /// nautobot saved, so no create goes out a second time.
+    #[tokio::test]
+    async fn a_bulk_create_nautobot_does_not_confirm_stops_the_apply() {
+        let one_site = json!([{ "id": site_id(1) }]);
+        for (status, answer) in [(504, json!(null)), (201, json!({})), (201, one_site)] {
+            let server = MockServer::start();
+            let [first, second] = [1, 2].map(|n| json!({ "name": format!("s{n}") }));
+            let bulk = mock_bulk(&server, POST, json!([first, second]), status, answer);
+            let single = mock_bulk(
+                &server,
+                POST,
+                first.clone(),
+                201,
+                json!({ "id": site_id(1) }),
+            );
+
+            let ops = [site_create(1, first), site_create(2, second)];
+            let err = write_sites(&server, &ops).await.unwrap_err();
+
+            assert!(err.to_string().contains("may have saved them"), "{err:#}");
+            bulk.assert_calls(1);
+            single.assert_calls(0);
+        }
+    }
+
+    #[tokio::test]
+    async fn updates_of_one_type_go_in_one_bulk_request() {
+        let server = MockServer::start();
+        let bulk = mock_bulk_patch(&server, &[1, 2]);
+
+        let report = write_sites(&server, &[site_update(1), site_update(2)])
+            .await
+            .unwrap();
+
+        bulk.assert_calls(1);
+        assert_eq!(report.applied.len(), 2);
+    }
+
+    /// nautobot answers a bulk patch in its own order, not the request's.
+    #[tokio::test]
+    async fn a_bulk_patch_answered_in_another_order_is_applied() {
+        let server = MockServer::start();
+        let bulk = mock_bulk_patch(&server, &[2, 1]);
+        let singles = [1, 2].map(|n| mock_site_patch(&server, n, 200));
+
+        let report = write_sites(&server, &[site_update(1), site_update(2)])
+            .await
+            .unwrap();
+
+        bulk.assert_calls(1);
+        singles.iter().for_each(|single| single.assert_calls(0));
+        let ids: Vec<_> = report
+            .applied
+            .iter()
+            .map(|op| (op.uid, op.backend_id.clone()))
+            .collect();
+        assert_eq!(ids, [1, 2].map(|n| (uid(n), Some(site_id(n).into()))));
+    }
+
+    /// nautobot leaves an object it does not know out of a bulk patch without an error, so
+    /// each update goes again on its own, where the missing one fails.
+    #[tokio::test]
+    async fn a_bulk_patch_whose_answer_lacks_an_object_goes_again_one_op_at_a_time() {
+        let server = MockServer::start();
+        let requests = [
+            mock_bulk_patch(&server, &[1]),
+            mock_site_patch(&server, 1, 200),
+            mock_site_patch(&server, 2, 404),
+        ];
+
+        let err = write_sites(&server, &[site_update(1), site_update(2)])
+            .await
+            .unwrap_err();
+
+        assert!(format!("{err:#}").contains("404"), "{err:#}");
+        requests.iter().for_each(|request| request.assert_calls(1));
+    }
+
+    #[tokio::test]
+    async fn deletes_of_one_type_go_in_one_bulk_request() {
+        let server = MockServer::start();
+        let bulk = mock_bulk(
+            &server,
+            DELETE,
+            json!([{ "id": site_id(1) }, { "id": site_id(2) }]),
+            204,
+            json!(null),
+        );
+
+        let report = write_sites(&server, &[site_delete(1), site_delete(2)])
+            .await
+            .unwrap();
+
+        bulk.assert_calls(1);
+        assert_eq!(report.applied.len(), 2);
+    }
+
+    /// nautobot refuses the whole request for one protected site, so none may be reported as
+    /// deleted before its own delete went through.
+    #[tokio::test]
+    async fn a_refused_bulk_delete_goes_again_one_op_at_a_time() {
+        let server = MockServer::start();
+        let id = |n| json!({ "id": site_id(n) });
+        let single = |n, status| {
+            server.mock(|when, then| {
+                when.method(DELETE)
+                    .path(format!("/api/dcim/sites/{}/", site_id(n)));
+                then.status(status).json_body(json!(null));
+            })
+        };
+        let requests = [
+            mock_bulk(&server, DELETE, json!([id(1), id(2)]), 409, json!(null)),
+            single(1, 204),
+            single(2, 409),
+        ];
+
+        let err = write_sites(&server, &[site_delete(1), site_delete(2)])
+            .await
+            .unwrap_err();
+
+        assert!(format!("{err:#}").contains("409"), "{err:#}");
+        requests.iter().for_each(|request| request.assert_calls(1));
+    }
+
+    /// updates after the creates of the same sites, and deletes of two sites state holds:
+    /// only the map knows the ids.
+    #[tokio::test]
+    async fn bulk_requests_take_a_missing_backend_id_from_the_map() {
+        let server = MockServer::start();
+        let id = |n| json!({ "id": site_id(n) });
+        let requests = [
+            mock_bulk(
+                &server,
+                POST,
+                json!([{ "name": "s1" }, { "name": "s2" }]),
+                201,
+                json!([id(1), id(2)]),
+            ),
+            mock_bulk_patch(&server, &[1, 2]),
+            mock_bulk(&server, DELETE, json!([id(3), id(4)]), 204, json!(null)),
+        ];
+
+        let mut ops = Vec::from([1, 2].map(|n| site_create(n, json!({ "name": format!("s{n}") }))));
+        ops.extend([1, 2].map(site_update));
+        ops.extend([3, 4].map(site_delete));
+        for op in &mut ops {
+            if let Op::Update { backend_id, .. } | Op::Delete { backend_id, .. } = op {
+                *backend_id = None;
+            }
+        }
+        write_sites(&server, &ops).await.unwrap();
 
         requests.iter().for_each(|request| request.assert_calls(1));
     }

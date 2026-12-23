@@ -8,11 +8,11 @@ use super::mapping::{
 };
 use super::registry::ObjectTypeRegistry;
 use super::NetBoxAdapter;
-use alembic_adapter_netbox_common::collect_tag_names;
 use alembic_adapter_netbox_common::custom_fields::{
     declared_choices, merge_shared_field_choices, CustomFieldBackend, CustomFieldDef,
     CustomFieldPlanner, NativeFields, NewCustomField, PlannedFieldUpdate,
 };
+use alembic_adapter_netbox_common::{applied_op, collect_tag_names, created_ids, known_id};
 use alembic_adapter_sdk::apply_retry::{is_missing_ref_error, RetryApplyDriver};
 use alembic_adapter_sdk::{
     AdapterApplyError, AppliedOp, ApplyReport, BackendId, Op, ProvisionReport, StateMappings,
@@ -69,13 +69,14 @@ fn bound_int_ids(
     let Some(bound) = state_store.backend_ids().get(type_name) else {
         return Some(Vec::new());
     };
-    bound
-        .keys()
-        .map(|id| match id {
-            BackendId::Int(id) => Some(*id),
-            BackendId::String(_) => None,
-        })
-        .collect()
+    bound.keys().map(int_id).collect()
+}
+
+fn int_id(id: &BackendId) -> Option<u64> {
+    match id {
+        BackendId::Int(id) => Some(*id),
+        BackendId::String(_) => None,
+    }
 }
 
 impl NetBoxAdapter {
@@ -375,12 +376,7 @@ impl Emitter for NetBoxAdapter {
                 Ok(ops
                     .iter()
                     .zip(ids)
-                    .map(|(op, id)| AppliedOp {
-                        uid: op.uid(),
-                        type_name: op.type_name().clone(),
-                        backend_id: Some(BackendId::Int(id)),
-                        adopted: false,
-                    })
+                    .map(|(op, id)| applied_op(op, Some(BackendId::Int(id))))
                     .collect())
             }
         }
@@ -404,7 +400,7 @@ impl Emitter for NetBoxAdapter {
                 self.adapter
                     .apply_delete(op, self.registry, self.schema, &self.resolved)
                     .await?;
-                Ok(deleted(op))
+                Ok(applied_op(op, None))
             }
 
             fn delete_batch_size(&self) -> usize {
@@ -416,7 +412,7 @@ impl Emitter for NetBoxAdapter {
                 self.adapter
                     .delete_batch(ops, self.registry, &self.resolved)
                     .await?;
-                Ok(ops.iter().map(deleted).collect())
+                Ok(ops.iter().map(|op| applied_op(op, None)).collect())
             }
         }
 
@@ -892,20 +888,9 @@ impl NetBoxAdapter {
         let ids = ops
             .iter()
             .map(|op| {
-                let id = match op {
-                    Op::Delete {
-                        backend_id: Some(BackendId::Int(id)),
-                        ..
-                    } => Some(*id),
-                    Op::Delete { uid, type_name, .. } => {
-                        match resolved.get(type_name.as_str(), uid) {
-                            Some(BackendId::Int(id)) => Some(*id),
-                            _ => None,
-                        }
-                    }
-                    _ => None,
-                }
-                .ok_or_else(|| anyhow!("a delete in the batch has no known backend id"))?;
+                let mapped = resolved.get(op.type_name().as_str(), &op.uid());
+                let id = known_id(op, mapped, int_id)
+                    .ok_or_else(|| anyhow!("a delete in the batch has no known backend id"))?;
                 Ok(BulkDelete::new(api_id(id)?))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -989,24 +974,9 @@ impl NetBoxAdapter {
             bodies.push(body);
         }
         let endpoint = endpoint.ok_or_else(|| anyhow!("empty create batch"))?;
-        let resource: Resource<Value> = self.client.resource(endpoint.clone());
+        let resource: Resource<Value> = self.client.resource(endpoint);
         let created = resource.bulk_create(&bodies).await?;
-        if created.len() != ops.len() {
-            return Err(anyhow!(
-                "{endpoint}: created {} objects for {} creates",
-                created.len(),
-                ops.len()
-            ));
-        }
-        let ids = created
-            .iter()
-            .map(|object| {
-                object
-                    .get("id")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| anyhow!("{endpoint}: create returned no id"))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let ids = created_ids(&created, ops.len(), Value::as_u64)?;
         for (op, id) in ops.iter().zip(&ids) {
             resolved.insert(op.type_name().as_str(), op.uid(), BackendId::Int(*id));
         }
@@ -1027,17 +997,9 @@ impl NetBoxAdapter {
         let mut ids = Vec::with_capacity(ops.len());
         let mut bodies = Vec::with_capacity(ops.len());
         for op in ops {
-            let id = match op {
-                Op::Update {
-                    backend_id: Some(BackendId::Int(id)),
-                    ..
-                } => *id,
-                Op::Update { uid, type_name, .. } => match resolved.get(type_name.as_str(), uid) {
-                    Some(BackendId::Int(id)) => *id,
-                    _ => return Err(anyhow!("{} has no known backend id", op.type_name())),
-                },
-                _ => return Err(anyhow!("expected update operation")),
-            };
+            let mapped = resolved.get(op.type_name().as_str(), &op.uid());
+            let id = known_id(op, mapped, int_id)
+                .ok_or_else(|| anyhow!("{} has no known backend id", op.type_name()))?;
             let (info, _, mut body) =
                 write_body(op, resolved, registry, schema, custom_fields_by_type)?;
             endpoint.get_or_insert(info.endpoint);
@@ -1668,16 +1630,6 @@ fn resolve_ref_uid(
         |type_name, backend_id| mappings.uid_for(type_name, backend_id),
         |url| registry.type_name_for_endpoint(url).map(str::to_string),
     )
-}
-
-/// the report entry for a delete.
-fn deleted(op: &Op) -> AppliedOp {
-    AppliedOp {
-        uid: op.uid(),
-        type_name: op.type_name().clone(),
-        backend_id: None,
-        adopted: false,
-    }
 }
 
 /// the type's registry entry and schema, and the request body for a create or update.
