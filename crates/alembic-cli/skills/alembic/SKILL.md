@@ -90,8 +90,8 @@ these hold whatever the task is.
    manages. pass it only when the operator has confirmed that completeness claim
    and has read the deletes in the plan.
 8. **an interrupted apply resumes from its journal.** apply appends each completed
-   create/update to a journal under `.alembic/`, keyed to the backend and to the
-   plan's operations. re-running the same `alembic apply` picks it up by name and
+   create/update to a journal, by default under `.alembic/`, keyed to the backend
+   and to the plan's operations. re-running the same `alembic apply` picks it up by name and
    skips what it records. never hand-edit or delete a journal, never re-plan
    around one, and never treat its presence as debris: it is the record of what
    already landed on a backend that has no rollback.
@@ -128,7 +128,7 @@ two rules bracket that pipeline:
 
 ## flags you do not reach for to make a run pass
 
-a failing run is telling you something about the intent. these three flags change
+a failing run is telling you something about the intent. these flags change
 what the run *asserts*, so adding one to get past an error converts a question
 into a silent answer. none of them belongs in a retry:
 
@@ -143,6 +143,8 @@ into a silent answer. none of them belongs in a retry:
   unmatched plans as a create. it is the cautious mode for first contact with a
   populated backend, not a way to quiet an adoption you did not expect. an
   unexpected adoption means the keys are not what you thought.
+- `--no-stale-check` — asserts that whatever changed on the backend since the plan
+  was written may be overwritten (invariant 4). re-plan and review instead.
 
 if a run fails, report the failure and what it implies about the inventory. widening
 authority is the operator's decision, not a workaround.

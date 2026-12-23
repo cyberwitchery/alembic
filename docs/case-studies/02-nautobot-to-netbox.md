@@ -3,7 +3,7 @@
 ## goal
 
 move an inventory out of nautobot and into netbox. the two backends do not share
-a model: nautobot 2.x organizes sites as `dcim.location` keyed by a human name
+a model: nautobot organizes sites as `dcim.location` keyed by a human name
 with no slug, while netbox uses `dcim.site` with a required `slug`, and device
 relations point at `location` in one and `site` in the other. so this is not a
 straight export/import: there is a translation step in the middle, which is what
@@ -113,9 +113,8 @@ rules:
         slug: "${key.name|slug}"
         status: "${lookup.status_name|lower}"
 
-  # devices keep their type but the `location` relation becomes `site`. because
-  # the rule above is a 1:1 rename, map rewrites this ref from the old
-  # dcim.location uid to the new dcim.site uid automatically.
+  # devices keep their type but the `location` relation becomes `site`. the rule
+  # above keeps each location's uid, so this ref already names the new dcim.site.
   - name: devices
     match: "dcim.device"
     lookups:
@@ -139,8 +138,8 @@ alembic map -f nautobot-ir.json \
 ```
 
 the result is in netbox's vocabulary. the location's name `Frankfurt DC1` becomes
-a site with slug `frankfurt-dc1`, and the device's `site` ref points at that new
-site:
+a site with slug `frankfurt-dc1`, and the device's `site` ref points at that site by the
+uid the location had:
 
 ```json
 {
@@ -151,11 +150,15 @@ site:
 {
   "type": "dcim.device",
   "key": { "name": "leaf01" },
-  "attrs": { "role": "leaf", "site": "<new dcim.site uid>", "status": "active" }
+  "attrs": { "role": "leaf", "site": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "status": "active" }
 }
 ```
 
 ## 3) apply to netbox
+
+netbox requires a device's `role` and `device_type`, both as refs. to stay short, this
+map carries `role` as a string and no `device_type`, so a real netbox refuses the
+device: map them to a `dcim.devicerole` and a `dcim.devicetype` first.
 
 <!-- ci: skip applies the ir the nautobot import writes -->
 ```bash

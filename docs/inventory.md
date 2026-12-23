@@ -33,7 +33,8 @@ objects:
       slug: "ber1"
 ```
 
-- `schema` is required; `objects` is optional and defaults to empty.
+- `schema` is required, here or in an included file; `objects` is optional and
+  defaults to empty.
 - `include` and `imports` are optional and equivalent.
 - `scope` is optional (see below).
 - a top-level key other than these five is a parse error, not a silent no-op.
@@ -48,9 +49,15 @@ and its references name one uid without writing the uuid out. both values are
 literal strings; a `json` attr holding a `v5` key stays json. quote a uuid of
 only digits: unquoted, yaml reads it as a number.
 
+the same goes for any string that looks like a number, `017` and `1_000`
+included, so quote a tag or serial made of digits. only `true` and `false` are
+booleans (`no` and `on` are strings), a quoted value is always a string, and a
+duplicate key is an error.
+
 ## schema
 
-inventory files must define schema metadata alongside objects.
+an inventory defines its schema metadata alongside its objects, or includes a
+file that does.
 
 ```yaml
 schema:
@@ -90,18 +97,23 @@ scope:
 an entry constrains key fields by exact value; an empty entry covers the whole
 type. constraint values are scalars — an array always reads as a list of
 allowed values, never as one array-valued constraint, so a `json`-typed key
-holding composite values can only be scoped whole-type. a scope type must be declared in the schema, a scope field must be one of
-that type's key fields, and the values must be ones the field could hold — a
-`map` that renames a scoped type therefore fails its output validation instead
-of silently orphaning the entry (`map` carries `scope:` through verbatim). a
-ref-typed key field is constrained by the target's uid, which need not name an
-object the inventory manages.
+holding composite values can only be scoped whole-type. a scope type must be
+declared in the schema, a scope field must be one of that type's key fields,
+and the values must be ones the field could hold — a `map` that renames a
+scoped type therefore fails its output validation instead of silently orphaning
+the entry (`map` carries `scope:` through verbatim). a `map` that changes a
+scoped key's value, or the uid a ref-typed entry names, does orphan it: restate
+the scope. a ref-typed key field is constrained by the target's uid, written
+out as a uuid (not `{ v5: ... }`), which need not name an object the inventory
+manages.
 
 scope bounds delete authority and the `extra` category, not management: a
 declared object outside the scope still converges as a create or update. this
 lets two inventories share one backend — each declares its own objects, scopes
 itself to them, and `--allow-delete` from either no longer plans the neighbor's
-objects as deletes. across `include` files, disjoint scope types merge and a
+objects as deletes. it does not bound `apply --provision --allow-delete`, which on
+netbox deletes the custom object types a schema leaves out (`docs/netbox.md`,
+custom objects). across `include` files, disjoint scope types merge and a
 type scoped twice is an error, the way schemas merge.
 
 ## json input
@@ -112,8 +124,9 @@ json is supported when the file extension is `.json`.
 
 - `uid` is the object's identity, assigned once (see `docs/identity.md`).
 - keep `key` human-readable; renaming a key is an ordinary update, since
-  identity lives in the uid. key *design* still matters: mirror how the
-  backend scopes uniqueness (an interface is `(device, name)`, not `name`).
+  identity lives in the uid, as long as `attrs` carries the key field too. key
+  *design* still matters: mirror how the backend scopes uniqueness (an
+  interface is `(device, name)`, not `name`).
 - keys are canonicalized as JSON for matching and sorting.
 - never include backend ids in `attrs`.
 - `import` writes only schema-declared attrs; any field the schema does not declare, server-computed (e.g. `last_updated`) or not, is dropped with a warning per type.

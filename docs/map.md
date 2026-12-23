@@ -75,6 +75,9 @@ its key. the operators are `=`, `!=`, existence `[field]`, and absence
 field matches neither; select on presence with `[field]`, true when present
 and non-null, or its complement `[!field]`.
 
+reshape a source in one rule: a single emit gives it its one identity, so a
+second rule matching it fails the run. fan out with a multi-emit instead.
+
 ## passthrough
 
 a rule can set `emit: passthrough` instead of an emit block to copy each matched
@@ -84,7 +87,7 @@ source object through unchanged. paired with `match: "*"`, it is the terse
 ```yaml
 rules:
   - name: rename-assignment
-    match: ipam.ipaddress
+    match: "ipam.ipaddress[attrs.assigned_interface]"
     emit:
       type: ipam.ipaddress
       key: { address: "${key.address}" }
@@ -96,12 +99,14 @@ rules:
     emit: passthrough
 ```
 
-passthrough only emits objects no other rule emitted, so a `match: "*"` catch-all
-never collides with a specific rule, whatever the rule order. the passed-through
-type's schema is taken from the input, so the target `schema` need only declare
-the types you actually reshape; a type it declares keeps that declaration. a
-passed-through object is genuinely unchanged: key, attrs, and uid. `passthrough`
-cannot be combined with `group_by`.
+passthrough only emits objects no other rule matched, so a `match: "*"`
+catch-all never collides with a specific rule, whatever the rule order, and
+never emits the members a `group_by` rule aggregated. the passed-through type's
+schema is taken from the input, so the target `schema` need only declare the
+types you actually reshape; a type it declares keeps that declaration. a
+passed-through object keeps its key, attrs, and uid; only a ref to an object
+another rule re-identified is rewritten. `passthrough` cannot be combined with
+`group_by`.
 
 a type that a passed-through type refers to through a `ref` or `list_ref`
 (nested in a `list` or `map` too) is carried as well, schema only, and so on
@@ -174,14 +179,18 @@ object, with no `from` extraction step:
 - `${attrs.<field>}`: an attr field. nested attrs are addressable by path, so a
   source attr `model: { fabric: ... }` is reachable as `${attrs.model.fabric}`.
 
+a var the source does not have is an error, not an empty value. for an optional
+attr, split the rule on `[attrs.x]` and `[!attrs.x]`.
+
 ## templates
 
 strings support `${var}` substitution and `${var|transform|...}` pipelines
 (`upper`, `lower`, `trim`, `slug`, chained left-to-right). a lone `${var}`
 preserves the value's type; embedded or transformed vars are coerced to text
 (numbers and bools to their natural form), while nulls, arrays, and objects in a
-template are an error. `slug` lowercases and collapses non-`[a-z0-9]` runs to a
-single `-`. the one exception to the coercion rule: in `attrs:` templates, a
+template are an error. a user-defined transform is the exception: it receives
+the value as it is, lists, objects and nulls included. `slug` lowercases and
+collapses non-`[a-z0-9]` runs to a single `-`. in `attrs:` templates, a
 transformed lone placeholder keeps the transform's typed result (see transforms
 below).
 
@@ -224,9 +233,9 @@ syntax: `${attrs.primary_ip|cidr_host}`. semantics:
   integers, floats, and `true`/`false`, with no variable references.
 - typed returns: in `attrs:` templates a transformed value keeps its starlark
   type (str/int/bool/list/dict mapped to json), so a transform returning a dict
-  lands in a `json`-typed attr as structured data. `key:` templates feed uid
-  derivation and stay strings: scalar returns are coerced, lists and dicts are
-  an error. embedded templates (`"a ${x|f} b"`) coerce to text as always.
+  lands in a `json`-typed attr as structured data. in `key:` templates scalar
+  returns are coerced to strings, and lists and dicts are an error. embedded
+  templates (`"a ${x|f} b"`) coerce to text as always.
 - `fail("message")` rejects a value; the error surfaces in the usual
   `rule <name>: ... in <context>` shape with a starlark traceback.
 - transforms are hermetic: no i/o, no `while`, no recursion, so they terminate
@@ -275,9 +284,8 @@ uid:
 ```
 
 `uid: target` is the deliberate identity break: the emit is a new object keyed
-by its target identity, not a translation of its source. it is also the only
-spelling that reproduces the canonical mint, since the canonical key form is
-not reachable from a template.
+by its target identity, not a translation of its source. it is the uid `import`
+would mint for that `(type, key)`.
 
 ## references
 
@@ -285,11 +293,11 @@ references are by uid. under the inherit default a rename moves no uid, so
 refs stay valid untouched. when an emit declares a different identity, map
 rewrites the references that point at it.
 
-for a 1:1 rule (one emit per matched source), this is automatic: map records
-the source-to-target uid for every re-identified object and rewrites `ref` /
-`list_ref` attrs through that map in a second pass. under the inherit default
-nothing moves and the pass is a no-op; it earns its keep when an emit declares
-a different identity (`uid: target`, a v5 expression).
+for a 1:1 rule (one emit per matched source), this is automatic: map records the
+source-to-target uid for every re-identified object and rewrites `ref` /
+`list_ref` values, in keys and attrs, through that map in a second pass. under
+the inherit default nothing moves and the pass is a no-op; it earns its keep
+when an emit declares a different identity (`uid: target`, a v5 expression).
 
 ## lookups
 
@@ -374,6 +382,7 @@ rules:
       - type: net.vrf
         key:
           name: "${attrs.vrf}"
+        uid: "${uid}"
         attrs:
           site: "${uids.site}"
 ```

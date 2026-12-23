@@ -20,190 +20,32 @@ setup:
 ```
 
 `working_dir:` sets the directory the adapter process runs in (its cwd); when
-unset the adapter inherits alembic's own.
+unset the adapter inherits alembic's own. on linux a relative `command:` is looked
+up from it; elsewhere that depends on the platform, so give an absolute path.
 
 `env:` values are passed to the adapter verbatim. the adapter also inherits
 alembic's environment, so secrets don't belong in the config file: export them
 (e.g. `MY_BACKEND_TOKEN`) and read them from the adapter's environment.
 
+`timeout_seconds:` (default `120`) bounds each request, a whole `write` included.
+the adapter is killed at the deadline.
+
+set `instance:` as well: without it the state file follows a fingerprint of this
+config, so editing `args:` or `setup:` starts from empty state (`docs/state.md`).
+
+stdout carries the response and nothing else. log to stderr, which alembic passes on
+to the operator.
+
 ## protocol
 
 all requests include a `version` field (the current protocol version is `1`) and a
-`setup` object: the adapter's `setup:` config block, or `null` when there is none
-(`{}` is also accepted).
+`setup` object: the adapter's `setup:` config block, or `null` when there is none.
+the conformance runner sends `{}` for none, so handle both.
 
 apart from the `capabilities` probe, whose failures all fall back to the default
 role, a response carries only the keys the protocol defines, at every level: an
 unknown one is an error naming it, rather than a default standing in for an
 answer the adapter never gave. the `key` and `attrs` maps you fill stay your own.
-
-## rust sdk
-
-the `alembic-adapter-sdk` crate ships a small helper module for external
-adapters that removes request/response boilerplate and guarantees well-formed
-responses.
-
-for your own custom configuration struct to work, the associated type
-`Config` must be set to it. note that this struct must be a plain
-struct and cannot use `#[serde(flatten)]` (which will make introspection
-on its struct fields fail). to turn off checking of the `Config`
-struct and use a manual `serde_json::Value` instead, set the trait
-const bool `CHECK_SETUP_KEYS` to false in your external adapter
-implementation.
-
-note that when checking is enabled, all top level keys will be
-automatically checked by the sdk, no extra annotations needed. for
-full checking of nested values in the config,
-`#[serde(deny_unknown_fields)]` must be set on each struct.
-
-here's an example that can be used as a starting point for a new (checked) external adapter:
-
-```rust
-use alembic_adapter_sdk::{ExternalAdapter, ExternalObject};
-use alembic_adapter_sdk::alembic_external_main;
-
-struct MyAdapter;
-
-#[derive(serde::Deserialize)]
-struct MyConfig {
-    #[serde(default)]
-    my_backend_variable_x: f64,
-}
-
-impl ExternalAdapter for MyAdapter {
-    type Error = anyhow::Error;
-    type Config = MyConfig;
-
-    fn setup(&mut self, _configuration: MyConfig) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    fn read(
-        &mut self,
-        schema: &alembic_core::Schema,
-        types: &[alembic_core::TypeName],
-        state: &alembic_adapter_sdk::StateData,
-    ) -> anyhow::Result<Vec<ExternalObject>> {
-        let _ = (schema, types, state);
-        Ok(Vec::new())
-    }
-
-    fn write(
-        &mut self,
-        _schema: &alembic_core::Schema,
-        _ops: &[alembic_adapter_sdk::Op],
-        _state: &alembic_adapter_sdk::StateData,
-    ) -> anyhow::Result<alembic_adapter_sdk::ApplyReport> {
-        Ok(alembic_adapter_sdk::ApplyReport::default())
-    }
-}
-
-alembic_external_main!(MyAdapter);
-```
-
-for more control, call `run_external_adapter()` directly and build custom
-`ExternalResponse` values.
-
-### journaled writes
-
-to resume a partial apply, report `journal` from `capabilities` and override
-`write_journaled`. the sdk calls it when the write request has a
-[`journal`](#write), and `write` when it has none. the default `write_journaled`
-returns `None`, and the sdk then refuses the write without applying anything.
-
-run the ops through `apply_non_delete_with_requested_journal`, the retry loop the
-built-in adapters use, with a `RetryApplyDriver` that applies one op. it takes an
-optional journal, so `write` can run the same code with `None`. it is async, and a
-postgres journal needs a tokio runtime and the sdk's `postgres` feature:
-
-```rust
-impl ExternalAdapter for MyAdapter {
-    // setup, read, ...
-
-    fn write(
-        &mut self,
-        _schema: &alembic_core::Schema,
-        ops: &[Op],
-        _state: &StateData,
-    ) -> anyhow::Result<ApplyReport> {
-        self.apply(ops, None)
-    }
-
-    fn write_journaled(
-        &mut self,
-        _schema: &alembic_core::Schema,
-        ops: &[Op],
-        _state: &StateData,
-        journal: &JournalSpec,
-    ) -> Option<anyhow::Result<ApplyReport>> {
-        Some(self.apply(ops, Some(journal)))
-    }
-
-    fn capabilities(&mut self) -> ExternalCapabilities {
-        ExternalCapabilities { journal: true, ..Default::default() }
-    }
-}
-
-impl MyAdapter {
-    fn apply(&mut self, ops: &[Op], journal: Option<&JournalSpec>) -> anyhow::Result<ApplyReport> {
-        let (creates_updates, deletes): (Vec<Op>, Vec<Op>) = ops
-            .iter()
-            .cloned()
-            .partition(|op| !matches!(op, Op::Delete { .. }));
-        tokio::runtime::Runtime::new()?.block_on(async {
-            let (result, previously_applied_count, journal) =
-                apply_non_delete_with_requested_journal(journal, &creates_updates, &mut self.driver)
-                    .await?;
-            let mut applied = result.applied;
-            // deletes are not journaled: apply them after, and before `finish`
-            for op in &deletes {
-                self.delete(op)?; // your backend's delete
-                applied.push(AppliedOp {
-                    uid: op.uid(),
-                    type_name: op.type_name().clone(),
-                    backend_id: None,
-                    adopted: false,
-                });
-            }
-            journal.finish().await?;
-            Ok(ApplyReport {
-                applied,
-                resumed: result.resumed,
-                previously_applied_count,
-                ..ApplyReport::default()
-            })
-        })
-    }
-}
-```
-
-### errors
-
-`type Error` is whatever the adapter's methods fail with, and any `Display` type
-works. a failed call becomes a response with `"ok": false` and the error's text,
-formatted with `{:#}`, as `error`; nothing else about the error reaches alembic.
-
-- `anyhow::Error` renders its whole context chain
-  (`reading inventory: connecting to backend: connection refused`)
-- an enum of your own, e.g. with `thiserror`, suits an adapter that matches on
-  its failures before returning them
-- `String` is enough for a small adapter:
-
-```rust
-impl ExternalAdapter for MyAdapter {
-    type Error = String;
-    type Config = MyConfig;
-
-    fn setup(&mut self, configuration: MyConfig) -> Result<(), String> {
-        if configuration.my_backend_variable_x < 0.0 {
-            return Err("`x` can't be negative".into());
-        }
-        Ok(())
-    }
-
-    // read, write, ...
-}
-```
 
 ### read
 
@@ -216,7 +58,7 @@ request:
   "method": "read",
   "schema": { "types": { /* alembic schema */ } },
   "types": ["dcim.site", "dcim.device"],
-  "state": { "mappings": { /* uid -> backend id */ } }
+  "state": { "mappings": { "dcim.site": { /* uid -> backend id */ } } }
 }
 ```
 
@@ -237,11 +79,17 @@ response:
 ```
 
 `attrs` and `backend_id` are optional, the way `ensure_schema` below states for
-its report: a key-only object answers with `type_name` and `key` alone.
+its report: a key-only object answers with `type_name` and `key` alone. a backend id
+is a string or an unsigned integer. leave it out only when the backend has none: such
+an object matches by key alone, is never bound or deleted, and its updates arrive
+without one.
 
 a ref-typed field, in `key` as much as in `attrs`, names the target's uid rather
 than the backend's own id; `crates/alembic-cli/examples/ref_chain_adapter.rs`
-resolves a chain of them against the state the request carries.
+resolves a chain of them against the state the request carries. for a target `state`
+does not bind, answer the uid its key derives: a uuid v5 in the namespace
+`45931a5f-6c2b-496a-9b6f-8f777d4f3a1c` over `<type>:<key>`, the key as compact json
+with sorted fields (`alembic_core::uid_v5` and `key_string`).
 
 ### write
 
@@ -254,7 +102,7 @@ request:
   "method": "write",
   "schema": { "types": { /* alembic schema */ } },
   "ops": [ /* plan ops */ ],
-  "state": { "mappings": { /* uid -> backend id */ } }
+  "state": { "mappings": { "dcim.site": { /* uid -> backend id */ } } }
 }
 ```
 
@@ -278,16 +126,25 @@ response:
 each op is a plan op, in the shapes `docs/plan.md` gives for create, update and
 delete; `fixtures/external_protocol/` has a write of each. an update carries the
 whole `desired` object, and a delete its `key` and the `refs` that must outlive it.
+`desired.attrs` holds only the fields the inventory declares: write those, `null`
+clearing one, and leave the object's other fields alone. a re-run sends deletes
+again, so an object already gone counts as deleted.
 
 an update without a `backend_id` targets an object a create earlier in the same
 `ops` made: the plan breaks a reference cycle that way (`docs/engine.md`, apply
-ordering), so resolve its id the way a later create resolves a ref to it.
+ordering), so resolve its id the way a later create resolves a ref to it. where
+`read` answers objects without an id, their updates have none either.
 
-the result holds `applied`, one entry per op applied, with its backend id where
-there is one (a delete may leave it out); `resumed` and `previously_applied_count`
-for a journaled write; and `provision`, both below. every key is optional, so a
-write that applied nothing answers `{}`. apply sends the method on every run, including a converged one whose
-plan carries no ops.
+the result holds `applied`, one entry per op applied; `resumed` and
+`previously_applied_count` for a journaled write; and `provision`, both below. every
+key is optional, so a write that applied nothing answers `{}`. apply sends the method
+on every run, including a converged one whose plan carries no ops.
+
+an `applied` entry with a `backend_id` binds the uid to it, and one without unbinds
+the uid. so answer the id for every create and update, and leave it out for a delete.
+a create that found an object with its key and took that one instead adds
+`"adopted": true`: apply reports it, and refuses it under a `--no-adopt` plan
+(`docs/identity.md`).
 
 every `applied` and `resumed` entry names an op of the request by its `uid` and
 `type_name`. the host refuses a result naming any other, and binds nothing from
@@ -329,6 +186,8 @@ does not report `journal` gets no journal key, and applies every op on every run
 
 ### ensure_schema
 
+`apply --provision` calls this before `write`.
+
 request:
 
 ```json
@@ -360,29 +219,33 @@ response:
 }
 ```
 
-every key of the report is optional and defaults to an empty list, so an adapter
-that only ever creates can send the `created_*` keys alone. each of them is
-counted back to the operator on a provisioning run (`provision: 1 object types
-created, 1 object fields deleted`), and the `updated_*`, `deprecated_*` and
-`deleted_*` entries are named under that line, one per entry, since they write to
-backend state the run did not create. the `deleted_*` lists are also read by the
-host: see the gate under `preview_schema`. `created_tags` may also be answered from
-`write` instead, when the tags come from the ops rather than the schema.
+every key of the report is optional and defaults to an empty list, so an adapter that
+only ever creates can send the `created_*` keys alone. each of them is counted back to
+the operator on a provisioning run
+(`provision: 1 object types created, 1 object fields deleted`), and every entry is
+named under that line. the `deleted_*` lists are also read by the host: see the gate
+under `preview_schema`. `created_tags` may also be answered from `write` instead, when
+the tags come from the ops rather than the schema.
 
-answer the method even when you provision nothing, with an empty report, unless
-you declare the `observer` role: apply propagates the error otherwise, and leaving
-it to the unknown-method branch fails the built-in `protocol/ensure-schema-empty`
-check.
+answer the method even when you provision nothing, with an empty report, unless you
+declare the `observer` role: `apply --provision` fails with the error otherwise, and
+leaving it to the unknown-method branch fails the built-in
+`protocol/ensure-schema-empty` check.
 
 ### preview_schema
 
-the host calls this at plan time to show what `ensure_schema` would provision,
-without writing anything. return the same `ProvisionReport` shape `ensure_schema`
-would (an empty report when there is nothing to provision), or a `null` result if
-the adapter cannot preview, which plain `plan` reports as `schema preview:
-unavailable for this backend` and the provisioning paths refuse outright. answer it
-either way, unless you declare the `observer` role: leaving it to the unknown-method
-branch fails the built-in `protocol/preview-schema-empty` check.
+the host calls this at plan time to show what `ensure_schema` would provision, without
+writing anything, and again on every `apply`. return the same `ProvisionReport` shape
+`ensure_schema` would (an empty report when there is nothing to provision), or a
+`null` result if the adapter cannot preview, which plain `plan` reports as
+`schema preview: unavailable for this backend`. answer it either way, unless you
+declare the `observer` role: leaving it to the unknown-method branch fails the
+built-in `protocol/preview-schema-empty` check.
+
+a plain `apply` refuses when the report lists anything (`plan needs schema
+provisioning; re-run with --provision:`), when it is `null`, and when the call fails.
+so list only what is still missing: an adapter that always lists its types can only
+be applied to with `--provision`.
 
 this report is also the destructive-provisioning gate. before `apply --provision`
 calls `ensure_schema`, the host previews and refuses the run with
@@ -396,10 +259,10 @@ operator is shown.
 a `null` result refuses the run rather than skipping the gate: `apply --provision`
 stops with `this backend cannot preview schema`, since a delete nobody can see
 is the case the gate is for. so `null` is a capability statement, not a default to
-fall through: an adapter that provisions anything must answer a report, and an
-operator who wants the run without one passes `--allow-delete`. the rust sdk's default
-answers the empty report; check what your sdk's default answers, since one that
-answers `null` refuses every provisioning run.
+fall through: an adapter that provisions anything must answer a report, one that
+provisions nothing answers the empty one, and past a `null` only `apply --provision
+--allow-delete` runs. the rust sdk's default answers the empty report; check what your
+sdk's default answers.
 
 request:
 
@@ -454,7 +317,9 @@ the whole answer and treats the adapter as `adapter`.
 an adapter that does not answer capabilities (the unknown-method error, or any
 other probe failure) defaults to `adapter` without a journal, so existing adapters
 keep working unchanged. the rust sdk answers it automatically: the trait's default
-reports `adapter`, and an adapter that implements one side overrides it in one method:
+reports `adapter`, and an adapter that implements one side overrides it in one method.
+the sdk runs `setup` first, and a `setup` that fails there fails the probe, so do not
+connect to the backend in it:
 
 ```rust
 fn capabilities(&mut self) -> ExternalCapabilities {
@@ -494,6 +359,187 @@ failure through the envelope, not the exit code:
 }
 ```
 
+## rust sdk
+
+the `alembic-adapter-sdk` crate ships a small helper module for external
+adapters that removes request/response boilerplate and guarantees well-formed
+responses.
+
+for your own custom configuration struct to work, the associated type `Config` must be
+set to it. note that this struct must be a plain struct and cannot use
+`#[serde(flatten)]` (which will make introspection on its struct fields fail). to turn
+off checking of the `Config` struct and use a manual `serde_json::Value` instead, set
+the trait const bool `CHECK_SETUP_KEYS` to false in your external adapter
+implementation.
+
+note that when checking is enabled, all top level keys will be automatically checked
+by the sdk, no extra annotations needed. for full checking of nested values in the
+config, `#[serde(deny_unknown_fields)]` must be set on each struct.
+
+here's an example that can be used as a starting point for a new (checked) external
+adapter:
+
+```rust
+use alembic_adapter_sdk::{ExternalAdapter, ExternalObject};
+use alembic_adapter_sdk::alembic_external_main;
+
+struct MyAdapter;
+
+#[derive(serde::Deserialize)]
+struct MyConfig {
+    #[serde(default)]
+    my_backend_variable_x: f64,
+}
+
+impl ExternalAdapter for MyAdapter {
+    type Error = anyhow::Error;
+    type Config = MyConfig;
+
+    fn setup(&mut self, _configuration: MyConfig) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn read(
+        &mut self,
+        schema: &alembic_core::Schema,
+        types: &[alembic_core::TypeName],
+        state: &alembic_adapter_sdk::StateData,
+    ) -> anyhow::Result<Vec<ExternalObject>> {
+        let _ = (schema, types, state);
+        Ok(Vec::new())
+    }
+
+    fn write(
+        &mut self,
+        _schema: &alembic_core::Schema,
+        _ops: &[alembic_adapter_sdk::Op],
+        _state: &alembic_adapter_sdk::StateData,
+    ) -> anyhow::Result<alembic_adapter_sdk::ApplyReport> {
+        Ok(alembic_adapter_sdk::ApplyReport::default())
+    }
+}
+
+alembic_external_main!(MyAdapter);
+```
+
+it needs `alembic-core`, `serde` (with `derive`) and `anyhow` beside the sdk. to use
+streams other than stdin and stdout, call `external::run_external_adapter(adapter,
+(reader, writer))` instead of the macro.
+
+### journaled writes
+
+to resume a partial apply, report `journal` from `capabilities` and override
+`write_journaled`. the sdk calls it when the write request has a
+[`journal`](#write), and `write` when it has none. the default `write_journaled`
+returns `None`, and the sdk then refuses the write without applying anything.
+
+run the ops through `apply_non_delete_with_requested_journal`, the retry loop the
+built-in adapters use, with a `RetryApplyDriver` that applies one op. it takes an
+optional journal, so `write` can run the same code with `None`. it is async, and a
+postgres journal needs a tokio runtime and the sdk's `postgres` feature. a driver
+that resolves refs overrides `resume` too, to learn the ids of the ops an earlier run
+applied, and has `is_retryable` accept `is_missing_ref_error`:
+
+```rust
+use alembic_adapter_sdk::apply_retry::apply_non_delete_with_requested_journal;
+use alembic_adapter_sdk::journal::JournalSpec;
+use alembic_adapter_sdk::{
+    AppliedOp, ApplyReport, ExternalAdapter, ExternalCapabilities, Op, StateData,
+};
+
+impl ExternalAdapter for MyAdapter {
+    // setup, read, ...
+
+    fn write(
+        &mut self,
+        _schema: &alembic_core::Schema,
+        ops: &[Op],
+        _state: &StateData,
+    ) -> anyhow::Result<ApplyReport> {
+        self.apply(ops, None)
+    }
+
+    fn write_journaled(
+        &mut self,
+        _schema: &alembic_core::Schema,
+        ops: &[Op],
+        _state: &StateData,
+        journal: &JournalSpec,
+    ) -> Option<anyhow::Result<ApplyReport>> {
+        Some(self.apply(ops, Some(journal)))
+    }
+
+    fn capabilities(&mut self) -> ExternalCapabilities {
+        ExternalCapabilities { journal: true, ..Default::default() }
+    }
+}
+
+impl MyAdapter {
+    fn apply(&mut self, ops: &[Op], journal: Option<&JournalSpec>) -> anyhow::Result<ApplyReport> {
+        let (creates_updates, deletes): (Vec<Op>, Vec<Op>) = ops
+            .iter()
+            .cloned()
+            .partition(|op| !matches!(op, Op::Delete { .. }));
+        tokio::runtime::Runtime::new()?.block_on(async {
+            let (result, previously_applied_count, journal) =
+                apply_non_delete_with_requested_journal(journal, &creates_updates, &mut self.driver)
+                    .await?;
+            // refs that never resolved: failing here keeps the journal for a re-run
+            if !result.pending.is_empty() {
+                anyhow::bail!("unresolved references in {} ops", result.pending.len());
+            }
+            let mut applied = result.applied;
+            // deletes are not journaled: apply them after, and before `finish`
+            for op in &deletes {
+                self.delete(op)?; // your backend's delete
+                applied.push(AppliedOp {
+                    uid: op.uid(),
+                    type_name: op.type_name().clone(),
+                    backend_id: None,
+                    adopted: false,
+                });
+            }
+            journal.finish().await?;
+            Ok(ApplyReport {
+                applied,
+                resumed: result.resumed,
+                previously_applied_count,
+                ..ApplyReport::default()
+            })
+        })
+    }
+}
+```
+
+### error type
+
+`type Error` is whatever the adapter's methods fail with, and any `Display` type
+works. a failed call becomes a response with `"ok": false` and the error's text,
+formatted with `{:#}`, as `error`, behind `invalid setup: ` when `setup` failed;
+nothing else about the error reaches alembic.
+
+- `anyhow::Error` renders its whole context chain
+  (`reading inventory: connecting to backend: connection refused`)
+- an enum of your own, e.g. with `thiserror`, suits an adapter that matches on
+  its failures before returning them
+- `String` is enough for a small adapter:
+
+```rust
+impl ExternalAdapter for MyAdapter {
+    type Error = String;
+    type Config = MyConfig;
+
+    fn setup(&mut self, configuration: MyConfig) -> Result<(), String> {
+        if configuration.my_backend_variable_x < 0.0 {
+            return Err("`x` can't be negative".into());
+        }
+        Ok(())
+    }
+
+    // read, write, ...
+}
+```
+
 ## value-space contract
 
 the protocol above is the shape of the conversation; this is the contract on the
@@ -522,8 +568,9 @@ adapter learns before its first user does.
 ## conformance testing
 
 `alembic-adapter-test` is a standalone runner that checks an adapter executable
-against this protocol. it ships alongside alembic, so adapter authors do not need
-a rust toolchain. point it at the adapter, whose arguments follow `--`:
+against this protocol. each release attaches it as an archive of its own,
+`alembic-adapter-test-v<version>-<target>.tar.gz`, so adapter authors do not need a
+rust toolchain. point it at the adapter, whose arguments follow `--`:
 
 ```console
 alembic-adapter-test -- ./alembic-adapter-mybackend --verbose
@@ -609,25 +656,25 @@ an expectation:
 }
 ```
 
-`expect` takes `ok` plus `result` or `error`, both optional. `result` omitted, the
-runner only checks the payload shape; present, it compares the returned json
-structurally. a read case's result is additionally held to what `plan` takes, by
-the check `plan` runs on every read: two objects of one type with one backend id,
-or a backend id in a ref field, fail the case with the error `plan` would stop on.
-each object is also held to the request's schema on its own: one with an empty
-type or key fails, and so does one of a declared type whose key does not hold
-exactly the type's key fields, that leaves out a required attr, or that holds a
-value outside the value-space contract above. both apply even when
-`expect.result` is omitted. what `plan` treats as data passes: objects sharing a
-key, a ref to an object the read did not return or to one of another type, attrs
-the schema does not declare, and objects of types it does not declare. `error`
-pins the exact message an `ok: false` case must come back with.
-a key that is none of those three is a parse error naming it, and so is a
-stray key beside `name`/`request`/`expect`: `result` and `error` are the assertions, so
-a typo in one would drop it and report the case as passing. the runner exits `0` when
-every check passes, `1` when a check fails, and `2` on a usage or fixtures error,
-including a `--cases` directory with no `.json` files directly in it, or one whose
-subdirectories hold cases it would not load, so it drops straight into ci:
+`expect` takes `ok` plus `result` or `error`, both optional. `result` omitted or
+`null`, the runner only checks the payload shape; present, it compares the returned
+json structurally. a read case's result is additionally held to what `plan` takes, by
+the check `plan` runs on every read: two objects of one type with one backend id, or a
+backend id in a ref field, fail the case with the error `plan` would stop on. each
+object is also held to the request's schema on its own: one with an empty type or key
+fails, and so does one of a declared type whose key does not hold exactly the type's
+key fields, that leaves out a required attr, or that holds a value outside the
+value-space contract above. both apply even when `expect.result` is omitted. what
+`plan` treats as data passes: objects sharing a key, a ref to an object the read did
+not return or to one of another type, attrs the schema does not declare, and objects
+of types it does not declare. `error` pins the exact message an `ok: false` case must
+come back with. a key that is none of those three is a parse error naming it, and so
+is a stray key beside `name`/`request`/`expect`: `result` and `error` are the
+assertions, so a typo in one would drop it and report the case as passing. the runner
+exits `0` when every check passes, `1` when a check fails, and `2` on a usage or
+fixtures error, including a `--cases` directory with no `.json` files directly in it,
+or one whose subdirectories hold cases it would not load, so it drops straight into
+ci:
 
 ```console
 alembic-adapter-test --cases tests/alembic -- ./alembic-adapter-mybackend
@@ -637,7 +684,8 @@ alembic-adapter-test --cases tests/alembic -- ./alembic-adapter-mybackend
 - run: alembic-adapter-test --cases tests/alembic -- ./alembic-adapter-mybackend
 ```
 
-a worked python adapter and its cases live in
-`crates/alembic-adapter-test/examples/`. the canonical request/response pairs in
-`fixtures/external_protocol/` document the same protocol as plain json for sdks
-in other languages.
+a worked python adapter and its cases live in `crates/alembic-adapter-test/examples/`.
+it keeps no state, so its preview always lists every type and alembic applies to it
+only with `--provision`. the canonical request/response pairs in
+`fixtures/external_protocol/` document the same protocol as plain json for sdks in
+other languages.

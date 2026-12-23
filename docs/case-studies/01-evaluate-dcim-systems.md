@@ -97,7 +97,7 @@ objects:
     uid: {v5: {type: dcim.locationtype, stable: site}}
   - type: ipam.prefix
     key: {prefix: "10.0.0.0/24"}
-    attrs: {prefix: "10.0.0.0/24", status: {uid: {type: extras.status, stable: Active}}}
+    attrs: {prefix: "10.0.0.0/24", status: {v5: {type: extras.status, stable: Active}}}
     uid: {v5: {type: ipam.prefix, stable: "10.0.0.0/24"}}
 rules:
   - name: sites-to-locations

@@ -1,5 +1,5 @@
 {
-  "description": "preview_schema answers with a null result when the adapter cannot preview; the host reads it as \"no report\", not as a failure",
+  "description": "preview_schema answers with a null result when the adapter cannot preview; `plan` reports the preview as unavailable, and `apply` refuses the run",
   "request": {
     "version": 1,
     "setup": {},
