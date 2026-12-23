@@ -618,8 +618,9 @@ mod tests {
         let server = MockServer::start();
         let dir = tempdir().unwrap();
         mock_content_types(&server);
+        // any method: without a ref to check, its OPTIONS is not read either.
         let sites = server.mock(|when, then| {
-            when.method(GET).path("/api/dcim/sites/");
+            when.path("/api/dcim/sites/");
             then.status(200).json_body(page(json!([])));
         });
 
@@ -673,7 +674,7 @@ mod tests {
             .unwrap_err();
 
         assert!(
-            format!("{err:#}").contains("dcim.site has no field region"),
+            format!("{err:#}").contains("dcim.site has no field region: nautobot "),
             "{err:#}"
         );
         sites.assert_calls(0);

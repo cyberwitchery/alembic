@@ -1971,19 +1971,29 @@ mod tests {
     async fn check_declared_refs_refuses_a_ref_another_types_custom_field_holds() {
         let server = httpmock::MockServer::start();
         mock_custom_fields(&server, &[("parent", "dcim.location")]);
+        mock_options(&server, "/api/dcim/locations/", &["name"]);
         mock_options(&server, "/api/dcim/location-types/", &["name"]);
 
         let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
+        let (location_info, location_schema) =
+            ref_declaring("dcim.location", "dcim/locations/", "parent");
         let (info, type_schema) =
             ref_declaring("dcim.locationtype", "dcim/location-types/", "parent");
         let err = check_declared_refs(
             &adapter,
-            &[(TypeName::new("dcim.locationtype"), info, &type_schema)],
+            &[
+                (
+                    TypeName::new("dcim.location"),
+                    location_info,
+                    &location_schema,
+                ),
+                (TypeName::new("dcim.locationtype"), info, &type_schema),
+            ],
         )
         .await
         .unwrap_err();
         assert!(
-            format!("{err:#}").contains("has no field parent"),
+            format!("{err:#}").contains("dcim.locationtype has no field parent"),
             "{err:#}"
         );
     }

@@ -461,6 +461,63 @@ mod tests {
         json!({ "type": "enum", "values": values })
     }
 
+    fn names(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn a_type_has_the_fields_its_key_its_endpoint_and_a_sample_name() {
+        let slug = Some(names(&["slug"]));
+        let sample = Some(json!({ "id": 1 }));
+        for (accepted, sample, expected, known) in [
+            (&slug, &sample, &["id", "name", "slug"][..], true),
+            (&slug, &None, &["name", "slug"], true),
+            (&None, &sample, &["id", "name"], true),
+            // the key alone does not tell whether another field is the backend's.
+            (&None, &None, &["name"], false),
+            (&None, &Some(json!("fra1")), &["name"], false),
+        ] {
+            let native = NativeFields::new(&names(&["name"]), accepted.clone(), sample.clone());
+            assert_eq!(native.names, names(expected));
+            assert_eq!(native.known, known);
+        }
+    }
+
+    #[test]
+    fn an_options_answer_lists_the_fields_a_create_accepts() {
+        let options =
+            json!({ "name": "Site List", "actions": { "POST": { "name": {}, "up": {} } } });
+        assert_eq!(accepted_fields(&options), Some(names(&["name", "up"])));
+        // a token that cannot create gets an answer without them.
+        assert_eq!(accepted_fields(&json!({ "name": "Site List" })), None);
+    }
+
+    #[test]
+    fn a_declared_ref_is_refused_unless_a_field_or_a_custom_field_holds_it() -> Result<()> {
+        let refs = declared_refs(&serde_json::from_value(json!({
+            "name": { "type": "string" },
+            "up": { "type": "ref", "target": "dcim.site" },
+            "ups": { "type": "list_ref", "target": "dcim.site" },
+        }))?);
+        assert_eq!(refs, names(&["up", "ups"]), "a plain field is no ref");
+
+        let check = |accepted: &[&str], custom: Option<&[&str]>| {
+            let custom = custom.map(names);
+            let site = TypeName::new("dcim.site");
+            refuse_dropped_refs("netbox", &site, &refs, &names(accepted), custom.as_ref())
+        };
+        check(&["name", "up", "ups"], None)?;
+        check(&["name", "up"], Some(&["ups"]))?;
+        for (accepted, custom, message) in [
+            (&["id", "name"][..], None, "dcim.site has no field up, ups: netbox would drop it on write. its fields are id, name"),
+            (&["name", "up"], Some(&["tier"][..]), "dcim.site has no field ups: netbox would drop it on write. its fields are name, up"),
+        ] {
+            let err = check(accepted, custom).expect_err(message);
+            assert_eq!(err.to_string(), message);
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_create_payload_carries_what_is_declared_and_nothing_else() -> Result<()> {
         let bare = json!({
