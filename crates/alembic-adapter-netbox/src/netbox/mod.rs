@@ -3983,6 +3983,19 @@ mod tests {
         set_patch.assert_calls(0);
     }
 
+    // netbox takes a custom field only on a type that lists the feature.
+    #[tokio::test]
+    async fn a_type_without_the_custom_fields_feature_gets_none() {
+        let server = MockServer::start();
+        mock_prefix_backend_with_features(&server, json!([]), &["tags"]);
+        mock_prefix_options(&server, &["prefix", "description"]);
+        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
+
+        let schema = schema_declaring_tier(&[("ipam.prefix", json!({ "type": "string" }))]);
+        let preview = adapter.preview_schema(&schema).await.unwrap().unwrap();
+        assert!(preview.is_empty());
+    }
+
     // preview makes ensure's decisions, a new set and an added choice alike,
     // and writes nothing.
     #[tokio::test]
