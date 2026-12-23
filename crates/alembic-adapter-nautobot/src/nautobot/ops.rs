@@ -2,8 +2,8 @@ use super::mapping::{build_tag_inputs, custom_field_type_for_schema, tags_from_v
 use super::registry::ObjectTypeRegistry;
 use super::NautobotAdapter;
 use alembic_adapter_netbox_common::custom_fields::{
-    declared_choices, CustomFieldBackend, CustomFieldPlanner, NativeFields, NewCustomField,
-    PlannedFieldUpdate,
+    declared_choices, declared_refs, refuse_dropped_refs, CustomFieldBackend, CustomFieldPlanner,
+    NativeFields, NewCustomField, PlannedFieldUpdate,
 };
 use alembic_adapter_netbox_common::{applied_op, known_id};
 use alembic_adapter_sdk::apply_retry::{is_missing_ref_error, RetryApplyDriver};
@@ -1125,15 +1125,10 @@ async fn native_fields_for_type(
     info: &super::registry::ObjectTypeInfo,
     type_schema: &TypeSchema,
 ) -> Result<NativeFields> {
-    let mut native: BTreeSet<String> = type_schema.key.keys().cloned().collect();
-
     // what a create accepts, from the endpoint's own metadata: this holds on
     // an endpoint with no objects yet, where a sample below has nothing to show.
-    let options = adapter.client.create_accepts(&info.endpoint).await;
-    let answered_options = options.is_some();
-    if let Some(fields) = options {
-        native.extend(fields);
-    } else {
+    let accepted = adapter.client.create_accepts(&info.endpoint).await;
+    if accepted.is_none() {
         // an older server or a proxy can refuse OPTIONS; the sample still counts.
         tracing::debug!(endpoint = %info.endpoint, "no OPTIONS metadata");
     }
@@ -1143,50 +1138,25 @@ async fn native_fields_for_type(
         .list(Some(QueryBuilder::default().limit(1)))
         .await?;
     let sample = page.results.into_iter().next();
-    let answered_sample = matches!(sample, Some(Value::Object(_)));
-    if let Some(Value::Object(map)) = sample {
-        native.extend(map.into_iter().map(|(key, _)| key));
-    }
-
-    Ok(NativeFields {
-        names: native,
-        known: answered_options || answered_sample,
-    })
+    Ok(NativeFields::new(type_schema.key.keys(), accepted, sample))
 }
 
-/// fail on a declared ref a type has neither as a field nor as a custom field:
-/// nautobot ignores unknown keys on write, so it would be dropped and diff
-/// forever. each endpoint's OPTIONS is read concurrently, and the custom fields
-/// once, only when some ref is missing from its endpoint. without OPTIONS
-/// metadata a type's fields are unknown and nothing is judged. plain fields are
-/// not checked here: `ensure_schema` provisions a missing one as a custom field
-/// on a type that takes them.
+/// fail on a declared ref nautobot would drop on write. each endpoint's OPTIONS
+/// is read concurrently, and the custom fields once, only when some ref is
+/// missing from its endpoint. without OPTIONS metadata a type's fields are
+/// unknown and nothing is judged.
 async fn check_declared_refs(
     adapter: &NautobotAdapter,
     types: &[(TypeName, super::registry::ObjectTypeInfo, &TypeSchema)],
 ) -> Result<()> {
     let unaccepted = futures::future::join_all(types.iter().map(
         |(type_name, info, type_schema)| async move {
-            let declared_refs: Vec<&String> = type_schema
-                .fields
-                .iter()
-                .filter(|(_, field)| {
-                    matches!(
-                        field.r#type,
-                        FieldType::Ref { .. } | FieldType::ListRef { .. }
-                    )
-                })
-                .map(|(name, _)| name)
-                .collect();
-            if declared_refs.is_empty() {
+            let refs = declared_refs(&type_schema.fields);
+            if refs.is_empty() {
                 return None;
             }
-            let fields = adapter.client.create_accepts(&info.endpoint).await?;
-            let unknown: Vec<&String> = declared_refs
-                .into_iter()
-                .filter(|name| !fields.contains(*name))
-                .collect();
-            (!unknown.is_empty()).then_some((type_name, unknown, fields))
+            let accepted = adapter.client.create_accepts(&info.endpoint).await?;
+            (!refs.is_subset(&accepted)).then_some((type_name, refs, accepted))
         },
     ))
     .await;
@@ -1196,25 +1166,9 @@ async fn check_declared_refs(
     }
 
     let custom_fields = adapter.client.fetch_custom_fields().await?;
-    for (type_name, unknown, fields) in unaccepted {
+    for (type_name, refs, accepted) in unaccepted {
         let custom = custom_fields.get(type_name.as_str());
-        let missing: Vec<&str> = unknown
-            .into_iter()
-            .filter(|name| !custom.is_some_and(|custom| custom.contains(*name)))
-            .map(String::as_str)
-            .collect();
-        if missing.is_empty() {
-            continue;
-        }
-        return Err(anyhow!(
-            "{type_name} has no field {}: nautobot would drop it on write. its fields are {}",
-            missing.join(", "),
-            fields
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+        refuse_dropped_refs("nautobot", type_name, &refs, &accepted, custom)?;
     }
     Ok(())
 }

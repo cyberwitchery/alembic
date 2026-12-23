@@ -1,4 +1,5 @@
-//! which declared custom fields a provision creates, and which it converges.
+//! which declared fields a type has on the backend, which custom fields a provision creates,
+//! and which it converges.
 
 use crate::mapping::{
     custom_field_update_payload, describe_custom_field_update, merge_shared_field_properties,
@@ -80,6 +81,75 @@ pub struct NativeFields {
     pub known: bool,
 }
 
+impl NativeFields {
+    /// the names in a type's `key`, those its endpoint `accepted` and those of a `sample`
+    /// object, each as far as the backend answered.
+    pub fn new<'a>(
+        key: impl IntoIterator<Item = &'a String>,
+        accepted: Option<BTreeSet<String>>,
+        sample: Option<Value>,
+    ) -> Self {
+        let mut names: BTreeSet<String> = key.into_iter().cloned().collect();
+        let mut known = accepted.is_some();
+        names.extend(accepted.into_iter().flatten());
+        if let Some(Value::Object(sample)) = sample {
+            known = true;
+            names.extend(sample.into_iter().map(|(name, _)| name));
+        }
+        Self { names, known }
+    }
+}
+
+/// the fields a create accepts, from an endpoint's answer to OPTIONS. `None` when the answer
+/// does not list them.
+pub fn accepted_fields(options: &Value) -> Option<BTreeSet<String>> {
+    let post = options.pointer("/actions/POST")?.as_object()?;
+    Some(post.keys().cloned().collect())
+}
+
+/// the names of the refs among a type's declared `fields`.
+pub fn declared_refs(fields: &BTreeMap<String, FieldSchema>) -> BTreeSet<String> {
+    fields
+        .iter()
+        .filter(|(_, field)| is_ref(field))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// refuse the declared `refs` that a type has neither among the fields its endpoint `accepted`
+/// nor among its `custom` fields: the backend ignores unknown keys on write, so they would be
+/// dropped and diff forever. a plain field is not refused, since a missing one is provisioned
+/// as a custom field.
+pub fn refuse_dropped_refs(
+    backend: &str,
+    type_name: &TypeName,
+    refs: &BTreeSet<String>,
+    accepted: &BTreeSet<String>,
+    custom: Option<&BTreeSet<String>>,
+) -> Result<()> {
+    let dropped: Vec<&str> = refs
+        .difference(accepted)
+        .filter(|name| !custom.is_some_and(|custom| custom.contains(*name)))
+        .map(String::as_str)
+        .collect();
+    if dropped.is_empty() {
+        return Ok(());
+    }
+    let accepted: Vec<&str> = accepted.iter().map(String::as_str).collect();
+    Err(anyhow!(
+        "{type_name} has no field {}: {backend} would drop it on write. its fields are {}",
+        dropped.join(", "),
+        accepted.join(", ")
+    ))
+}
+
+fn is_ref(field_schema: &FieldSchema) -> bool {
+    matches!(
+        field_schema.r#type,
+        FieldType::Ref { .. } | FieldType::ListRef { .. }
+    )
+}
+
 /// a declared custom field the backend lacks.
 pub struct NewCustomField<'a> {
     pub type_name: TypeName,
@@ -145,10 +215,7 @@ impl<'a, Id: Clone + Display + Ord> CustomFieldPlanner<'a, Id> {
         let mut missing = Vec::new();
         let mut unjudged = Vec::new();
         for (field_name, field_schema) in fields {
-            if matches!(
-                field_schema.r#type,
-                FieldType::Ref { .. } | FieldType::ListRef { .. }
-            ) {
+            if is_ref(field_schema) {
                 continue;
             }
             // a model column of the same name is the backend's, not ours.
