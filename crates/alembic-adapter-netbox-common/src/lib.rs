@@ -1,0 +1,8 @@
+//! support shared by the netbox and nautobot adapters.
+
+mod endpoint;
+pub mod mapping;
+mod tags;
+
+pub use endpoint::normalize_endpoint;
+pub use tags::collect_tag_names;

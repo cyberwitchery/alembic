@@ -1,0 +1,1 @@
+- **breaking** `alembic-engine`: the `mapping` module, `normalize_endpoint` and `collect_tag_names` are gone; they are in the new crate `alembic-adapter-netbox-common` under the same names, except `mapping::slugify`, which is `alembic_engine::slugify` now (#551)

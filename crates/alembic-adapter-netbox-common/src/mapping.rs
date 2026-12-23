@@ -5,32 +5,6 @@ use anyhow::{anyhow, Result};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
-/// convert a human-readable label into a URL-safe slug.
-///
-/// lowercases all characters, replaces runs of non-alphanumeric characters
-/// with a single dash, and strips leading/trailing dashes.
-pub fn slugify(input: &str) -> String {
-    let mut out = String::new();
-    let mut last_dash = false;
-    for ch in input.chars() {
-        let lower = ch.to_ascii_lowercase();
-        if lower.is_ascii_alphanumeric() {
-            out.push(lower);
-            last_dash = false;
-        } else if !last_dash {
-            out.push('-');
-            last_dash = true;
-        }
-    }
-    while out.ends_with('-') {
-        out.pop();
-    }
-    while out.starts_with('-') {
-        out.remove(0);
-    }
-    out
-}
-
 /// map an Alembic field type to the backend custom-field type string. shared by
 /// netbox and nautobot, so it stays on the types both accept as plain fields;
 /// richer per-backend mappings (e.g. netbox object/longtext) live in the adapter.

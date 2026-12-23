@@ -9,6 +9,7 @@ alembic/
     alembic-adapter-sdk
     alembic-engine
     alembic-adapter-registry
+    alembic-adapter-netbox-common
     alembic-adapter-netbox
     alembic-adapter-nautobot
     alembic-adapter-infrahub

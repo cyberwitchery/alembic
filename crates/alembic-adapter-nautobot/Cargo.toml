@@ -13,6 +13,7 @@ readme = "../../README.md"
 alembic-core.workspace = true
 alembic-engine.workspace = true
 alembic-adapter-sdk.workspace = true
+alembic-adapter-netbox-common.workspace = true
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 nautobot = { workspace = true }

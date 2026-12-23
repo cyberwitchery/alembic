@@ -1,5 +1,5 @@
+use alembic_adapter_netbox_common::normalize_endpoint;
 use alembic_core::TypeName;
-use alembic_engine::normalize_endpoint;
 use anyhow::{anyhow, Result};
 use netbox::models::ObjectType;
 use std::collections::{BTreeMap, BTreeSet};

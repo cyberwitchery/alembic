@@ -4,6 +4,7 @@ members = [
     "crates/alembic-core",
     "crates/alembic-engine",
     "crates/alembic-adapter-registry",
+    "crates/alembic-adapter-netbox-common",
     "crates/alembic-adapter-netbox",
     "crates/alembic-adapter-nautobot",
     "crates/alembic-adapter-infrahub",
@@ -27,6 +28,7 @@ alembic-core = { version = "0.14.0", path = "crates/alembic-core" }
 alembic-adapter-sdk = { version = "0.14.0", path = "crates/alembic-adapter-sdk" }
 alembic-engine = { version = "0.14.0", path = "crates/alembic-engine" }
 alembic-adapter-registry = { version = "0.14.0", path = "crates/alembic-adapter-registry" }
+alembic-adapter-netbox-common = { version = "0.14.0", path = "crates/alembic-adapter-netbox-common" }
 alembic-adapter-netbox = { version = "0.14.0", path = "crates/alembic-adapter-netbox" }
 alembic-adapter-nautobot = { version = "0.14.0", path = "crates/alembic-adapter-nautobot" }
 alembic-adapter-infrahub = { version = "0.14.0", path = "crates/alembic-adapter-infrahub" }
