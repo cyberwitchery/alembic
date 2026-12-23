@@ -1,14 +1,18 @@
 use super::client::{
-    is_404_anyhow, parse_choice_set, ChoiceSet, CustomFieldDef, CustomObjectField, CustomObjectType,
+    is_404_anyhow, parse_choice_set, ChoiceSet, CustomObjectField, CustomObjectType,
 };
 use super::mapping::{
     build_tag_inputs, custom_field_type_for_schema, custom_field_update_payload,
-    describe_custom_field_update, merge_shared_field_properties, slugify, supports_feature,
-    tags_from_value, validation_regex_for_schema, ExistingCustomField,
+    describe_custom_field_update, slugify, supports_feature, tags_from_value,
+    validation_regex_for_schema,
 };
 use super::registry::ObjectTypeRegistry;
 use super::NetBoxAdapter;
 use alembic_adapter_netbox_common::collect_tag_names;
+use alembic_adapter_netbox_common::custom_fields::{
+    declared_choices, merge_shared_field_choices, CustomFieldBackend, CustomFieldDef,
+    CustomFieldPlanner, NativeFields, NewCustomField, PlannedFieldUpdate,
+};
 use alembic_adapter_sdk::apply_retry::{is_missing_ref_error, RetryApplyDriver};
 use alembic_adapter_sdk::{
     AdapterApplyError, AppliedOp, ApplyReport, BackendId, Op, ProvisionReport, StateMappings,
@@ -462,10 +466,11 @@ impl Emitter for NetBoxAdapter {
         // native custom fields on existing object types.
         for field in &plan.native_fields {
             let content_type = content_type_of(&registry, field.type_name.as_str());
-            let choice_set = field
-                .choice_set
-                .as_deref()
-                .and_then(|name| choice_set_ids.get(name).copied());
+            // a select references the set named after it.
+            let choice_set = match declared_choices(field.field_schema) {
+                [] => None,
+                _ => choice_set_ids.get(field.field_name).copied(),
+            };
             if self
                 .create_custom_field(
                     &field.type_name,
@@ -1113,7 +1118,7 @@ impl NetBoxAdapter {
         field_schema: &FieldSchema,
         choice_set: Option<u64>,
     ) -> Result<bool> {
-        let mut payload = custom_field_payload(content_type, field_name, field_schema);
+        let mut payload = CUSTOM_FIELDS.create_payload(content_type, field_name, field_schema);
         if let (Some(id), Some(payload)) = (choice_set, payload.as_object_mut()) {
             payload.insert("choice_set".to_string(), Value::Number(id.into()));
         }
@@ -1188,7 +1193,7 @@ impl NetBoxAdapter {
     async fn plan_schema<'a>(
         &self,
         registry: &ObjectTypeRegistry,
-        custom_fields_by_type: &BTreeMap<String, BTreeMap<String, CustomFieldDef>>,
+        custom_fields_by_type: &BTreeMap<String, BTreeMap<String, CustomFieldDef<u64>>>,
         custom_object_types: Option<Vec<CustomObjectType>>,
         custom_object_fields: Option<Vec<CustomObjectField>>,
         schema: &'a Schema,
@@ -1216,10 +1221,7 @@ impl NetBoxAdapter {
         // partition declared types into native (custom fields on an existing type)
         // and custom object types, collecting the native field creates.
         let mut native_fields = Vec::new();
-        // keyed by backend field id, not by (content type, field name): one netbox
-        // field carries a list of object types, so two declared types can land on
-        // the same id and must produce one patch between them.
-        let mut shared_fields: BTreeMap<u64, SharedCustomField> = BTreeMap::new();
+        let mut planner = CustomFieldPlanner::new(CUSTOM_FIELDS, custom_fields_by_type);
         // the choice sets fields this run creates reference, by set name, which is
         // the field name: netbox shares one field across types, so one set per field.
         let mut new_choice_sets: BTreeMap<&str, NewChoiceSet> = BTreeMap::new();
@@ -1235,130 +1237,38 @@ impl NetBoxAdapter {
                     continue;
                 }
                 let native = native_fields_for_type(self, &info, type_schema).await?;
-                let content_type = content_type_of(registry, type_name.as_str());
-                let existing = custom_fields_by_type.get(&content_type);
-                let mut unjudged = Vec::new();
-                for (field_name, field_schema) in &type_schema.fields {
-                    if matches!(
-                        field_schema.r#type,
-                        FieldType::Ref { .. } | FieldType::ListRef { .. }
-                    ) {
+                let missing =
+                    planner.declare(&type_name, &info.endpoint, &type_schema.fields, &native)?;
+                for field in &missing {
+                    let declared = declared_choices(field.field_schema);
+                    if declared.is_empty() {
                         continue;
                     }
-                    // a model column of the same name is netbox's, not ours.
-                    if native.names.contains(field_name) {
-                        continue;
+                    let field_name = field.field_name;
+                    let new_set = new_choice_sets.entry(field_name).or_default();
+                    let declaration = format!("{type_name}.{field_name}");
+                    if merge_shared_field_choices(&mut new_set.choices, declared).is_some() {
+                        return Err(anyhow!(
+                            "custom field {field_name} is one netbox choice set shared by {} and {declaration}, which declare different choices; make them agree or give each type its own field name",
+                            new_set.declarations.join(", "),
+                        ));
                     }
-                    if let Some(def) = existing.and_then(|fields| fields.get(field_name)) {
-                        let payload = custom_field_payload(&content_type, field_name, field_schema);
-                        let declared = format!("{type_name}.{field_name}");
-                        let Some(field_id) = def.id else {
-                            // netbox listed the field without an id, so it can be
-                            // detected but not patched. saying so beats exiting 0
-                            // with the divergence unreported.
-                            if custom_field_update_payload(&def.current, &payload).is_some()
-                                || !declared_choices(field_schema).is_empty()
-                            {
-                                tracing::warn!(
-                                    field = %declared,
-                                    "existing custom field diverges from the schema or declares choices, but netbox reported no id to patch it by"
-                                );
-                            }
-                            continue;
-                        };
-                        let shared =
-                            shared_fields
-                                .entry(field_id)
-                                .or_insert_with(|| SharedCustomField {
-                                    field_name: field_name.clone(),
-                                    current: def.current.clone(),
-                                    backend_type: def.field_type.clone(),
-                                    choice_set: def.choice_set,
-                                    desired: Map::new(),
-                                    choices: Vec::new(),
-                                    declarations: Vec::new(),
-                                });
-                        let disagreement =
-                            merge_shared_field_properties(&mut shared.desired, &payload).or_else(
-                                || {
-                                    merge_shared_field_choices(
-                                        &mut shared.choices,
-                                        declared_choices(field_schema),
-                                    )
-                                },
-                            );
-                        if let Some(property) = disagreement {
-                            return Err(anyhow!(
-                                "custom field {} is one netbox field (id {field_id}) shared by {} and {declared}, which declare different {property}; make them agree or give each type its own field name",
-                                shared.field_name,
-                                shared.declarations.join(", "),
-                            ));
-                        }
-                        shared.declarations.push(declared);
-                        continue;
-                    }
-                    // with the type's columns unknown, creating the field is a guess.
-                    if !native.known {
-                        unjudged.push(field_name.as_str());
-                        continue;
-                    }
-                    let declared = declared_choices(field_schema);
-                    if !declared.is_empty() {
-                        let new_set = new_choice_sets.entry(field_name.as_str()).or_default();
-                        let declaration = format!("{type_name}.{field_name}");
-                        if merge_shared_field_choices(&mut new_set.choices, declared).is_some() {
-                            return Err(anyhow!(
-                                "custom field {field_name} is one netbox choice set shared by {} and {declaration}, which declare different choices; make them agree or give each type its own field name",
-                                new_set.declarations.join(", "),
-                            ));
-                        }
-                        new_set.declarations.push(declaration);
-                    }
-                    native_fields.push(PlannedNativeField {
-                        type_name: type_name.clone(),
-                        field_name: field_name.as_str(),
-                        field_schema,
-                        choice_set: (!declared.is_empty()).then(|| field_name.clone()),
-                    });
+                    new_set.declarations.push(declaration);
                 }
-                if !unjudged.is_empty() {
-                    return Err(refuse_unjudged_fields(&info, &unjudged));
-                }
+                native_fields.extend(missing);
                 continue;
             }
             claim_custom_object_name(&mut custom_object_names, &type_name)?;
             custom_schema_types.push((type_name, type_schema));
         }
 
-        // a field the model declares as an enum but netbox holds as another type
-        // has no choice set, and a live field is never retyped, so no run clears
-        // it: warn rather than report it converged. its other properties still
-        // converge, so one mistyped field does not stall a run.
-        for shared in shared_fields.values_mut() {
-            if shared.choices.is_empty()
-                || (takes_choices(shared.backend_type.as_deref()) && shared.choice_set.is_some())
-            {
-                continue;
-            }
-            let declared = shared
-                .desired
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            tracing::warn!(
-                fields = %shared.declarations.join(", "),
-                declared = %declared,
-                backend = %shared.backend_type.as_deref().unwrap_or("none"),
-                "declared choices not added: netbox holds this custom field as another type"
-            );
-            shared.choices.clear();
-        }
+        let shared_fields = planner.into_shared();
 
         // one read for every set, and only when a declaration carries choices: a
         // model without enums must not cost a request.
         let choice_sets = if !new_choice_sets.is_empty()
             || shared_fields
-                .values()
+                .iter()
                 .any(|shared| !shared.choices.is_empty())
         {
             self.client.fetch_custom_field_choice_sets().await?
@@ -1371,18 +1281,13 @@ impl NetBoxAdapter {
             plan_choice_set(&mut planned_sets, name, existing, &new_set.choices);
         }
 
-        // one patch per backend field, computed once every declaration on it has
-        // been merged: a property another type already agrees with the backend on
-        // must not be planned away by this one.
         let mut updated_fields = Vec::new();
-        for (field_id, shared) in shared_fields {
-            let patch =
-                custom_field_update_payload(&shared.current, &Value::Object(shared.desired));
+        for shared in shared_fields {
             let mut added = Vec::new();
             if !shared.choices.is_empty() {
                 match choice_sets
                     .iter()
-                    .find(|set| Some(set.id) == shared.choice_set)
+                    .find(|set| Some(set.id) == shared.def.choice_source)
                 {
                     Some(set) => {
                         added = plan_choice_set(
@@ -1398,28 +1303,7 @@ impl NetBoxAdapter {
                     ),
                 }
             }
-            if patch.is_none() && added.is_empty() {
-                continue;
-            }
-            // each declaration carries what the write would do, so the preview
-            // names the change rather than only the field.
-            let mut changes = patch
-                .as_ref()
-                .map(|patch| describe_custom_field_update(&shared.current, patch))
-                .unwrap_or_default();
-            if !added.is_empty() {
-                changes.push(describe_added_choices(&added));
-            }
-            let changes = changes.join(", ");
-            updated_fields.push(PlannedFieldUpdate {
-                declarations: shared
-                    .declarations
-                    .iter()
-                    .map(|declared| format!("{declared}: {changes}"))
-                    .collect(),
-                field_id,
-                patch,
-            });
+            updated_fields.extend(shared.update(&added));
         }
         let choice_sets = planned_sets.into_values().collect();
 
@@ -2144,21 +2028,12 @@ impl<'a> CustomObjectFieldProvisioner<'a> {
 /// a change apply would not make, nor miss one.
 struct ProvisionPlan<'a> {
     choice_sets: Vec<PlannedChoiceSet>,
-    native_fields: Vec<PlannedNativeField<'a>>,
-    updated_fields: Vec<PlannedFieldUpdate>,
+    native_fields: Vec<NewCustomField<'a>>,
+    updated_fields: Vec<PlannedFieldUpdate<u64>>,
     object_types: Vec<PlannedObjectType<'a>>,
-    updated_object_fields: Vec<PlannedFieldUpdate>,
+    updated_object_fields: Vec<PlannedFieldUpdate<u64>>,
     deleted_object_fields: Vec<PlannedFieldDelete>,
     deleted_object_types: Vec<PlannedTypeDelete>,
-}
-
-/// a custom field to create on an existing (native) object type.
-struct PlannedNativeField<'a> {
-    type_name: TypeName,
-    field_name: &'a str,
-    field_schema: &'a FieldSchema,
-    /// the name of the choice set a `select`/`multiselect` references.
-    choice_set: Option<String>,
 }
 
 /// a choice set to create, or to extend with the declared values it lacks.
@@ -2173,29 +2048,6 @@ struct PlannedChoiceSet {
 /// the choices the declarations of one field this run creates agreed on.
 #[derive(Default)]
 struct NewChoiceSet {
-    choices: Vec<String>,
-    declarations: Vec<String>,
-}
-
-/// an existing custom field to converge, with the patch that does it: only the
-/// properties the schema declares and the backend disagrees on.
-struct PlannedFieldUpdate {
-    /// every `type.field` declaration this one backend field answers; on a custom
-    /// object field exactly one, since colliding type names are refused.
-    declarations: Vec<String>,
-    field_id: u64,
-    /// `None` when only its choice set moves.
-    patch: Option<Value>,
-}
-
-/// the declarations landing on one backend custom field, accumulated so they can
-/// be merged into a single patch or refused when they disagree.
-struct SharedCustomField {
-    field_name: String,
-    current: ExistingCustomField,
-    backend_type: Option<String>,
-    choice_set: Option<u64>,
-    desired: Map<String, Value>,
     choices: Vec<String>,
     declarations: Vec<String>,
 }
@@ -2236,13 +2088,6 @@ struct PlannedTypeDelete {
     type_id: u64,
 }
 
-/// a type's own columns, and whether the backend named them at all.
-struct NativeFields {
-    names: BTreeSet<String>,
-    /// false when neither OPTIONS nor a sample answered: only the key is known.
-    known: bool,
-}
-
 async fn native_fields_for_type(
     adapter: &NetBoxAdapter,
     info: &super::registry::ObjectTypeInfo,
@@ -2269,20 +2114,6 @@ async fn native_fields_for_type(
         names: native,
         known: answered_options || answered_sample,
     })
-}
-
-/// refuse to provision `unjudged`, the declared fields of a type whose columns
-/// netbox did not name: each could be a native field or a custom field.
-fn refuse_unjudged_fields(
-    info: &super::registry::ObjectTypeInfo,
-    unjudged: &[&str],
-) -> anyhow::Error {
-    anyhow!(
-        "cannot tell which fields of {} are netbox's: {} gave no OPTIONS create metadata (the server or a proxy refused OPTIONS, or the token cannot create there) and has no object to sample, so {} could be a native field or a custom field",
-        info.type_name,
-        info.endpoint,
-        unjudged.join(", "),
-    )
 }
 
 fn custom_object_type_name(type_name: &TypeName) -> String {
@@ -2434,6 +2265,14 @@ fn custom_object_field_action(
     Ok(CustomObjectFieldAction::Create)
 }
 
+const CUSTOM_FIELDS: CustomFieldBackend = CustomFieldBackend {
+    name: "netbox",
+    identity: "name",
+    // listed by the django content type (`ipam.ipaddress`).
+    content_types: "object_types",
+    field_type: native_custom_field_type,
+};
+
 /// netbox's `extras/custom-fields/` accepts more types than the netbox+nautobot
 /// intersection the shared map stays on, so upgrade the cells netbox's own
 /// custom-object path already carries, and enums to a select over a choice set.
@@ -2449,40 +2288,6 @@ fn native_custom_field_type(field_schema: &FieldSchema) -> String {
         }
         _ => custom_field_type_for_schema(field_schema),
     }
-}
-
-/// whether a live field of this type offers its values from a choice set.
-fn takes_choices(backend_type: Option<&str>) -> bool {
-    matches!(backend_type, Some("select" | "multiselect"))
-}
-
-/// the values a `select`/`multiselect` offers, in declaration order. empty for
-/// every other type.
-fn declared_choices(field_schema: &FieldSchema) -> &[String] {
-    match &field_schema.r#type {
-        FieldType::Enum { values } => values,
-        FieldType::List { item } => match &**item {
-            FieldType::Enum { values } => values,
-            _ => &[],
-        },
-        _ => &[],
-    }
-}
-
-/// fold one declaration's choices into what the others on the same field agreed
-/// on, naming the property when they disagree. order is display order.
-fn merge_shared_field_choices(
-    agreed: &mut Vec<String>,
-    declared: &[String],
-) -> Option<&'static str> {
-    if declared.is_empty() {
-        return None;
-    }
-    if agreed.is_empty() {
-        *agreed = declared.to_vec();
-        return None;
-    }
-    (agreed != declared).then_some("choices")
 }
 
 /// add the `declared` values `existing` lacks to the plan for the set `name`,
@@ -2523,44 +2328,6 @@ fn choice_entry(value: &str) -> Value {
 
 fn choice_value(entry: &Value) -> Option<&str> {
     entry.get(0).and_then(Value::as_str)
-}
-
-/// what adding them would do, worded the way `describe_custom_field_update`
-/// words a property.
-fn describe_added_choices(values: &[String]) -> String {
-    format!("choices + {}", json!(values))
-}
-
-/// the create payload for a custom field on a native netbox model.
-fn custom_field_payload(content_type: &str, field_name: &str, field_schema: &FieldSchema) -> Value {
-    let field_type = native_custom_field_type(field_schema);
-    let validation_regex = validation_regex_for_schema(field_schema, &field_type);
-    let mut payload = Map::new();
-    payload.insert("name".to_string(), Value::String(field_name.to_string()));
-    payload.insert("label".to_string(), Value::String(field_name.to_string()));
-    payload.insert("type".to_string(), Value::String(field_type));
-    // netbox keys a custom field's object_types by the django content type
-    // (`ipam.ipaddress`).
-    payload.insert(
-        "object_types".to_string(),
-        Value::Array(vec![Value::String(content_type.to_string())]),
-    );
-    if field_schema.required {
-        payload.insert("required".to_string(), Value::Bool(true));
-    }
-    if let Some(description) = &field_schema.description {
-        payload.insert(
-            "description".to_string(),
-            Value::String(description.clone()),
-        );
-    }
-    if let Some(pattern) = validation_regex {
-        payload.insert(
-            "validation_regex".to_string(),
-            Value::String(pattern.to_string()),
-        );
-    }
-    Value::Object(payload)
 }
 
 fn custom_object_field_payload(
@@ -3229,7 +2996,7 @@ mod test_normalization {
             ));
         }
         for (schema, netbox_type, regex) in cases {
-            let payload = custom_field_payload("dcim.device", "f", &schema);
+            let payload = CUSTOM_FIELDS.create_payload("dcim.device", "f", &schema);
             assert_eq!(
                 payload.get("type").unwrap(),
                 &json!(netbox_type),
@@ -3244,7 +3011,8 @@ mod test_normalization {
         // the two provisioning paths agree on the types both can express.
         for r#type in [FieldType::Float, FieldType::Text] {
             assert_eq!(
-                custom_field_payload("dcim.device", "f", &field_schema(r#type.clone(), None))
+                CUSTOM_FIELDS
+                    .create_payload("dcim.device", "f", &field_schema(r#type.clone(), None))
                     .get("type")
                     .unwrap(),
                 &json!(custom_object_field_type(&r#type)),

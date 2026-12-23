@@ -109,7 +109,7 @@ fn agreement_only_properties() -> impl Iterator<Item = &'static str> {
 /// types can share it. a property only one declaration carries is taken as
 /// declared: the other is silent about it, not opposed to it. the agreement-only
 /// properties land in `desired` too, where the patch does not read them.
-pub fn merge_shared_field_properties(
+pub(crate) fn merge_shared_field_properties(
     desired: &mut serde_json::Map<String, Value>,
     create_payload: &Value,
 ) -> Option<&'static str> {

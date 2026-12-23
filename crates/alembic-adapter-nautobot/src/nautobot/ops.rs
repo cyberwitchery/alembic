@@ -1,10 +1,10 @@
-use super::mapping::{
-    build_tag_inputs, custom_field_type_for_schema, custom_field_update_payload,
-    describe_custom_field_update, merge_shared_field_properties, tags_from_value,
-    validation_regex_for_schema, ExistingCustomField,
-};
+use super::mapping::{build_tag_inputs, custom_field_type_for_schema, tags_from_value};
 use super::registry::ObjectTypeRegistry;
 use super::NautobotAdapter;
+use alembic_adapter_netbox_common::custom_fields::{
+    declared_choices, CustomFieldBackend, CustomFieldPlanner, NativeFields, NewCustomField,
+    PlannedFieldUpdate,
+};
 use alembic_adapter_sdk::apply_retry::{is_missing_ref_error, RetryApplyDriver};
 use alembic_adapter_sdk::{AppliedOp, ApplyReport, BackendId, Op, ProvisionReport, StateMappings};
 use alembic_core::{
@@ -360,7 +360,12 @@ impl Emitter for NautobotAdapter {
         let plan = self.plan_custom_fields(schema).await?;
 
         let mut created_fields = Vec::new();
-        for (type_name, field_name, field_schema) in plan.missing {
+        for NewCustomField {
+            type_name,
+            field_name,
+            field_schema,
+        } in plan.missing
+        {
             if self
                 .create_custom_field(&type_name, field_name, field_schema)
                 .await?
@@ -375,12 +380,12 @@ impl Emitter for NautobotAdapter {
         // untyped: the patch response is not read, so it need not deserialize
         // into the vendor's custom field model.
         let custom_fields: Resource<Value> = self.client.resource("extras/custom-fields/".into());
-        for update in &plan.updates {
+        for (update, missing_choices) in &plan.updates {
             if let Some(patch) = &update.patch {
                 custom_fields.patch(&update.field_id, patch).await?;
             }
-            if !update.missing_choices.is_empty() {
-                self.create_custom_field_choices(&update.field_id, &update.missing_choices)
+            if !missing_choices.is_empty() {
+                self.create_custom_field_choices(&update.field_id, missing_choices)
                     .await?;
             }
             updated_fields.extend(update.declarations.iter().cloned());
@@ -399,12 +404,12 @@ impl Emitter for NautobotAdapter {
             created_fields: plan
                 .missing
                 .iter()
-                .map(|(type_name, field_name, _)| format!("{type_name}.{field_name}"))
+                .map(|field| format!("{}.{}", field.type_name, field.field_name))
                 .collect(),
             updated_fields: plan
                 .updates
                 .iter()
-                .flat_map(|update| update.declarations.iter().cloned())
+                .flat_map(|(update, _)| update.declarations.iter().cloned())
                 .collect(),
             ..Default::default()
         }))
@@ -416,49 +421,23 @@ impl Adapter for NautobotAdapter {}
 /// what a provision has to do to the declared custom fields: create the ones the
 /// backend lacks, converge the ones it has.
 struct CustomFieldPlan<'a> {
-    missing: Vec<(TypeName, &'a String, &'a FieldSchema)>,
-    updates: Vec<PlannedFieldUpdate>,
+    missing: Vec<NewCustomField<'a>>,
+    updates: Vec<(PlannedFieldUpdate<String>, WeightedChoices)>,
 }
 
-/// an existing custom field to converge: the properties the schema declares and
-/// the backend disagrees on, and the declared choices it does not offer yet.
-struct PlannedFieldUpdate {
-    /// every `type.field` declaration this one backend field answers.
-    declarations: Vec<String>,
-    field_id: String,
-    /// `None` when only the choices move.
-    patch: Option<Value>,
-    missing_choices: Vec<(String, usize)>,
-}
+/// the declared choices a field does not offer yet, each with the weight it gets.
+type WeightedChoices = Vec<(String, usize)>;
 
-/// the declarations landing on one backend custom field, accumulated so they can
-/// be merged into a single patch or refused when they disagree.
-struct SharedCustomField {
-    field_name: String,
-    current: ExistingCustomField,
-    /// what nautobot reports the field is, which decides whether it takes choices.
-    backend_type: Option<String>,
-    desired: Map<String, Value>,
-    choices: Vec<String>,
-    declarations: Vec<String>,
-}
-
-/// fold one declaration's choices into what the others on the same field agreed
-/// on, naming the property when they disagree: the create payload the engine
-/// merges does not carry them. order is weight, and only a `select` has any.
-fn merge_shared_field_choices(
-    agreed: &mut Vec<String>,
-    declared: &[String],
-) -> Option<&'static str> {
-    if declared.is_empty() {
-        return None;
-    }
-    if agreed.is_empty() {
-        *agreed = declared.to_vec();
-        return None;
-    }
-    (agreed != declared).then_some("choices")
-}
+const CUSTOM_FIELDS: CustomFieldBackend = CustomFieldBackend {
+    name: "nautobot",
+    // nautobot 2.x identifies a custom field by `key`, not `name`: the writable
+    // serializer has no `name`, so sending it lets nautobot derive `key` from
+    // `label` (slugified), and a non-slug field name then never matches the
+    // `field.key` the read/detect/write paths key on.
+    identity: "key",
+    content_types: "content_types",
+    field_type: nautobot_custom_field_type,
+};
 
 impl NautobotAdapter {
     /// read the live schema and compute which declared custom fields the backend
@@ -469,11 +448,8 @@ impl NautobotAdapter {
     async fn plan_custom_fields<'a>(&self, schema: &'a Schema) -> Result<CustomFieldPlan<'a>> {
         let registry: ObjectTypeRegistry = self.client.fetch_object_types().await?;
         let custom_fields_by_type = self.client.fetch_custom_field_defs().await?;
+        let mut planner = CustomFieldPlanner::new(CUSTOM_FIELDS, &custom_fields_by_type);
         let mut missing = Vec::new();
-        // keyed by backend field id, not by (content type, field name): one nautobot
-        // field carries a list of content types, so two declared types can land on
-        // the same id and must produce one patch between them.
-        let mut shared_fields: BTreeMap<String, SharedCustomField> = BTreeMap::new();
 
         for (type_name, type_schema) in &schema.types {
             let type_name = TypeName::new(type_name);
@@ -481,105 +457,20 @@ impl NautobotAdapter {
                 .info_for(&type_name)
                 .ok_or_else(|| anyhow!("unsupported type {}", type_name))?;
             let native_fields = native_fields_for_type(self, &info, type_schema).await?;
-            let existing = custom_fields_by_type.get(type_name.as_str());
-            let mut unjudged = Vec::new();
-
-            for (field_name, field_schema) in &type_schema.fields {
-                if matches!(
-                    field_schema.r#type,
-                    FieldType::Ref { .. } | FieldType::ListRef { .. }
-                ) {
-                    continue;
-                }
-                // a model column of the same name is nautobot's, not ours.
-                if native_fields.names.contains(field_name) {
-                    continue;
-                }
-                if let Some(def) = existing.and_then(|fields| fields.get(field_name)) {
-                    let payload =
-                        custom_field_payload(type_name.as_str(), field_name, field_schema);
-                    let declared = format!("{type_name}.{field_name}");
-                    let Some(field_id) = def.id.clone() else {
-                        // nautobot listed the field without an id, so it can be
-                        // detected but neither patched nor keyed on to read its
-                        // choices. saying so beats exiting 0 with the divergence
-                        // unreported.
-                        if custom_field_update_payload(&def.current, &payload).is_some()
-                            || !declared_choices(field_schema).is_empty()
-                        {
-                            tracing::warn!(
-                                field = %declared,
-                                "existing custom field diverges from the schema or declares choices, but nautobot reported no id to write either by"
-                            );
-                        }
-                        continue;
-                    };
-                    let shared = shared_fields.entry(field_id.clone()).or_insert_with(|| {
-                        SharedCustomField {
-                            field_name: field_name.clone(),
-                            current: def.current.clone(),
-                            backend_type: def.field_type.clone(),
-                            desired: Map::new(),
-                            choices: Vec::new(),
-                            declarations: Vec::new(),
-                        }
-                    });
-                    let disagreement = merge_shared_field_properties(&mut shared.desired, &payload)
-                        .or_else(|| {
-                            merge_shared_field_choices(
-                                &mut shared.choices,
-                                declared_choices(field_schema),
-                            )
-                        });
-                    if let Some(property) = disagreement {
-                        return Err(anyhow!(
-                            "custom field {} is one nautobot field (id {field_id}) shared by {} and {declared}, which declare different {property}; make them agree or give each type its own field name",
-                            shared.field_name,
-                            shared.declarations.join(", "),
-                        ));
-                    }
-                    shared.declarations.push(declared);
-                    continue;
-                }
-                // with the type's columns unknown, creating the field is a guess.
-                if !native_fields.known {
-                    unjudged.push(field_name.as_str());
-                    continue;
-                }
-                missing.push((type_name.clone(), field_name, field_schema));
-            }
-            if !unjudged.is_empty() {
-                return Err(refuse_unjudged_fields(&info, &unjudged));
-            }
+            missing.extend(planner.declare(
+                &type_name,
+                &info.endpoint,
+                &type_schema.fields,
+                &native_fields,
+            )?);
         }
-
-        // a field the model declares as an enum but nautobot holds as another type
-        // takes no choices, and a live field is never retyped, so no run clears
-        // it: warn rather than post into it and report it converged. its other
-        // properties still converge, so one mistyped field does not stall a run.
-        for shared in shared_fields.values_mut() {
-            if shared.choices.is_empty() || takes_choices(shared.backend_type.as_deref()) {
-                continue;
-            }
-            let declared = shared
-                .desired
-                .get("type")
-                .and_then(|declared| declared.as_str())
-                .unwrap_or_default();
-            tracing::warn!(
-                fields = %shared.declarations.join(", "),
-                declared = %declared,
-                backend = %shared.backend_type.as_deref().unwrap_or("none"),
-                "declared choices not posted: nautobot holds this custom field as another type"
-            );
-            shared.choices.clear();
-        }
+        let shared_fields = planner.into_shared();
 
         // one read for every field's choices, and only when a declaration that
         // landed on an existing field carries any: a model without enums must not
         // cost a request.
         let current_choices = if shared_fields
-            .values()
+            .iter()
             .any(|shared| !shared.choices.is_empty())
         {
             self.client.fetch_custom_field_choices().await?
@@ -587,37 +478,11 @@ impl NautobotAdapter {
             BTreeMap::new()
         };
 
-        // one patch per backend field, computed once every declaration on it has
-        // been merged: a property another type already agrees with the backend on
-        // must not be planned away by this one.
         let mut updates = Vec::new();
-        for (field_id, shared) in shared_fields {
-            let patch =
-                custom_field_update_payload(&shared.current, &Value::Object(shared.desired));
-            let choices = missing_choices(&shared.choices, current_choices.get(&field_id));
-            if patch.is_none() && choices.is_empty() {
-                continue;
-            }
-            // each declaration carries what the write would do, so the preview
-            // names the change rather than only the field.
-            let mut changes = patch
-                .as_ref()
-                .map(|patch| describe_custom_field_update(&shared.current, patch))
-                .unwrap_or_default();
-            if !choices.is_empty() {
-                changes.push(describe_added_choices(&choices));
-            }
-            let changes = changes.join(", ");
-            updates.push(PlannedFieldUpdate {
-                declarations: shared
-                    .declarations
-                    .iter()
-                    .map(|declared| format!("{declared}: {changes}"))
-                    .collect(),
-                field_id,
-                patch,
-                missing_choices: choices,
-            });
+        for shared in shared_fields {
+            let choices = missing_choices(&shared.choices, current_choices.get(&shared.id));
+            let added: Vec<String> = choices.iter().map(|(value, _)| value.clone()).collect();
+            updates.extend(shared.update(&added).map(|update| (update, choices)));
         }
 
         Ok(CustomFieldPlan { missing, updates })
@@ -804,7 +669,7 @@ impl NautobotAdapter {
         field_name: &str,
         field_schema: &FieldSchema,
     ) -> Result<bool> {
-        let payload = custom_field_payload(type_name.as_str(), field_name, field_schema);
+        let payload = CUSTOM_FIELDS.create_payload(type_name.as_str(), field_name, field_schema);
         let resource = self.client.extras().custom_fields();
         match resource.create(&payload).await {
             Ok(created) => {
@@ -884,25 +749,6 @@ fn nautobot_custom_field_type(field_schema: &FieldSchema) -> String {
     }
 }
 
-/// whether a live field of this type carries choices at all. `None` is nautobot
-/// naming no type, which a real one does not do: unknown is not a select.
-fn takes_choices(backend_type: Option<&str>) -> bool {
-    matches!(backend_type, Some("select" | "multi-select"))
-}
-
-/// the values a `select`/`multi-select` field offers, in declaration order.
-/// empty for every other type.
-fn declared_choices(field_schema: &FieldSchema) -> &[String] {
-    match &field_schema.r#type {
-        FieldType::Enum { values } => values,
-        FieldType::List { item } => match &**item {
-            FieldType::Enum { values } => values,
-            _ => &[],
-        },
-        _ => &[],
-    }
-}
-
 /// the declared choices a field does not offer yet, each at the weight its
 /// declared position implies. a value declared between two the backend already
 /// has can therefore tie one of their weights, which nautobot allows and orders
@@ -917,50 +763,6 @@ fn missing_choices(
         .filter(|(_, value)| !current.is_some_and(|current| current.contains(*value)))
         .map(|(index, value)| (value.clone(), (index + 1) * 100))
         .collect()
-}
-
-/// what posting them would add, worded the way `describe_custom_field_update`
-/// words a property. additive, so only the values the field gains.
-fn describe_added_choices(choices: &[(String, usize)]) -> String {
-    let values: Vec<Value> = choices
-        .iter()
-        .map(|(value, _)| Value::String(value.clone()))
-        .collect();
-    format!("choices + {}", Value::Array(values))
-}
-
-/// the create payload for a custom field on a nautobot model.
-fn custom_field_payload(content_type: &str, field_name: &str, field_schema: &FieldSchema) -> Value {
-    let field_type = nautobot_custom_field_type(field_schema);
-    let validation_regex = validation_regex_for_schema(field_schema, &field_type);
-    let mut payload = Map::new();
-    // nautobot 2.x identifies a custom field by `key`, not `name`: the writable
-    // serializer has no `name`, so sending it lets nautobot derive `key` from
-    // `label` (slugified), and a non-slug field name then never matches the
-    // `field.key` the read/detect/write paths key on. set `key` = field name.
-    payload.insert("key".to_string(), Value::String(field_name.to_string()));
-    payload.insert("label".to_string(), Value::String(field_name.to_string()));
-    payload.insert("type".to_string(), Value::String(field_type));
-    payload.insert(
-        "content_types".to_string(),
-        Value::Array(vec![Value::String(content_type.to_string())]),
-    );
-    if field_schema.required {
-        payload.insert("required".to_string(), Value::Bool(true));
-    }
-    if let Some(description) = &field_schema.description {
-        payload.insert(
-            "description".to_string(),
-            Value::String(description.clone()),
-        );
-    }
-    if let Some(pattern) = validation_regex {
-        payload.insert(
-            "validation_regex".to_string(),
-            Value::String(pattern.to_string()),
-        );
-    }
-    Value::Object(payload)
 }
 
 /// the tags `ops` set, each with the content types of the objects carrying it:
@@ -1219,13 +1021,6 @@ fn query_from_key(
     Ok(query)
 }
 
-/// a type's own columns, and whether the backend named them at all.
-struct NativeFields {
-    names: BTreeSet<String>,
-    /// false when neither OPTIONS nor a sample answered: only the key is known.
-    known: bool,
-}
-
 async fn native_fields_for_type(
     adapter: &NautobotAdapter,
     info: &super::registry::ObjectTypeInfo,
@@ -1258,20 +1053,6 @@ async fn native_fields_for_type(
         names: native,
         known: answered_options || answered_sample,
     })
-}
-
-/// refuse to provision `unjudged`, the declared fields of a type whose columns
-/// nautobot did not name: each could be a native field or a custom field.
-fn refuse_unjudged_fields(
-    info: &super::registry::ObjectTypeInfo,
-    unjudged: &[&str],
-) -> anyhow::Error {
-    anyhow!(
-        "cannot tell which fields of {} are nautobot's: {} gave no OPTIONS create metadata (the server or a proxy refused OPTIONS, or the token cannot create there) and has no object to sample, so {} could be a native field or a custom field",
-        info.type_name,
-        info.endpoint,
-        unjudged.join(", "),
-    )
 }
 
 /// fail on a declared ref a type has neither as a field nor as a custom field:
@@ -1954,7 +1735,7 @@ mod tests {
             ));
         }
         for (schema, nautobot_type, regex) in cases {
-            let payload = custom_field_payload("dcim.device", "f", &schema);
+            let payload = CUSTOM_FIELDS.create_payload("dcim.device", "f", &schema);
             assert_eq!(
                 payload.get("type").unwrap(),
                 &json!(nautobot_type),
