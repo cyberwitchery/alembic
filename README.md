@@ -46,9 +46,10 @@ all paths install a single binary named `alembic`.
 
 ### prebuilt binaries
 
-every release attaches static binaries for linux and macos (x86_64 and aarch64)
-under [releases](https://github.com/cyberwitchery/alembic/releases). download the
-tarball for your platform, extract it, and put `alembic` on your `PATH`:
+every release attaches binaries for linux and macos (x86_64 and aarch64) under
+[releases](https://github.com/cyberwitchery/alembic/releases). the linux ones
+need glibc 2.39 and openssl 3. download the tarball for your platform, extract
+it, and put `alembic` on your `PATH`:
 
 ```bash
 tar xzf alembic-v<version>-<target>.tar.gz
@@ -88,7 +89,7 @@ NETBOX_URL=https://netbox.example.com NETBOX_TOKEN=... \
 
 # nautobot
 NAUTOBOT_URL=https://nautobot.example.com NAUTOBOT_TOKEN=... \
-  alembic plan --backend nautobot -f examples/inventory.yaml -o plan.json
+  alembic plan --backend nautobot -f examples/nautobot.yaml -o plan.json
 
 # infrahub
 INFRAHUB_URL=https://infrahub.example.com INFRAHUB_TOKEN=... \
@@ -99,7 +100,7 @@ INFRAHUB_URL=https://infrahub.example.com INFRAHUB_TOKEN=... \
 
 ```bash
 NETBOX_URL=https://netbox.example.com NETBOX_TOKEN=... \
-  alembic apply --backend netbox -p plan.json --allow-delete
+  alembic apply --backend netbox -p plan.json
 ```
 
 ## adapters (frontends and backends)

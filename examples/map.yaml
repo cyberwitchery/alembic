@@ -28,9 +28,8 @@ schema:
       fields:
         role:
           type: string
-        # a reference to the renamed site type. because the `sites` rule below is
-        # a 1:1 rename, map rewrites this ref from the source `dcim.site` uid to
-        # the new `location.site` uid automatically.
+        # a reference to the renamed site type. the `sites` rule below keeps each
+        # source uid, so the ref already names the new `location.site`.
         location:
           type: ref
           target: location.site
@@ -46,8 +45,8 @@ rules:
         label: "${attrs.name|upper}"
         code: "${key.slug|site_code}"
 
-  # a predicate keeps only leaf devices; the carried `site` ref is rewired to the
-  # renamed site by the ref pass.
+  # a predicate keeps only leaf devices; the carried `site` ref already
+  # names the renamed site.
   - name: leaf-devices
     match: "dcim.device[attrs.role=leaf]"
     emit:

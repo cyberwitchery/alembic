@@ -14,9 +14,9 @@ key:
 attrs: { ... }
 ```
 
-- `uid`: the object's identity (uuid), assigned once and never recomputed; see `docs/identity.md`. never use backend ids in input files.
+- `uid`: the object's identity, a uuid or a `{ v5: { type, stable } }` that loads as one (`docs/inventory.md`), assigned once and never recomputed; see `docs/identity.md`. never use backend ids in input files.
 - `type`: canonical type id for the object (any string).
-- `key`: structured key used for matching when no state mapping exists.
+- `key`: structured key used for matching when no state mapping answers.
 - `attrs`: payload for the object. alembic validates structure and references against the schema.
 - `type` may also be spelled `kind`; no other key is accepted, so a typo'd `attrs` is a parse error rather than an object that silently has none.
 
@@ -32,12 +32,12 @@ schema:
         slug: { type: slug }
       fields:
         name: { type: string, required: true }
-        slug: { type: slug, required: true }
+        slug: { type: slug }
     dcim.device:
       key:
         name: { type: slug }
       fields:
-        name: { type: string, required: true }
+        name: { type: slug }
         site: { type: ref, target: dcim.site, required: true }
         role: { type: string }
         device_type: { type: string }
@@ -45,7 +45,7 @@ schema:
 
 a type block takes `key` and `fields` only; anything else is a parse error.
 
-supported field types include scalar types (string, text, int, float, bool, uuid, date, datetime, time), network types (ip_address, cidr, prefix, mac, slug), structured types (list, map, json, enum), and typed references (`ref`, `list_ref`).
+supported field types include scalar types (string, text, int, float, bool, uuid, date, datetime, time), network types (ip_address, cidr, prefix, mac, slug), structured types (list, map, json, enum), and typed references (`ref`, `list_ref`). an `ip_address` type takes any string, so a masked `10.0.0.10/24` passes; `format: ip_address` requires a bare address.
 
 ### field schema
 
@@ -53,8 +53,8 @@ a field declares `type` plus optional metadata:
 
 - `required`: the field must be present.
 - `nullable`: a null value is accepted; without it a null is an error.
-- `format`, `pattern`: string constraints.
-- `description`: passed through when an adapter provisions the field (netbox and nautobot custom fields, infrahub attributes and relationships).
+- `format`, `pattern`: string constraints. a `pattern` matches anywhere in the value unless it is anchored.
+- `description`: passed through when an adapter provisions the field (netbox and nautobot custom fields, infrahub attributes and relationships, django `help_text`).
 
 ```yaml
 fields:
@@ -79,9 +79,9 @@ a `date`, `datetime` or `time` value is rfc 3339: `2026-08-01`, `22:00:00` (frac
 
 this is one canonical shape rather than the union of what the backends parse, so it is tighter than some of them: a backend that also takes `2026-8-1`, `22:00`, a space separator or `+0200` will not see those from alembic. three values rfc 3339 itself permits are refused, because no backend column holds them: a leap second (`23:59:60`), year `0000`, and a lowercase zone (`2026-08-01T22:00:00z`, where only the separator may be lowercase).
 
-`nullable` also shapes provisioned schema: the django adapter emits `null=True`. it does the same for any non-text field that is not `required`, since a django column without `null=True` is NOT NULL whatever the form layer says. optional text fields hold the empty string instead, and optional `json`/`list`/`map` fields get `default=dict`/`default=list`.
+`nullable` also shapes provisioned schema: the django adapter emits `null=True`, except on a `json`, `list`, `map` or `list_ref` field. it does the same for any non-text field that is not `required`, since a django column without `null=True` is NOT NULL whatever the form layer says. optional text fields hold the empty string instead, and optional `json`/`list`/`map` fields get `default=dict`/`default=list`.
 
-composite types take a further mandatory key alongside `type`: `list` takes `item`, `map` takes `value`, `enum` takes `values`, `ref` and `list_ref` take `target`.
+some types take a further mandatory key alongside `type`: `list` takes `item`, `map` takes `value`, `enum` takes `values`, `ref` and `list_ref` take `target`.
 
 ```yaml
 fields:
@@ -103,14 +103,14 @@ list and map elements are validated as required and non-nullable, so a null insi
 
 ### key field rules
 
-a key field feeds uid derivation (see `docs/map.md`, uid), which constrains its declaration:
+a key field locates an object, and `import` and some map emits mint a uid from it (see `docs/identity.md`), which constrains its declaration:
 
 - it may not be `nullable`: a null has no identity form.
 - it may not be a composite type (`list`, `list_ref`, `map`): there is no scalar identity form.
-- `required` is not consulted; key fields are mandatory.
-- declared again in `fields:`, it must carry the same schema: every consumer of the type would otherwise have to pick a winner, and each would pick its own. an identical duplicate is fine.
+- `required` changes nothing; key fields are mandatory.
+- declared again in `fields:`, it must carry the same schema, `required` and `description` included: every consumer of the type would otherwise have to pick a winner, and each would pick its own. an identical duplicate is fine.
 
-all but the `required` rule are schema-load errors, raised before any object is read.
+all but the `required` rule are validation errors, reported even when the type has no objects.
 
 ### key field shorthand
 
@@ -129,11 +129,13 @@ schema:
 ```
 
 this will get expanded during parsing and any later use of the
-schema will see the full and explicit type dictionary instead.
+schema will see the full and explicit type dictionary instead. each
+name must be declared in `fields`; one that is not, or that is listed
+twice, is an error. a map spec's `schema` takes the shorthand too.
 
 ## relationships
 
-references are expressed by uid strings in `attrs` and validated when the schema declares a `ref` or `list_ref` target.
+references are uids in `key` or `attrs`, written like the object's own `uid`, and validated when the schema declares a `ref` or `list_ref` target.
 
 ```yaml
 objects:
@@ -156,5 +158,5 @@ objects:
 ## matching semantics
 
 - primary match: state store mapping (`uid` -> backend id)
-- fallback match: `key`
+- fallback match: `key`, when no mapping answers or the backend id it names is gone (`plan --no-adopt` turns it off)
 - keys are canonicalized as stable JSON (sorted map) for matching and sorting; any characters are safe in values

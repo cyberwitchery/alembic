@@ -1,17 +1,18 @@
 # engine
 
-the engine is responsible for loading, validating, planning, and applying changes. it is pure/testable and delegates io to adapters.
+the engine is responsible for loading, validating, planning, and applying changes. it delegates backend io to adapters.
 
 ## pipeline
 
 1) load inventory files (supports `include` / `imports`)
 2) validate object envelopes, keys, and schema references
-3) observe backend state via adapter (default scope: desired + schema types). the observation is raw: backend ids must be unique, key ambiguity is data (see `docs/identity.md`, key ambiguity)
-4) bootstrap state mappings by key when missing, or when the backend id they name is gone
+3) observe backend state via adapter (default scope: desired + schema types). the observation is raw: backend ids must be unique, key ambiguity is data (see `docs/identity.md`, key ambiguity). with no deletes to detect, and every declared object bound or `--no-adopt` given, only bound objects are read
+4) bootstrap state mappings by key when missing, or when the backend id they name is gone (not under `--no-adopt`)
 5) plan deterministic operations
-6) provision schema primitives on `apply --provision` (custom fields/custom objects where supported)
+6) provision schema primitives on `apply --provision` (custom fields/custom objects where supported); without it, refuse when the backend's schema preview lists changes
 7) apply operations in dependency order
-8) optionally import canonical inventory from backend state
+
+`import` is a command of its own, not a step after apply (see import below).
 
 a library caller runs the same plan as `alembic plan` with `run_plan` (the backend stamp check, then steps 3-5, plus the schema preview) and the same guarded apply as `alembic apply` with `run_apply` (the backend stamp and stale checks, then steps 6-7).
 
@@ -22,9 +23,12 @@ an object keyed on a ref only matches by key once that ref reads back in uid spa
 validation ensures:
 
 - `uid` is unique
-- `type` is present
-- `key` is unique per type
-- references are resolvable by `uid` when declared in the schema
+- `type` is present and declared in the schema
+- `key` is unique per type, and holds exactly the type's key fields
+- `attrs` holds every `required` field and no undeclared one
+- values match their declared type, `format` and `pattern`
+- references resolve by `uid` to an object of the declared target type
+- the schema and `scope:` are consistent themselves (`docs/ir.md`, `docs/inventory.md`)
 
 validation errors are aggregated and returned as a single failure.
 
@@ -34,16 +38,17 @@ the planner diffs desired ir against observed state and emits:
 
 - `create` ops when the object is missing
 - `update` ops when attrs differ
-- `delete` ops for observed objects not in desired (gated by `--allow-delete`)
+- `delete` ops for observed objects not in desired, within the inventory's `scope:` if it has one (gated by `--allow-delete`)
 
-plans are stable-sorted by type name and key (canonical JSON of the key map).
+plans are stable-sorted by type name, then create, update and delete, then key (canonical JSON of the key map). apply puts them in the order below.
 
 ## apply ordering
 
 apply uses a dependency-aware ordering:
 
-- creates/updates in type order
-- deletes in reverse type order
+- creates and updates first, each after the creates it references
+- then deletes, each before the objects it references
+- operations that do not depend on each other keep the plan's order
 - unresolved create/update refs are retried until convergence or explicit unresolved-ref failure
 
 creates that reference each other in a cycle (netbox's device `primary_ip4` ->
@@ -60,13 +65,13 @@ diffs are computed at the `attrs` field level.
 diffing is **additive-only**: only fields declared in your desired inventory are compared. fields present on the backend but absent from your inventory are left untouched. this means:
 
 - alembic only manages what you declare; unmanaged fields are not cleared.
-- to stop managing a field, remove it from your `attrs`: the backend keeps its current value.
+- to stop managing a field, remove it from your `attrs`: the backend keeps its current value. a `required` field cannot be left out.
 - to clear a field, set it to `null` (sends a null patch to the backend). the field must be declared `nullable: true`; without it a null fails validation.
 - this is intentional: you can layer alembic alongside manual backend edits on fields you do not declare.
 
 comparison is type-aware: for a field declared `int` or `float`, values are compared by numeric value (and `list`/`map` fields elementwise), so a backend that returns `1.0` or `"1"` for an int you wrote as `1` does not produce a perpetual update. every other type compares exactly.
 
-an update writes the full declared projection: apply sends every declared field of the object, not only the fields the plan's `changes` listed. `changes` is the plan-time diff against the observation, recorded for review. apply refuses a plan the backend drifted away from (see `docs/cli.md`, apply); under `--no-stale-check`, it re-asserts declared fields the plan never mentioned. undeclared fields stay untouched either way.
+an update writes the full declared projection: apply sends every declared field of the object, not only the fields the plan's `changes` listed. `changes` is the plan-time diff against the observation, recorded for review. apply refuses a plan the backend drifted away from (see `docs/cli.md`, apply); under `--no-stale-check`, it re-asserts declared fields the plan never mentioned. undeclared fields stay untouched either way, unless the generic adapter is set to `update_method: PUT` and the api takes that as the whole object.
 
 ## import
 

@@ -7,6 +7,12 @@ the objects as a fixture.
 
 for a worked end-to-end run, see `docs/examples/03-django-dcim.md`.
 
+## requirements
+
+`python` must be able to import django and djangorestframework, and the first
+run needs `django-admin` on `PATH`. activating the virtualenv that holds them
+covers both.
+
 ## backend config
 
 ```yaml
@@ -23,7 +29,7 @@ app: dcim_app
 | `app` | `alembic_app` | django app name |
 | `python` | `python3` | interpreter used for `manage.py` and to detect optional packages |
 | `no_migrate` | `false` | skip `migrate` and `loaddata`, so the app is generated but no database is written |
-| `no_admin` | `false` | skip admin registration |
+| `no_admin` | `false` | skip admin registration; set it before the first run, since it does not remove what an earlier one registered |
 
 `--backend django` without a config file takes every default, so it writes to
 `./out`. the backend's state identity is `output` as written (`docs/state.md`),
@@ -44,26 +50,32 @@ a silently ignored key. that matters most for the two booleans: a discarded
   the backend holds, so over this backend it would report every declared object
   missing on every run, having read nothing. plain `plan` is unaffected.
 - the adapter provisions no backend schema of its own; the generated migrations
-  are the schema. `preview` reports nothing to provision, rather than a
-  capability gap.
+  are the schema. the schema preview is always empty, so `plan` shows none.
 - the ir uid is the model's primary key, so re-running `apply` converges the
   existing rows instead of duplicating them. objects removed from the inventory
   stay in the app's database.
+- `apply` creates the project and app when they are missing, writes the
+  generated files, and runs `check`, `makemigrations`, `migrate` and `loaddata`.
+  each type is then served at `/api/<class name, lowercased and plural>/`:
+  `dcim.site` at `/api/dcimsites/`.
 
 ## generated files
 
 the `generated_*.py` files (`generated_models.py`, `generated_admin.py`,
 `generated_serializers.py`, `generated_views.py`, `generated_urls.py`) and the
-`<app>/fixtures/alembic.json` fixture are rewritten on every run. everything else the scaffold
-creates is yours to edit: treat the app as a starting point, not an artifact to
-regenerate over.
+`<app>/fixtures/alembic.json` fixture are rewritten on every run. everything
+else the scaffold creates is yours to edit: treat the app as a starting point,
+not an artifact to regenerate over. a run still adds the `INSTALLED_APPS`
+entries, the `REST_FRAMEWORK` settings and the api route it finds missing, and
+`makemigrations` adds a migration when the models changed.
 
 ## declared constraints
 
 a scalar field carries what it declares: `format:` and `pattern:` become
 `RegexValidator`s, a `cidr`, `prefix` or `mac` type becomes one from its own
-format, an `enum` becomes the field's `choices`, and `uuid` and `slug` get the
-django fields that already check them.
+format unless the field declares its own `format:` or `pattern:`, an `enum` becomes
+the field's `choices`, and `uuid` and `slug` get the django fields that already
+check them.
 
 a `list` is a `JSONField`, which has no native element type, so a declared
 element is carried as a member check (`_ListMembers`) instead: a `list` of
@@ -87,26 +99,32 @@ exact. a `ref` element takes the uid spellings `validate` parses; resolving one
 against the inventory is the half the generated app cannot see. a `map` field
 itself, as opposed to a `map` element, stays plain json.
 
-no check is stricter than `validate`, so nothing alembic accepts is rejected
-here. the member checks that are looser are looser in a stated way: a `cidr` or
-`prefix` member is held to the regex a backend would install for that format,
-which is deliberately wider than the parse `validate` runs; a nested
-collection's entries go unread; a `ref` member is parsed but not resolved; and
-an element carrying no check takes the null member `validate` refuses
-everywhere. a member check matches a format regex in full, while a scalar keeps
-django's `RegexValidator`, which searches, as `validate` does for a `pattern:`
-of your own.
+no member check is stricter than `validate`, but the django fields themselves
+are in a few places: an `ip_address` takes no mask, a `slug` at most 50
+characters, any other one-line text at most 255, and a required field refuses
+`""`, `[]` and `{}`. the member checks that are looser are looser in a stated
+way: a `cidr` or `prefix` member is held to the regex a backend would install
+for that format, which is deliberately wider than the parse `validate` runs; a
+nested collection's entries go unread; a `ref` member is parsed but not
+resolved; and an element carrying no check takes the null member `validate`
+refuses everywhere. a member check matches a format regex in full, while a
+scalar keeps django's `RegexValidator`, which searches, as `validate` does for a
+`pattern:` of your own.
 
 the checks run on `full_clean()` and on the drf serializers, so the generated
 api enforces them. django does not run a field's validators on its
 `empty_values`, so an optional field takes `""` or `{}` on `full_clean()`
 whatever it declares. the serializers refuse both on a list, but an optional
-scalar takes `""` there too. `loaddata` does not run validators, so the fixture
-loads whatever `validate` passed.
+text field takes `""` there too. `loaddata` does not run validators, so the
+fixture loads what they would refuse. it stops at what the column cannot hold: a
+`null` in a field that is both `required` and `nullable` fails the apply when
+its type is `json`, `list` or `map`.
 
 ## optional packages
 
-the generated app only declares what the target interpreter can honour:
+the generated app only declares what the target interpreter can honour. install
+these before the first apply: `REST_FRAMEWORK` is written to the settings once,
+and a package added later needs its entry there by hand.
 
 | installed | you get |
 | --- | --- |
@@ -115,14 +133,15 @@ the generated app only declares what the target interpreter can honour:
 | `drf-spectacular` | an openapi schema at `/api/schema/` and docs at `/api/docs/` |
 
 `search_fields` covers text columns only, since the `icontains` lookup has no
-postgres operator for uuid or inet columns, and json columns stay out of
-`filterset_fields` because django-filter cannot resolve them.
+postgres operator for uuid or inet columns. `text` and json columns stay out of
+`filterset_fields`; django-filter cannot resolve a json one.
 
 ## name rules
 
 field and type names are interpolated into python source verbatim, so the
 adapter rejects names django or python would break on. every violation in the
-schema is collected into one error. a name is rejected when it:
+schema is collected into one error. only `apply` checks them, after it has
+created the empty project and app. a name is rejected when it:
 
 - is not a valid python identifier, or is a python keyword
 - is `uid`, `key`, or `attrs`, which would shadow the generated model attributes
@@ -140,4 +159,7 @@ two structural rejections apply to the schema as a whole:
 ## known limitations
 
 - the generated app is a scaffold. schema changes regenerate the models, but
-  reconciling them with migrations you have already applied is yours.
+  reconciling them with migrations you have already applied is yours. `apply`
+  runs `makemigrations` without a terminal, so a change it asks about, such as a
+  new required field, fails the run: run `python manage.py makemigrations` in
+  the output directory, answer it, and apply again.

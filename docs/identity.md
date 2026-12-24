@@ -10,7 +10,8 @@ else in this page follows from that law.
 - the `uid` is the object's identity: immutable, opaque, a uuid.
 - the `key` is the object's locator: the human-readable natural key used to
   find the object's copy on a backend and to adopt existing backend objects.
-  keys are mutable; renaming a key is an ordinary update.
+  keys are mutable; renaming a key is an ordinary update, as long as `attrs`
+  carries the key field too: only `attrs` is diffed and written.
 
 one field cannot be both the immutable identity and the mutable natural key,
 which is why the envelope carries both.
@@ -35,8 +36,10 @@ exactly one of four ways:
 3. **inherited**: a one-to-one `map` emit and `emit: passthrough` carry the
    source uid unchanged. the emitted object is the same logical object in
    another vocabulary.
-4. **declared**: a multi-emit declares every emitted object's uid explicitly;
-   a group emit's identity defaults to its group value.
+4. **declared**: an explicit `uid:` in a map spec, required on every emit of a
+   multi-emit and on every `objects:` entry. `uid: target`, and a group emit
+   without a `uid:`, mint from the rendered `(type, key)` instead, so another
+   key there is another object.
 
 `uid_v5(type, key)` is a minting convention, not a live identity function:
 after the mint, key changes never touch the uid.
@@ -66,14 +69,16 @@ aggregates grouped by a bare value, and stateless import.
   list included, so reshaping `emit:` into a list cannot silently change
   identity. `uid: "${uid}"` marks the continuing object of a split; siblings
   anchor on the source (`stable: "${uid}#mgmt"`) or their own defining value.
-- **passthrough** is genuinely unchanged: key, attrs, and uid.
+- **passthrough** keeps key, attrs, and uid; only a ref to an object another
+  rule re-identified is rewritten.
 - **`group_by`** emits keep value identity: the aggregate is its group value,
   membership changes move nothing, and renaming the group value is a
   re-creation. grouping by a *ref* anchors the aggregate on the referenced
   object's uid, which survives the referent's renames; that is the pattern for
   aggregates that deserve durable identity.
-- rule names, emit order, and file layout are never identity-bearing. the only
-  identity-bearing text in a spec is the `uid:` expression itself.
+- rule names, emit order, and file layout are never identity-bearing. outside
+  `uid: target` and group emits, the only identity-bearing text in a spec is the
+  `uid:` expression itself.
 
 ## import
 
@@ -105,19 +110,21 @@ that conflicts with a backend object of the same key, because the object
 appeared after the plan was made or an earlier run created it, binds that
 object only if the plan adopted by key: apply then reports it like `plan` does,
 `adopted N existing object(s) by key at apply` on stderr and `"adopted": true`
-on its entry in the apply report. under a `--no-adopt` plan the create fails
-instead, naming the object, and nothing is bound. a built-in writer is refused
-at that create, before any operation that references it runs. an external
-adapter runs its whole write before apply sees the report, so the operations
-after the conflict have run by the time apply refuses, and nothing the adapter
-wrote is bound. the objects its creates made stay on the backend unbound, so a
-re-run of the same plan sends those creates again, an adapter that adopts on a
-conflict reports them `adopted`, and the re-run is refused too. to go on,
-remove the objects that refusal names, or plan again without `--no-adopt`. the
-built-in writers each detect the conflict their own way (netbox and nautobot a
-400 or 409 naming a unique or existing object, generic a 409, infrahub any
-failed create) and then look up the one object with the declared key; the
-engine makes the decision.
+on its entry in the apply report. the stale check (`docs/cli.md`, apply) comes
+first, and refuses when that object's declared attrs differ; binding writes no
+attrs, so under `--no-stale-check` a difference is left to the next plan. under
+a `--no-adopt` plan the create fails instead, naming the object, and nothing is
+bound. a built-in writer is refused at that create, before any operation that
+references it runs. an external adapter runs its whole write before apply sees
+the report, so the operations after the conflict have run by the time apply
+refuses, and nothing the adapter wrote is bound. the objects its creates made
+stay on the backend unbound, so a re-run of the same plan sends those creates
+again, an adapter that adopts on a conflict reports them `adopted`, and the
+re-run is refused too. to go on, remove the objects that refusal names, or plan
+again without `--no-adopt`. the built-in writers each detect the conflict their
+own way (netbox and nautobot a 400 or 409 naming a unique or existing object,
+generic a 409, infrahub any failed create) and then look up the one object with
+the declared key; the engine makes the decision.
 
 adoption also settles the refs that point at what it binds. a ref to an object
 state did not know reads as the uid its key derives; once adoption binds the
@@ -151,11 +158,14 @@ retype (create the new materialization, then delete the old):
   dcim.site {"slug":"fra1"} -> location.site {"slug":"fra1"}
 ```
 
+that takes `--allow-delete` and the old type still declared in the schema. a type
+the schema drops is not read, so its object stays on the backend, unreported.
+
 apply is not atomic: the create lands first, then the delete, and both
 materializations coexist in between. a run interrupted after the create
 resumes by re-issuing the delete. if the backend cannot host both at once (a
 uniqueness rule spanning the two types), the create fails and nothing is
-deleted; converge in two runs.
+deleted; delete the old object in one run and declare the new one in the next.
 
 ## designing keys
 
@@ -171,6 +181,6 @@ dcim.interface:
     name: {type: string}
 ```
 
-a ref-typed key field holds the target's uid, and the engine resolves
+a ref-typed key field holds the target's uid, and the adapter resolves
 ref-keyed identity within a single read. renaming the parent changes no uid
 and cascades nothing.

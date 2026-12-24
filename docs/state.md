@@ -29,8 +29,10 @@ the uid (uuid) is always a string. the backend id can be either an integer
 the adapter kind plus a stable instance identity, derived from the backend
 config (the normalized endpoint url for the http adapters, the output
 directory for django, a config fingerprint for external adapters) or set
-explicitly with `instance:` in the backend config. an `instance:` survives an
-endpoint rename; without one, a moved endpoint reads as a different backend.
+explicitly with `instance:` in the backend config, which django and peeringdb do
+not take. an `instance:` survives an endpoint rename; without one, a moved
+endpoint reads as a different backend. infrahub's `branch:` is not part of the
+identity, so give each branch its own `instance:`.
 
 ## backend scoping
 
@@ -65,8 +67,9 @@ endpoint rename; without one, a moved endpoint reads as a different backend.
   answered to, and drops that uid from the file.
 - a file mapping one backend id to several uids answers with one of them, and loading drops none
   of them, so the rename stability above survives until the inventory claims a uid. each such
-  backend id is logged when the file loads. only `plan -o` persists the repair; `--report` and
-  `--dry-run` save nothing, so the file comes back doubled and logs again.
+  backend id is logged when the file loads. `plan -o` persists the repair when the inventory
+  claims a uid other than the one that answers, and `apply` for each object it writes; until
+  then the file stays doubled and logs again.
 - when no mapping answers for a declared object, or the backend id it names is
   gone, `plan` adopts the observed backend object matching its key (canonical
   JSON form). adoption writes identity memory, so every adoption and every
@@ -79,18 +82,19 @@ endpoint rename; without one, a moved endpoint reads as a different backend.
 
 ## concurrency
 
-for the local backend, a run that loads identity state takes an advisory lock on
-a sidecar `<state>.lock` file next to the state file and holds it for its whole
-lifetime, so two runs cannot load it and race to save, silently clobbering each
-other's mappings. `import`, `plan --report`, and `plan --dry-run` take it shared
-because they never save state. a plan that writes a plan file
-and `apply` take it exclusive and save state. `validate`, `map`, and stateless
-import do not load state or take its lock. neither lock kind starts while an
-incompatible holder has it: the refused run fails fast with `another alembic run
-holds the state lock` instead of waiting. the lock releases when the run exits
-(the `.lock` file is left in place and reused). the postgres backend instead uses
-optimistic concurrency via `loaded_version`, failing a save whose base version
-changed underneath it.
+for the local backend, a run that loads identity state takes an advisory lock
+on a sidecar `<state>.lock` file next to the state file and holds it for its
+whole lifetime, so two runs cannot load it and race to save, silently
+clobbering each other's mappings. `import`, `plan --report`, and
+`plan --dry-run` take it shared because they never save state. a plan that
+writes a plan file and `apply` take it exclusive and save state. `validate`,
+`map`, and stateless import do not load state or take its lock. neither lock
+kind starts while an incompatible holder has it: the refused run fails fast
+with `another alembic run holds the state lock` instead of waiting,
+`plan --dry-run | apply -p -` included. the lock releases when the run exits
+(the `.lock` file is left in place and reused). the postgres backend instead
+uses optimistic concurrency via `loaded_version`, failing a save whose base
+version changed underneath it.
 
 ## backend selection
 
@@ -98,6 +102,8 @@ use environment variables to select a state backend:
 
 - `ALEMBIC_STATE_BACKEND=local` (default) or `file`
 - `ALEMBIC_STATE_PATH=/path/to/state.json` (optional override for local backend)
+- `ALEMBIC_JOURNAL_DIR=/path/to/dir` (optional apply journal directory for the
+  local backend, default `.alembic/`)
 - `ALEMBIC_STATE_BACKEND=postgres`
 - `ALEMBIC_STATE_POSTGRES_URL=postgres://user:pass@host:5432/dbname`
 - `ALEMBIC_STATE_KEY=my-workspace` (optional workspace namespace; the row key is `<workspace>/<adapter>-<hash>`, default workspace `default`)
@@ -106,7 +112,7 @@ use environment variables to select a state backend:
 
 the postgres backend stores the same stamped document as the file backend in
 `alembic_state(state_key, payload, updated_at, loaded_version)`, and the same
-backend-mismatch and unstamped-state rules apply per `state_key`.  the
+backend-mismatch and unstamped-state rules apply per `state_key`. the
 table can be pre-provisioned (recommended if the runtime user lacks
 DDL privileges). otherwise, the runtime will create it on first
 connection.
@@ -120,9 +126,11 @@ CREATE TABLE IF NOT EXISTS alembic_state (
 );
 ```
 
-apply journals follow the state backend: with postgres they are kept in
-`alembic_journal`, one row per planned create or update, keyed by the state row key
-and a hash of the plan. it is created on first use the same way, or pre-provisioned:
+apply journals follow the state backend: with local state they are files under
+`.alembic/` or `ALEMBIC_JOURNAL_DIR`, and with postgres they are kept in
+`alembic_journal`, one row per planned create or update, keyed by the state row
+key and a hash of the plan. it is created on first use the same way, or
+pre-provisioned:
 
 ```sql
 CREATE TABLE IF NOT EXISTS alembic_journal (

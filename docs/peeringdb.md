@@ -33,8 +33,8 @@ absent.
 
 ## attrs and keys
 
-- the upstream record is serialized whole into attrs, so a field peeringdb returns is
-  an attr whether the schema declares it or not.
+- attrs are the fields the `peeringdb-rs` client knows, whether the schema declares them or
+  not. one peeringdb leaves out is `null`, and one the client does not know is dropped.
 - the key is built from the schema's declared key fields, so the schema you write
   decides object identity. a key field missing from the record is an error.
 - `backend_id` is peeringdb's own integer id.
@@ -47,6 +47,7 @@ that state doesn't bind. note that the following situations still
 require a full read:
 
 - `import`
+- `plan --report`
 - `plan` with `--allow-delete`
 - `plan` while a declared object is not yet bound in state, or is
   bound to an id peeringdb no longer returns, unless `--no-adopt` is set

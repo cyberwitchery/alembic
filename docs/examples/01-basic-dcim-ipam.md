@@ -103,7 +103,7 @@ alembic plan -f /tmp/netbox.json -o /tmp/plan.json \
   --backend-config "$BACKEND_CONFIG"
 
 alembic apply -p /tmp/plan.json \
-  --backend-config "$BACKEND_CONFIG" --allow-delete
+  --backend-config "$BACKEND_CONFIG"
 ```
 
 ## notes

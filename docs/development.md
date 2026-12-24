@@ -127,7 +127,6 @@ cargo llvm-cov --workspace --all-features --fail-under-lines 80 \
   --ignore-filename-regex "netbox\\.rs/"
 ```
 
-
 ## ci
 
 ```bash
@@ -135,7 +134,7 @@ cargo llvm-cov --workspace --all-features --fail-under-lines 80 \
 ```
 
 - runs the same steps as ci: the release publish list and changelog fragment checks, fmt, clippy, cargo-deny, docs, one instrumented test and coverage pass, the agent fixtures, and the no-backend documented examples
-- the ci workflow also checks the unsafe budget against `unsafe-budget.lock` and runs the shared sbom workflow in report mode; `ci.sh` runs neither
+- the ci workflow also runs `cargo test -p alembic-adapter-sdk --lib` (the sdk without its postgres feature), checks the unsafe budget against `unsafe-budget.lock` and runs the shared sbom workflow in report mode; `ci.sh` runs none of them
 - the e2e workflow runs `scripts/e2e_netbox_infrahub.sh` and `scripts/e2e_nautobot.sh` weekly, on demand, and on a pull request that changes what it runs; miri runs `alembic-core`'s tests weekly and on demand
 - needs `cargo-deny` and `cargo-llvm-cov` on the path, and django + djangorestframework + django-filter + drf-spectacular importable from `ALEMBIC_DJANGO_PYTHON`, which defaults to `python3`; exits with an install hint without any of them
 - the postgres state store tests no-op unless `ALEMBIC_TEST_POSTGRES_URL` is set; ci runs them against a service
@@ -147,5 +146,8 @@ cargo llvm-cov --workspace --all-features --fail-under-lines 80 \
   `scripts/changelog.sh release <version>` and commit the result before
   tagging: it moves them into `CHANGELOG.md`, which the publish workflow reads
   the release notes from.
+- the same commit bumps the version in every crate's `Cargo.toml`, in the workspace
+  dependencies in the root one, in `Cargo.lock` and in the `version --json` example in
+  `docs/cli.md`, and regenerates `sbom/`, which gates the release.
 - tag a release with `v*` to trigger the publish workflow.
 - ensure `CARGO_REGISTRY_TOKEN` is set in repository secrets.

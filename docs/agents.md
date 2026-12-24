@@ -63,16 +63,16 @@ pins documentation to its version tag. an unreleased build from a Git checkout
 pins it to that commit, or to `main` when the checkout is dirty, and identifies
 itself as unreleased in the stamp.
 
-re-run `alembic skill install` after upgrading alembic.
+re-run `alembic skill install alembic` after upgrading alembic.
 
 ## exercising it
 
 instructions that only sound complete are not evidence, so the invariants are
-checked against artifacts instead. `fixtures/agent/` holds a file-backed external
-adapter (`docs/external-adapters.md`) standing in for a backend, plus one
-inventory per invariant: each is the starting intent with a single deliberate
-edit. `scripts/agent_fixtures.sh` runs them offline and asserts what the cli did
--- the plan's ops, the drift report's categories, the backend store, and the
+checked against artifacts instead. `fixtures/agent/` holds a file-backed
+external adapter (`docs/external-adapters.md`) standing in for a backend, plus
+one inventory per edit: each is the starting intent with a single deliberate
+change. `scripts/agent_fixtures.sh` runs them offline and asserts what the cli
+did -- the plan's ops, the drift report's categories, the backend store, and the
 adapter's method log:
 
 ```bash

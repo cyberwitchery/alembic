@@ -35,6 +35,9 @@ app: dcim_app
 
 ## commands
 
+activate the virtualenv that holds django and djangorestframework first: `apply` runs
+`python3` and `django-admin` from `PATH`.
+
 django cannot report existing state, so `plan` produces an all-creates plan (one
 op per object), and `apply` generates the app:
 
@@ -54,7 +57,8 @@ app is serving the inventory at `/api/` and `/admin/` on the first run.
 
 ## optional packages
 
-the generated app only declares what the target interpreter can honour:
+the generated app only declares what the target interpreter can honour, so install
+these before the first apply:
 
 | installed | you get |
 | --- | --- |
@@ -69,7 +73,7 @@ the generated app only declares what the target interpreter can honour:
 - the ir uid is the primary key, so relations carry over unchanged and
   re-running `apply` converges the rows instead of duplicating them.
 - treat it as a scaffold: generate once, then customize the app. the
-  `generated_*.py` files are rewritten on every run, the rest is yours.
+  `generated_*.py` files and the fixture are rewritten on every run, the rest is yours.
 - because the backend only emits, there is no drift to observe; re-running
   regenerates from the model. objects removed from the inventory stay in the
   app's database.

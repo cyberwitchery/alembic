@@ -65,8 +65,9 @@ backend adapters are configured via a yaml file passed with `--backend-config`.
 unknown keys are rejected: a typo'd option is a parse error naming the field,
 not a silently ignored key that leaves the default in place.
 
-every backend config also takes an optional `instance:`, a stable name for the
-backend instance the state file answers to (see `docs/state.md`); without it
+every backend config but django's and peeringdb's also takes an optional
+`instance:`, a stable name for the backend instance the state file answers to
+(see `docs/state.md`); without it
 the identity derives from the config (the normalized url, the output
 directory, or a config fingerprint for external adapters).
 
@@ -87,7 +88,7 @@ token: infrahub_xxx_replace_me
 schema:
   mode: infrahubctl
   schema_path: ./schema/alembic.generated.yaml
-  infrahubctl_path: ./scripts/infrahubctl
+  infrahubctl_path: ./scripts/infrahubctl_docker.sh
 ```
 
 generic:
@@ -129,7 +130,7 @@ for example, with a backend config for a custom external adapter in
 `./plugins/my_adapter.yaml`:
 
 ```bash
-$ alembic apply --backend my_adapter
+$ alembic apply --backend my_adapter -p plan.json
 ```
 
 plugins should not be sharing names with the built-in adapters, doing so
@@ -247,19 +248,15 @@ deliberately no write-back mode (#56).
 
 ```bash
 alembic apply -p plan.json \
-  --backend-config examples/backend-netbox.yaml \
-  --allow-delete
+  --backend-config examples/backend-netbox.yaml
 
 alembic apply -p plan.json -o apply-report.json \
-  --backend-config examples/backend-infrahub.yaml \
-  --allow-delete
+  --backend-config examples/backend-infrahub.yaml
 
-alembic plan -f examples/inventory.yaml --dry-run \
-  --backend-config examples/backend-netbox.yaml | \
-  alembic apply -p - --backend-config examples/backend-netbox.yaml
+alembic apply -p - --backend-config examples/backend-netbox.yaml <plan.json
 ```
 
-- applies a plan file, read as yaml when its path ends in `.yaml` or `.yml` and as json otherwise; `-p -` reads a json plan from stdin, matching the json emitted by `plan --dry-run`
+- applies a plan file, read as yaml when its path ends in `.yaml` or `.yml` and as json otherwise; `-p -` reads a json plan from stdin, matching the json emitted by `plan --dry-run`. with local state, do not pipe one into the other: both need the state lock, so one of them is refused (see [state](state.md#concurrency))
 - says on stderr which state it loaded, in `plan`'s `state:` line
 - before writing, checks that the backend still holds what the plan was diffed against: the plan's objects are diffed again against the backend as it is now, adopting by key only if the plan did (`adopt_by_key` in `docs/plan.md`), and every operation that diff needs has to be one the plan holds, with the same `from` values. otherwise apply refuses, naming each object and what moved (`dcim.site {"slug":"fra1"}: \`name\` is "C", planned against "A"`, or a create whose object now exists), and writes nothing, exiting `65`; re-plan and review again. an operation the diff no longer needs was applied already (an interrupted run, or the same edit by hand) and is not a conflict, so resuming works unchanged; a list or map of refs that a create left to a later update may hold part of what the plan puts there. an update whose object was recreated under another backend id is refused even so, unless it changes a key field, which moves the id itself on a backend whose ids are the names. deletes are not checked, since an object already gone is the delete applied, and a write-only backend observes nothing to check. the check reads what `plan` reads for the plan's types, so it costs about one observation; `--no-stale-check` skips it
 - an applied update re-asserts every declared field of its object, not only the changes the plan listed: a backend edit to a declared field between plan and apply is converged back under `--no-stale-check`, and approving an update under `--interactive` approves that full write. undeclared fields stay untouched (`docs/engine.md`, diff rules)
@@ -289,14 +286,14 @@ alembic plan -f examples/inventory.yaml --dry-run \
   that can write, read+write or write-only; for netbox this can create custom
   fields, custom object types, and custom object type fields when supported. a
   backend that provisions nothing (django) reports nothing. without
-  `--provision`, a plan whose `schema_preview` lists changes is refused before
-  anything is written
+  `--provision`, apply asks the backend for its schema preview again and refuses,
+  before anything is written, when it lists changes or the backend cannot preview
 - infrahub provisioning can generate and load a schema file when
   configured in the backend config
-- `-o`/`--output` writes the apply report as json, or yaml for a `.yaml`/`.yml` path (optional; without it apply writes no artifact, as before)
+- `-o`/`--output` writes the apply report as json, or yaml for a `.yaml`/`.yml` path (optional; without it apply writes no artifact)
 - a create that conflicts with a backend object of the same key binds it only when the plan adopted by key, and says so: `adopted N existing object(s) by key at apply` on stderr, one line per object, and `"adopted": true` on its report entry. under a `--no-adopt` plan the create fails and nothing is bound: a built-in writer stops at that create, and an external adapter's whole write has run by the time apply refuses (`docs/identity.md`)
 
-note that apply has no transaction semantics. writes land on the backend one at a time and there is no rollback, so a crash partway through leaves backend objects behind with no corresponding cleanup. state is saved once, after the whole apply returns, not per write; the journal is what carries a crashed run's progress until then (see below).
+note that apply has no transaction semantics. writes land on the backend as they are sent, one object at a time or in bulk (netbox, up to 100 objects a request), and there is no rollback, so a crash partway through leaves backend objects behind with no corresponding cleanup. state is saved once, after the whole apply returns, not per write; the journal is what carries a crashed run's progress until then (see below).
 
 ### apply report
 
@@ -392,20 +389,20 @@ means an apply is unfinished.
   ```
 - the journal is removed at the end of the adapter's write, and state is saved just
   after, so a crash in that window leaves the created objects on the backend with
-  neither a journal nor a state mapping naming them; the next run plans them as
-  creates again. that window is one file write wide, against the whole delete phase
-  before this, but it is not zero
+  neither a journal nor a state mapping naming them. the next plan adopts them by
+  key, or under `--no-adopt` plans them as creates again
 - nothing is said when a run fails before applying anything (an unreachable backend,
   say): there is no progress to resume from
 - the journal records the backend id each create or update returned, so the resumed
   run can reference objects the interrupted run created or updated, and their uid to
   backend-id mappings land in state once the plan applies in full. a journal written
   before ids were recorded still resumes, but carries no ids to recover
-- the journal is append-only. an operation's record is written and flushed to disk as
-  it completes, so a process killed mid-apply (sigkill, panic, power loss) still
-  resumes from everything it had applied, not just from an apply that exited through
-  an error. the cost is one append and one fsync per operation, against the backend
-  round trip each one already pays for
+- the journal is append-only. an operation's record is written and flushed to disk once
+  the backend answers it, so a process killed mid-apply (sigkill, panic, power loss)
+  still resumes, not just an apply that exited through an error. what it loses is the
+  request in flight, up to 100 operations when that is a bulk one: they may have landed
+  unrecorded, and the re-run sends them again. the cost is one append and one fsync per
+  operation
 
 ## map
 
@@ -437,7 +434,7 @@ alembic map transform --spec examples/map.yaml site_code '"fra1"'
 observe a backend's live state into the data model.
 
 ```bash
-alembic import -f examples/inventory.yaml -o observed.json \
+alembic import -f examples/nautobot.yaml -o observed.json \
   --backend-config examples/backend-nautobot.yaml
 ```
 
@@ -481,9 +478,9 @@ alembic skill install alembic --dir /srv/intent/.agents/skills
 
 ## completion
 
-this command takes an positional argument with one of the following values:
+this command takes a positional argument with one of the following values:
 `elvish`, `zsh`, `fish`, `bash` or `powershell`. it will print a
-shell completion script to stdout, which can be piped to a suitable
+shell completion script to stdout, to redirect to a suitable
 location.
 
 ```bash
@@ -589,10 +586,12 @@ backend that went away mid-apply still exits `75`, since resuming is the answer.
 - `GENERIC_CONFIG` (path to generic adapter config)
 - `EXTERNAL_COMMAND` (path to external adapter executable)
 - `PEERINGDB_API_KEY`
+- `ALEMBIC_PLUGINS_DIR` (optional plugins directory, default: `./plugins`)
 - `ALEMBIC_STATE_BACKEND` (`local`/`file`/`postgres`, default: `local`)
 - `ALEMBIC_STATE_PATH` (optional local state file path override)
 - `ALEMBIC_STATE_POSTGRES_URL` (required when `ALEMBIC_STATE_BACKEND=postgres`)
 - `ALEMBIC_STATE_KEY` (optional workspace namespace for postgres state rows, default: `default`; the row key is `<workspace>/<adapter>-<hash>`)
 - `ALEMBIC_STATE_POSTGRES_TLS` (`disable`/`require`, default: `disable`)
 - `ALEMBIC_JOURNAL_DIR` (optional apply journal directory, default: `./.alembic`)
+- `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` (optional, see [configuration](configuration.md#proxies))
 - `RUST_LOG` (optional; defaults to `warn`, used by cli tracing output)

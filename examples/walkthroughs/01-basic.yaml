@@ -1,5 +1,5 @@
 # vendor-neutral inventory for docs/examples/01-basic-dcim-ipam.md.
-# names an ip's interface assignment `assigned_interface`; the case study's
+# names an ip's interface assignment `assigned_interface`; the example's
 # netbox map renames it to netbox's `assigned_object`.
 schema:
   types:

@@ -6,13 +6,29 @@ and supported feature set.
 
 ## supported versions
 
-the adapter is built for netbox 4.x. the weekly e2e workflow (`.github/workflows/e2e.yml`,
+the adapter is built for netbox 4.x, and needs a release whose `core/object-types` reports
+`rest_api_endpoint`. the weekly e2e workflow (`.github/workflows/e2e.yml`,
 `scripts/e2e_netbox_infrahub.sh`) runs against `docker.io/netboxcommunity/netbox:v4.7.4`,
 which is the version it is validated against. use that pin when reporting a compatibility issue.
 
-- the contract that pins a version is the `object_types.rest_api_endpoint` mapping documented below: every object type resolves to exactly one endpoint, so an endpoint rename or removal breaks observe and plan against this pin.
-- a netbox release that adds a required field for any supported type, renames or removes an existing rest endpoint, or drops a feature advertised in the `features` set is incompatible with v4.7.4. report it as such rather than assuming it works.
+- the contract that pins a version is the `object_types.rest_api_endpoint` mapping documented
+  below: the adapter reads every type's endpoint from there, so it follows an endpoint that
+  moved, while a renamed type, or one that lost its endpoint, breaks observe and plan.
+- a netbox release that adds a required field for any supported type, renames a type, removes
+  its rest endpoint, or drops a feature advertised in the `features` set is incompatible with
+  v4.7.4. report it as such rather than assuming it works.
 - validate the change against `docker.io/netboxcommunity/netbox:v4.7.4` before filing the report; only call it an incompatibility once it fails there too, so a local setup difference does not masquerade as a netbox regression.
+
+## credentials
+
+the adapter requires `NETBOX_URL`, the base url of the netbox instance, and `NETBOX_TOKEN`,
+a valid api token, from the environment or a backend config file:
+
+```yaml
+backend: netbox
+url: https://netbox.example.com
+token: nbt_xxx_replace_me
+```
 
 ## object types and endpoints
 
@@ -31,49 +47,74 @@ which is the version it is validated against. use that pin when reporting a comp
 - nested references should be provided as alembic uids (string UUIDs). the adapter resolves those
   to backend integer ids before sending requests, including refs nested in list and map fields.
 - if a referenced uid cannot be resolved (not in state or created earlier in the same apply),
-  apply fails with a missing reference error.
+  apply writes the other creates and updates and then fails with `unresolved references`.
+- a ref field netbox does not have fails the plan (`ipam.prefix has no field site: netbox would
+  drop it on write`), since `ref` fields are never provisioned on a native type.
 - apply sends creates, updates and deletes of one type in bulk requests of up to 100 objects,
   which netbox writes all or nothing. a batch netbox refuses is sent again one object at a time.
 
+## generic foreign keys
+
+netbox writes a generic foreign key (an ip address's `assigned_object`, a prefix's `scope`)
+as a content type and an id. declare it as one `ref` under that name, or as a `list_ref`
+for a cable's `a_terminations` and `b_terminations`; the content type follows from the
+ref's target:
+
+```yaml
+ipam.ipaddress:
+  key: {address: {type: string}}
+  fields:
+    address: {type: string}
+    assigned_object: {type: ref, target: dcim.interface}
+```
+
+a ref has one target, so one declaration covers one kind of object.
+
 ## keys and matching
 
-- keys are used to bootstrap state when no mapping exists.
+- keys are used to bootstrap state when no mapping answers.
 - keys are structured maps; the adapter uses the schema key fields when observing objects.
-- key fields are used as query filters when resolving backend ids for updates/deletes.
+- updates and deletes go by backend id. key fields are query filters when a create conflicts,
+  and for an update or delete that carries no id.
 - key matching uses the canonical JSON form of the key map.
 
 ## custom fields and tags
 
 - observe flattens `custom_fields` and `tags` into `attrs` for diffing and import.
-- on apply, custom fields and tags are only sent when the object type advertises support
-  via the `features` set.
-- provisioning creates missing custom fields on apply and converges existing ones;
+- whether a type takes custom fields and tags is what its `features` say. tags on a type
+  without them fail the apply (`<type> does not support tags`). a field netbox does not know
+  on a type without custom fields is not provisioned, and netbox ignores it on write, so it
+  shows as a change on every plan: do not declare it.
+- `apply --provision` creates missing custom fields and converges existing ones;
   the schema preview reports both.
+- a field is native when the endpoint's `OPTIONS` metadata, or an existing object, shows it.
+  netbox gives the metadata only to a token that may create there. without either, `plan`
+  reports `schema preview failed: cannot tell which fields of <type> are netbox's` and
+  `apply` fails.
 - a declared `pattern:` on a text-typed field is provisioned as the custom field's
   `validation_regex`, and a declared `format:`, or the format a `uuid`, `cidr`, `prefix`,
-  `mac` or `slug` type carries, is provisioned the same way when no `pattern:` overrides
-  it, so the backend enforces them too. a field the backend already has is
-  converged onto the properties alembic declares: `description` and
-  `validation_regex` are patched when they differ from the schema, and `required`
-  is set when the schema declares it. a `required: false` reads the same as an
-  omitted one, so `required` is only ever tightened, never relaxed. nothing else is
-  written -- the field's type is left alone, and a property the schema does not
-  declare keeps whatever the backend holds. one backend field can carry several
-  content types: when two declared types share one, a property only one of them
-  declares is taken as declared, since the other is silent about it rather than
-  opposed to it, so the silent type's objects are held to that constraint at the
-  backend too. two that declare the same property differently cannot both be
-  honoured, so the run fails naming both rather than writing two patches to one
-  field. the type is checked the same way though it is never written, since the
-  field has only one. a declared `required: false` is silent in that sense, so
-  `required` is their union: a field the two disagree about is required for both.
-  a shared field is only ever one netbox already attaches to both types, because
-  alembic's own create carries a single content type, so a field netbox holds
-  against only one of the two declared types is not converged for the other and
-  that declaration's create is rejected as a duplicate name. the schema preview
-  reports the same updates under `provision.updated_fields`, each naming the
-  property and both sides (`dcim.site.tier: validation_regex "" -> "^[a-z]+$"`),
-  so an update to a field this run did not create is read before it is written.
+  `mac` or `slug` type carries, is provisioned the same way when no `pattern:` overrides it,
+  so the backend enforces them too. a field the backend already has is converged onto the
+  properties alembic declares: `description` and `validation_regex` are patched when they
+  differ from the schema, and `required` is set when the schema declares it. a
+  `required: false` reads the same as an omitted one, so `required` is only ever tightened,
+  never relaxed. nothing else is written -- the field's type is left alone, and a property
+  the schema does not declare keeps whatever the backend holds. one backend field can carry
+  several content types: when two declared types share one, a property only one of them
+  declares is taken as declared, since the other is silent about it rather than opposed to
+  it, so the silent type's objects are held to that constraint at the backend too. two that
+  declare the same property differently cannot both be honoured, so the apply fails naming
+  both rather than writing two patches to one field, and `plan` reports
+  `schema preview failed`. the type is checked the same way though it is never written, since
+  the field has only one. a declared `required: false` is silent in that sense, so `required`
+  is their union: a field the two disagree about is required for both. a shared field is only
+  ever one netbox already attaches to both types, because alembic's own create carries a
+  single content type: a field new to both, or one netbox holds against only one of them, is
+  created for the first and rejected as a duplicate name for the other, on every run. attach
+  the second type to the field in netbox first. the schema preview and the apply report list
+  the same updates under `updated_fields`, each naming the property and both sides
+  (`dcim.site.tier: validation_regex "" -> "^[a-z]+$"`), so an update to a field this run did
+  not create is read before it is written.
 - tags the applied objects reference but the backend lacks are created at apply, not
   during schema provisioning. a successful apply lists them in `provision.created_tags`;
   a tag that already existed is not listed. they are created before the ops, so an apply
@@ -107,7 +148,7 @@ alone, because core rejects an undeclared enum value before a write reaches netb
 field the backend already has converges through whichever set it references, and the
 schema preview names the values it would add (`dcim.site.tier: choices + ["colo"]`).
 one field name is one set, so two types sharing it must declare the same values in the
-same order, or the run fails naming both.
+same order, or the apply fails naming both.
 
 for example, a site field declared as an enum:
 
@@ -138,26 +179,33 @@ provisioning appends it to the set.
 choices are added only to a field netbox holds as a `select` or `multiselect`. a field
 declared an `enum` after it was created as another type is left alone and the run warns
 naming both types: a live field is never retyped. its `required` and `description` still
-converge, and a declared `pattern:` or `format:` is not provisioned on a `select`:
-netbox enforces `validation_regex` on text fields only, and the choices are the
-constraint.
+converge, and a declared `pattern:` or `format:` is not provisioned on a `select`: the
+choices are the constraint.
 
 ## custom objects (netbox custom objects plugin)
 
-if the schema includes types that are not present in netbox core object types, the adapter
-will provision them as custom objects on `apply` using the netbox custom objects plugin:
+if the schema includes types that are not present in netbox core object types, `apply
+--provision` provisions them as custom objects using the netbox custom objects plugin:
 
-- creates custom object types for missing schema types
-- refuses, at plan as at apply, a custom object field name netbox would reject: only
-  letters, digits and `_` are allowed
+- creates custom object types for missing schema types. a misspelled core type is one, so
+  read the schema preview before you provision
+- deletes the custom object types and fields alembic created that the schema no longer
+  declares, with their objects. the preview lists them, and `apply` refuses them without
+  `--allow-delete`. the inventory's `scope:` does not bound this: inventories that share
+  one netbox each have to declare all of its custom object types, or each plans the
+  others' as deletes
+- refuses a custom object field name netbox would reject, as `schema preview failed` at
+  plan and an error at apply: only letters, digits and `_` are allowed
 - creates custom object type fields for schema keys + fields, carrying the same
   `description`, `required` and `validation_regex` a native custom field carries
 - converges a field the type already has onto those three, additively as above: the
   field's type is left alone, and a property the schema does not declare keeps
   whatever the backend holds. a key field is required whatever the schema says. a
   custom object field answers one declaration, so there is no shared-field case to
-  reconcile here. the preview and the apply report the updates under
-  `provision.updated_object_fields`
+  reconcile here. the preview and the apply report list the updates under
+  `updated_object_fields`
+- leaves out `id`, `url`, `display`, `custom_object_type`, `created`, `last_updated` and
+  `tags`, which every custom object already has
 - the custom object type name is the schema type name lowercased with every run of
   non-alphanumerics replaced by `_`, so two declared types that collapse to one name
   (`custom.asset_tag` and `custom.asset.tag`) fail the run rather than sharing a type.
@@ -166,6 +214,7 @@ will provision them as custom objects on `apply` using the netbox custom objects
 - applies objects via `/api/plugins/custom-objects/<custom-object-type>/`
 
 this requires the `netbox-custom-objects` plugin and its REST API endpoints to be available.
+the e2e workflow installs `netboxlabs-netbox-custom-objects` 0.6.1.
 
 ## known limitations
 

@@ -47,10 +47,15 @@ alembic plan -f examples/walkthroughs/custom-model.yaml \
 alembic apply --provision -p /tmp/plan.json --backend-config "$BACKEND_CONFIG"
 ```
 
-`apply --provision` prints what it created, as counts:
+`apply --provision` prints what it created, as counts and then by name:
 
 ```
 provision: 1 object types created, 4 object fields created
+  created ops.maintenance_window
+  created ops.maintenance_window.name
+  created ops.maintenance_window.device
+  created ops.maintenance_window.ends_at
+  created ops.maintenance_window.starts_at
 ```
 
 ## notes
