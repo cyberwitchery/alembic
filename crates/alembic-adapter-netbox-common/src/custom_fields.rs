@@ -1,4 +1,5 @@
-//! which declared custom fields a provision creates, and which it converges.
+//! which declared fields a type has on the backend, which custom fields a provision creates,
+//! and which it converges.
 
 use crate::mapping::{
     custom_field_update_payload, describe_custom_field_update, merge_shared_field_properties,
@@ -80,6 +81,75 @@ pub struct NativeFields {
     pub known: bool,
 }
 
+impl NativeFields {
+    /// the names in a type's `key`, those its endpoint `accepted` and those of a `sample`
+    /// object, each as far as the backend answered.
+    pub fn new<'a>(
+        key: impl IntoIterator<Item = &'a String>,
+        accepted: Option<BTreeSet<String>>,
+        sample: Option<Value>,
+    ) -> Self {
+        let mut names: BTreeSet<String> = key.into_iter().cloned().collect();
+        let mut known = accepted.is_some();
+        names.extend(accepted.into_iter().flatten());
+        if let Some(Value::Object(sample)) = sample {
+            known = true;
+            names.extend(sample.into_iter().map(|(name, _)| name));
+        }
+        Self { names, known }
+    }
+}
+
+/// the fields a create accepts, from an endpoint's answer to OPTIONS. `None` when the answer
+/// does not list them.
+pub fn accepted_fields(options: &Value) -> Option<BTreeSet<String>> {
+    let post = options.pointer("/actions/POST")?.as_object()?;
+    Some(post.keys().cloned().collect())
+}
+
+/// the names of the refs among a type's declared `fields`.
+pub fn declared_refs(fields: &BTreeMap<String, FieldSchema>) -> BTreeSet<String> {
+    fields
+        .iter()
+        .filter(|(_, field)| is_ref(field))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// refuse the declared `refs` that a type has neither among the fields its endpoint `accepted`
+/// nor among its `custom` fields: the backend ignores unknown keys on write, so they would be
+/// dropped and diff forever. a plain field is not refused, since a missing one is provisioned
+/// as a custom field.
+pub fn refuse_dropped_refs(
+    backend: &str,
+    type_name: &TypeName,
+    refs: &BTreeSet<String>,
+    accepted: &BTreeSet<String>,
+    custom: Option<&BTreeSet<String>>,
+) -> Result<()> {
+    let dropped: Vec<&str> = refs
+        .difference(accepted)
+        .filter(|name| !custom.is_some_and(|custom| custom.contains(*name)))
+        .map(String::as_str)
+        .collect();
+    if dropped.is_empty() {
+        return Ok(());
+    }
+    let accepted: Vec<&str> = accepted.iter().map(String::as_str).collect();
+    Err(anyhow!(
+        "{type_name} has no field {}: {backend} would drop it on write. its fields are {}",
+        dropped.join(", "),
+        accepted.join(", ")
+    ))
+}
+
+fn is_ref(field_schema: &FieldSchema) -> bool {
+    matches!(
+        field_schema.r#type,
+        FieldType::Ref { .. } | FieldType::ListRef { .. }
+    )
+}
+
 /// a declared custom field the backend lacks.
 pub struct NewCustomField<'a> {
     pub type_name: TypeName,
@@ -145,10 +215,7 @@ impl<'a, Id: Clone + Display + Ord> CustomFieldPlanner<'a, Id> {
         let mut missing = Vec::new();
         let mut unjudged = Vec::new();
         for (field_name, field_schema) in fields {
-            if matches!(
-                field_schema.r#type,
-                FieldType::Ref { .. } | FieldType::ListRef { .. }
-            ) {
+            if is_ref(field_schema) {
                 continue;
             }
             // a model column of the same name is the backend's, not ours.
@@ -392,6 +459,63 @@ mod tests {
 
     fn enum_of(values: &[&str]) -> Value {
         json!({ "type": "enum", "values": values })
+    }
+
+    fn names(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn a_type_has_the_fields_its_key_its_endpoint_and_a_sample_name() {
+        let slug = Some(names(&["slug"]));
+        let sample = Some(json!({ "id": 1 }));
+        for (accepted, sample, expected, known) in [
+            (&slug, &sample, &["id", "name", "slug"][..], true),
+            (&slug, &None, &["name", "slug"], true),
+            (&None, &sample, &["id", "name"], true),
+            // the key alone does not tell whether another field is the backend's.
+            (&None, &None, &["name"], false),
+            (&None, &Some(json!("fra1")), &["name"], false),
+        ] {
+            let native = NativeFields::new(&names(&["name"]), accepted.clone(), sample.clone());
+            assert_eq!(native.names, names(expected));
+            assert_eq!(native.known, known);
+        }
+    }
+
+    #[test]
+    fn an_options_answer_lists_the_fields_a_create_accepts() {
+        let options =
+            json!({ "name": "Site List", "actions": { "POST": { "name": {}, "up": {} } } });
+        assert_eq!(accepted_fields(&options), Some(names(&["name", "up"])));
+        // a token that cannot create gets an answer without them.
+        assert_eq!(accepted_fields(&json!({ "name": "Site List" })), None);
+    }
+
+    #[test]
+    fn a_declared_ref_is_refused_unless_a_field_or_a_custom_field_holds_it() -> Result<()> {
+        let refs = declared_refs(&serde_json::from_value(json!({
+            "name": { "type": "string" },
+            "up": { "type": "ref", "target": "dcim.site" },
+            "ups": { "type": "list_ref", "target": "dcim.site" },
+        }))?);
+        assert_eq!(refs, names(&["up", "ups"]), "a plain field is no ref");
+
+        let check = |accepted: &[&str], custom: Option<&[&str]>| {
+            let custom = custom.map(names);
+            let site = TypeName::new("dcim.site");
+            refuse_dropped_refs("netbox", &site, &refs, &names(accepted), custom.as_ref())
+        };
+        check(&["name", "up", "ups"], None)?;
+        check(&["name", "up"], Some(&["ups"]))?;
+        for (accepted, custom, message) in [
+            (&["id", "name"][..], None, "dcim.site has no field up, ups: netbox would drop it on write. its fields are id, name"),
+            (&["name", "up"], Some(&["tier"][..]), "dcim.site has no field ups: netbox would drop it on write. its fields are name, up"),
+        ] {
+            let err = check(accepted, custom).expect_err(message);
+            assert_eq!(err.to_string(), message);
+        }
+        Ok(())
     }
 
     #[test]

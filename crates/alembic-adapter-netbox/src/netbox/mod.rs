@@ -175,11 +175,13 @@ mod tests {
                 "features": ["custom-fields", "tags"]
             }]),
         );
-        let sites = mock_list(
-            &server,
-            "/api/dcim/sites/",
-            json!([{ "id": 1, "name": "FRA1", "slug": "fra1" }]),
-        );
+        // any method: without a ref to check, its OPTIONS is not read either.
+        let sites = server.mock(|when, then| {
+            when.path("/api/dcim/sites/");
+            then.status(200).json_body(page(json!([
+                { "id": 1, "name": "FRA1", "slug": "fra1" }
+            ])));
+        });
         let _custom_fields = server.mock(|when, then| {
             when.method(GET).path("/api/extras/custom-fields/");
             then.status(200).json_body(page(json!([])));
@@ -3494,15 +3496,16 @@ mod tests {
         .unwrap()
     }
 
-    fn mock_prefix_backend(server: &MockServer, custom_fields: serde_json::Value) {
-        mock_prefix_backend_with_features(server, custom_fields, &["custom-fields", "tags"]);
+    /// the backend of `prefix_with_site_schema`, whose custom field listing is returned.
+    fn mock_prefix_backend(server: &MockServer, custom_fields: serde_json::Value) -> Mock<'_> {
+        mock_prefix_backend_with_features(server, custom_fields, &["custom-fields", "tags"])
     }
 
-    fn mock_prefix_backend_with_features(
-        server: &MockServer,
+    fn mock_prefix_backend_with_features<'a>(
+        server: &'a MockServer,
         custom_fields: serde_json::Value,
         features: &[&str],
-    ) {
+    ) -> Mock<'a> {
         mock_list(
             server,
             "/api/core/object-types/",
@@ -3529,7 +3532,7 @@ mod tests {
         server.mock(|when, then| {
             when.method(GET).path("/api/extras/custom-fields/");
             then.status(200).json_body(page(custom_fields));
-        });
+        })
     }
 
     fn mock_prefix_options(server: &MockServer, fields: &[&str]) {
@@ -3561,7 +3564,11 @@ mod tests {
     #[tokio::test]
     async fn read_refuses_a_declared_ref_the_type_does_not_have() {
         let server = MockServer::start();
-        mock_prefix_backend(&server, json!([]));
+        // a custom field of that name on another type does not hold the ref.
+        mock_prefix_backend(
+            &server,
+            json!([{ "id": 3, "name": "site", "object_types": ["dcim.site"], "type": {} }]),
+        );
         mock_prefix_options(
             &server,
             &["prefix", "scope", "scope_type", "scope_id", "vrf"],
@@ -3571,7 +3578,7 @@ mod tests {
         let err = read_prefixes(&adapter).await.unwrap_err();
         let message = format!("{err:#}");
         assert!(
-            message.contains("ipam.prefix has no field site"),
+            message.contains("ipam.prefix has no field site: netbox "),
             "{message}"
         );
     }
@@ -3579,11 +3586,12 @@ mod tests {
     #[tokio::test]
     async fn read_accepts_a_declared_ref_the_type_has() {
         let server = MockServer::start();
-        mock_prefix_backend(&server, json!([]));
+        let custom_fields = mock_prefix_backend(&server, json!([]));
         mock_prefix_options(&server, &["prefix", "site"]);
         let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
 
         read_prefixes(&adapter).await.unwrap();
+        custom_fields.assert_calls(0);
     }
 
     #[tokio::test]
@@ -3602,6 +3610,56 @@ mod tests {
         let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
 
         read_prefixes(&adapter).await.unwrap();
+    }
+
+    // however many types need them, the custom fields are listed once.
+    #[tokio::test]
+    async fn read_lists_the_custom_fields_once() {
+        let server = MockServer::start();
+        let custom_fields = mock_prefix_backend(
+            &server,
+            json!([{
+                "id": 3,
+                "name": "site",
+                "object_types": ["dcim.site", "ipam.prefix"],
+                "type": {},
+            }]),
+        );
+        mock_prefix_options(&server, &["prefix"]);
+        mock_native_fields_from_options(&server, "/api/dcim/sites/", &["slug"]);
+        mock_list(&server, "/api/dcim/sites/", json!([]));
+        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
+
+        let mut schema = prefix_with_site_schema();
+        let site = schema.types["ipam.prefix"].fields["site"].clone();
+        let fields = &mut schema.types.get_mut("dcim.site").unwrap().fields;
+        fields.insert("site".to_string(), site);
+        let dir = tempdir().unwrap();
+        let state = StateStore::load(dir.path().join("state.json")).unwrap();
+        adapter.read(&schema, &[], &state).await.unwrap();
+        custom_fields.assert_calls(1);
+    }
+
+    // provisioning creates the refs of a custom object type, so a read does not
+    // judge the ones netbox lacks.
+    #[tokio::test]
+    async fn read_does_not_judge_the_refs_of_a_custom_object_type() {
+        let server = MockServer::start();
+        mock_custom_object_registry(&server);
+        custom_object_rows(&server, "custom_asset");
+        let endpoint = "/api/plugins/custom-objects/custom_asset/";
+        mock_native_fields_from_options(&server, endpoint, &["name"]);
+        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
+
+        let mut schema = two_custom_types("custom.asset", "custom.rack");
+        let fields = &mut schema.types.get_mut("custom.asset").unwrap().fields;
+        fields.get_mut("owner").unwrap().r#type = alembic_core::FieldType::Ref {
+            target: "custom.rack".to_string(),
+        };
+        let dir = tempdir().unwrap();
+        let state = StateStore::load(dir.path().join("state.json")).unwrap();
+        let types = [TypeName::new("custom.asset")];
+        adapter.read(&schema, &types, &state).await.unwrap();
     }
 
     // without OPTIONS metadata the adapter cannot know the type's fields, so it
@@ -3676,7 +3734,8 @@ mod tests {
             .unwrap_err();
         let message = format!("{err:#}");
         assert!(message.contains("ipam.prefix"), "{message}");
-        assert!(message.contains("device"), "{message}");
+        // the key field is netbox's, whatever the endpoint says.
+        assert!(message.contains("so device could be"), "{message}");
     }
 
     // without OPTIONS metadata a sample still names the type's columns, and a

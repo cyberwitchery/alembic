@@ -9,8 +9,9 @@ use super::mapping::{
 use super::registry::ObjectTypeRegistry;
 use super::NetBoxAdapter;
 use alembic_adapter_netbox_common::custom_fields::{
-    declared_choices, merge_shared_field_choices, CustomFieldBackend, CustomFieldDef,
-    CustomFieldPlanner, NativeFields, NewCustomField, PlannedFieldUpdate,
+    declared_choices, declared_refs, merge_shared_field_choices, refuse_dropped_refs,
+    CustomFieldBackend, CustomFieldDef, CustomFieldPlanner, NativeFields, NewCustomField,
+    PlannedFieldUpdate,
 };
 use alembic_adapter_netbox_common::{applied_op, collect_tag_names, known_id};
 use alembic_adapter_sdk::apply_retry::{is_missing_ref_error, RetryApplyDriver};
@@ -80,11 +81,10 @@ fn int_id(id: &BackendId) -> Option<u64> {
 }
 
 impl NetBoxAdapter {
-    /// fail on a declared ref the type has neither as a field nor as a custom
-    /// field: netbox ignores unknown keys on write, so it would be dropped and
-    /// diff forever. without OPTIONS metadata the fields are unknown and nothing
-    /// is judged. plain fields are not checked here, since a missing one is
-    /// provisioned as a custom field.
+    /// fail on a declared ref netbox would drop on write. the custom fields are
+    /// listed only when some ref is missing from the endpoint, and kept for the
+    /// types that follow. without OPTIONS metadata the fields are unknown and
+    /// nothing is judged.
     async fn check_declared_refs(
         &self,
         type_name: &TypeName,
@@ -93,28 +93,14 @@ impl NetBoxAdapter {
         registry: &ObjectTypeRegistry,
         custom_fields: &mut Option<BTreeMap<String, BTreeSet<String>>>,
     ) -> Result<()> {
-        let declared_refs: Vec<&String> = type_schema
-            .fields
-            .iter()
-            .filter(|(_, field)| {
-                matches!(
-                    field.r#type,
-                    FieldType::Ref { .. } | FieldType::ListRef { .. }
-                )
-            })
-            .map(|(name, _)| name)
-            .collect();
-        if declared_refs.is_empty() {
+        let refs = declared_refs(&type_schema.fields);
+        if refs.is_empty() {
             return Ok(());
         }
-        let Some(fields) = self.client.endpoint_fields(&info.endpoint).await else {
+        let Some(accepted) = self.client.endpoint_fields(&info.endpoint).await else {
             return Ok(());
         };
-        let unknown: Vec<&String> = declared_refs
-            .into_iter()
-            .filter(|name| !fields.contains(*name))
-            .collect();
-        if unknown.is_empty() {
+        if refs.is_subset(&accepted) {
             return Ok(());
         }
         if custom_fields.is_none() {
@@ -124,23 +110,7 @@ impl NetBoxAdapter {
         let custom = custom_fields
             .as_ref()
             .and_then(|by_type| by_type.get(&content_type));
-        let missing: Vec<&str> = unknown
-            .into_iter()
-            .filter(|name| !custom.is_some_and(|custom| custom.contains(*name)))
-            .map(String::as_str)
-            .collect();
-        if missing.is_empty() {
-            return Ok(());
-        }
-        Err(anyhow!(
-            "{type_name} has no field {}: netbox would drop it on write. its fields are {}",
-            missing.join(", "),
-            fields
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ))
+        refuse_dropped_refs("netbox", type_name, &refs, &accepted, custom)
     }
 
     /// list one type by primary key, in chunks, so a long id set cannot outgrow
@@ -2060,27 +2030,13 @@ async fn native_fields_for_type(
     info: &super::registry::ObjectTypeInfo,
     type_schema: &TypeSchema,
 ) -> Result<NativeFields> {
-    let mut native: BTreeSet<String> = type_schema.key.keys().cloned().collect();
-    let options = adapter.client.endpoint_fields(&info.endpoint).await;
-    let answered_options = options.is_some();
-    if let Some(fields) = options {
-        native.extend(fields);
-    }
-
+    let accepted = adapter.client.endpoint_fields(&info.endpoint).await;
     let resource: Resource<Value> = adapter.client.resource(info.endpoint.clone());
     let page = resource
         .list(Some(QueryBuilder::default().limit(1)))
         .await?;
     let sample = page.results.into_iter().next();
-    let answered_sample = matches!(sample, Some(Value::Object(_)));
-    if let Some(Value::Object(map)) = sample {
-        native.extend(map.into_iter().map(|(key, _)| key));
-    }
-
-    Ok(NativeFields {
-        names: native,
-        known: answered_options || answered_sample,
-    })
+    Ok(NativeFields::new(type_schema.key.keys(), accepted, sample))
 }
 
 fn custom_object_type_name(type_name: &TypeName) -> String {

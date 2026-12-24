@@ -1,4 +1,4 @@
-use alembic_adapter_netbox_common::custom_fields::CustomFieldDef;
+use alembic_adapter_netbox_common::custom_fields::{accepted_fields, CustomFieldDef};
 use anyhow::{anyhow, Result};
 use netbox::{Client, ClientConfig};
 use serde::de::DeserializeOwned;
@@ -80,10 +80,7 @@ impl NetBoxClient {
             .request_raw(reqwest::Method::OPTIONS, endpoint, None)
             .await
         {
-            Ok(metadata) => metadata
-                .pointer("/actions/POST")
-                .and_then(Value::as_object)
-                .map(|post| post.keys().cloned().collect()),
+            Ok(metadata) => accepted_fields(&metadata),
             Err(err) => {
                 tracing::debug!(endpoint, error = %err, "no OPTIONS metadata for endpoint");
                 None
