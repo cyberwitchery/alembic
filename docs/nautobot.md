@@ -19,6 +19,11 @@ ci against the same image. use that pin when reporting a compatibility issue.
   unsupported, and a schema nautobot cannot render fails the run.
 - unlike netbox, nautobot uses UUIDs for all identifiers. alembic stores these as string
   `BackendId` values.
+- apply sends updates of one type in bulk requests of up to 25 objects, and deletes in requests
+  of up to 10. a batch nautobot refuses, or updates only in part because an object is gone, is
+  sent again one object at a time.
+- creates go one at a time: nautobot does not check the objects of a bulk create against each
+  other, so it would save two that conflict.
 
 ## credentials
 

@@ -5,6 +5,7 @@ use alembic_adapter_netbox_common::custom_fields::{
     declared_choices, CustomFieldBackend, CustomFieldPlanner, NativeFields, NewCustomField,
     PlannedFieldUpdate,
 };
+use alembic_adapter_netbox_common::{applied_op, known_id};
 use alembic_adapter_sdk::apply_retry::{is_missing_ref_error, RetryApplyDriver};
 use alembic_adapter_sdk::{AppliedOp, ApplyReport, BackendId, Op, ProvisionReport, StateMappings};
 use alembic_core::{
@@ -18,10 +19,17 @@ use alembic_engine::{
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
-use nautobot::{QueryBuilder, Resource};
+use nautobot::{BulkDelete, BulkUpdate, QueryBuilder, Resource};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+
+/// updates of one type sent in one bulk request. past 25 a request saves little per object, and
+/// the client gives up on an answer after 30 s: 25 interfaces take 4 s, 100 take 13 s.
+const BULK_UPDATE_SIZE: usize = 25;
+/// deletes of one type sent in one bulk request. what hangs off an object is deleted with it,
+/// so these take longer: 11 s for 10 devices with 48 interfaces each.
+const BULK_DELETE_SIZE: usize = 10;
 
 #[async_trait]
 impl Observer for NautobotAdapter {
@@ -54,13 +62,14 @@ fn bound_uuids(
     let Some(bound) = state_store.backend_ids().get(type_name) else {
         return Some(Vec::new());
     };
-    bound
-        .keys()
-        .map(|id| match id {
-            BackendId::String(id) => Some(id.clone()),
-            BackendId::Int(_) => None,
-        })
-        .collect()
+    bound.keys().map(string_id).collect()
+}
+
+fn string_id(id: &BackendId) -> Option<String> {
+    match id {
+        BackendId::String(id) => Some(id.clone()),
+        BackendId::Int(_) => None,
+    }
 }
 
 /// nautobot reads repeated `id` params as an OR, so one query covers a chunk.
@@ -226,6 +235,54 @@ impl Emitter for NautobotAdapter {
             custom_fields_by_type: &'a BTreeMap<String, BTreeSet<String>>,
         }
 
+        impl Driver<'_> {
+            fn resource(&self, type_name: &TypeName) -> Result<Resource<Value>> {
+                let info = self
+                    .registry
+                    .info_for(type_name)
+                    .ok_or_else(|| anyhow!("unsupported type {}", type_name))?;
+                Ok(self.adapter.client.resource(info.endpoint))
+            }
+
+            fn known_ids(&self, ops: &[Op]) -> Result<Vec<String>> {
+                let id = |op: &Op| {
+                    let mapped = self.resolved.get(op.type_name().as_str(), &op.uid());
+                    known_id(op, mapped, string_id)
+                        .ok_or_else(|| anyhow!("an op in the batch has no known backend id"))
+                };
+                ops.iter().map(id).collect()
+            }
+
+            /// nautobot updates the objects it finds in one transaction and answers with
+            /// them in its own order. one it does not find is only missing from the answer.
+            async fn update_batch(&self, type_name: &TypeName, ops: &[Op]) -> Result<Vec<String>> {
+                let ids = self.known_ids(ops)?;
+                let mut updates = Vec::with_capacity(ops.len());
+                for (op, id) in ops.iter().zip(&ids) {
+                    let (_, _, body) = write_body(
+                        op,
+                        &self.resolved,
+                        self.registry,
+                        self.schema,
+                        self.custom_fields_by_type,
+                    )?;
+                    updates.push(BulkUpdate::new(id, body));
+                }
+                let updated = self.resource(type_name)?.bulk_patch(&updates).await?;
+                let mut answered: Vec<&str> = updated
+                    .iter()
+                    .filter_map(|object| object.get("id")?.as_str())
+                    .collect();
+                let mut sent: Vec<&str> = ids.iter().map(String::as_str).collect();
+                answered.sort_unstable();
+                sent.sort_unstable();
+                if answered != sent {
+                    return Err(anyhow!("a bulk update of {type_name} left objects out"));
+                }
+                Ok(ids)
+            }
+        }
+
         #[async_trait]
         impl RetryApplyDriver for Driver<'_> {
             type Error = anyhow::Error;
@@ -270,6 +327,25 @@ impl Emitter for NautobotAdapter {
 
             fn is_retryable(&self, err: &anyhow::Error) -> bool {
                 is_missing_ref_error(err.as_ref())
+            }
+
+            fn batch_size(&self) -> usize {
+                BULK_UPDATE_SIZE
+            }
+
+            async fn apply_non_delete_batch(&mut self, ops: &[Op]) -> Result<Vec<AppliedOp>> {
+                let ids = match ops.first() {
+                    Some(Op::Update { type_name, .. }) => self.update_batch(type_name, ops).await?,
+                    // nautobot checks every object of a bulk create before it saves the first, so
+                    // two that conflict with each other would both be saved
+                    Some(Op::Create { .. }) => return Err(anyhow!("creates go one at a time")),
+                    Some(Op::Delete { .. }) | None => return Err(anyhow!("a batch holds updates")),
+                };
+                Ok(ops
+                    .iter()
+                    .zip(ids)
+                    .map(|(op, id)| applied_op(op, Some(BackendId::String(id))))
+                    .collect())
             }
         }
 
@@ -335,12 +411,23 @@ impl Emitter for NautobotAdapter {
                     }
                     Err(err) => return Err(err.into()),
                 }
-                Ok(AppliedOp {
-                    uid: *uid,
-                    type_name: type_name.clone(),
-                    backend_id: None,
-                    adopted: false,
-                })
+                Ok(applied_op(op, None))
+            }
+
+            fn delete_batch_size(&self) -> usize {
+                BULK_DELETE_SIZE
+            }
+
+            // nautobot applies a bulk delete all or nothing, and passes over an object that
+            // is already gone
+            async fn apply_delete_batch(&mut self, ops: &[Op]) -> Result<Vec<AppliedOp>> {
+                let Some(op) = ops.first() else {
+                    return Ok(Vec::new());
+                };
+                let ids = self.known_ids(ops)?;
+                let ids: Vec<_> = ids.into_iter().map(BulkDelete::new).collect();
+                self.resource(op.type_name())?.bulk_delete(&ids).await?;
+                Ok(ops.iter().map(|op| applied_op(op, None)).collect())
             }
         }
 
@@ -504,19 +591,9 @@ impl NautobotAdapter {
             } => (*uid, type_name, desired),
             _ => return Err(anyhow!("expected create operation")),
         };
-        let info = registry
-            .info_for(type_name)
-            .ok_or_else(|| anyhow!("unsupported type {}", type_name))?;
-        let type_schema = schema
-            .types
-            .get(type_name.as_str())
-            .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
+        let (info, type_schema, body) =
+            write_body(op, resolved, registry, schema, custom_fields_by_type)?;
         let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
-        let custom_fields = custom_fields_by_type
-            .get(info.type_name.as_str())
-            .cloned()
-            .unwrap_or_default();
-        let body = build_request_body(type_schema, &desired.attrs, resolved, &custom_fields)?;
         let response: Value = match resource.create(&body).await {
             Ok(response) => response,
             Err(err) if is_conflict_error(&err) => {
@@ -569,13 +646,8 @@ impl NautobotAdapter {
             }
             _ => return Err(anyhow!("expected update operation")),
         };
-        let info = registry
-            .info_for(type_name)
-            .ok_or_else(|| anyhow!("unsupported type {}", type_name))?;
-        let type_schema = schema
-            .types
-            .get(type_name.as_str())
-            .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
+        let (info, type_schema, body) =
+            write_body(op, resolved, registry, schema, custom_fields_by_type)?;
         let id = if let Some(id) = backend_id {
             id
         } else if let Some(BackendId::String(id)) = resolved.get(type_name.as_str(), &uid) {
@@ -595,11 +667,6 @@ impl NautobotAdapter {
                 .with_context(|| format!("resolve backend id for {}", type_name))?
         };
         let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
-        let custom_fields = custom_fields_by_type
-            .get(info.type_name.as_str())
-            .cloned()
-            .unwrap_or_default();
-        let body = build_request_body(type_schema, &desired.attrs, resolved, &custom_fields)?;
         let _response = resource.patch(&id, &body).await?;
         Ok(id)
     }
@@ -957,6 +1024,38 @@ fn resolve_ref_uid(
         |type_name, backend_id| mappings.uid_for(type_name, backend_id),
         |url| registry.type_name_for_endpoint(url).map(str::to_string),
     )
+}
+
+/// the type's registry entry and schema, and the request body for a create or update.
+fn write_body<'a>(
+    op: &Op,
+    resolved: &ResolvedIds,
+    registry: &ObjectTypeRegistry,
+    schema: &'a Schema,
+    custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
+) -> Result<(super::registry::ObjectTypeInfo, &'a TypeSchema, Value)> {
+    let (type_name, desired) = match op {
+        Op::Create {
+            type_name, desired, ..
+        }
+        | Op::Update {
+            type_name, desired, ..
+        } => (type_name, desired),
+        Op::Delete { .. } => return Err(anyhow!("a delete has no body")),
+    };
+    let info = registry
+        .info_for(type_name)
+        .ok_or_else(|| anyhow!("unsupported type {}", type_name))?;
+    let type_schema = schema
+        .types
+        .get(type_name.as_str())
+        .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
+    let custom_fields = custom_fields_by_type
+        .get(info.type_name.as_str())
+        .cloned()
+        .unwrap_or_default();
+    let body = build_request_body(type_schema, &desired.attrs, resolved, &custom_fields)?;
+    Ok((info, type_schema, body))
 }
 
 fn build_request_body(
