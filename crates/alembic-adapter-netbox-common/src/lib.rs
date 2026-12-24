@@ -6,6 +6,6 @@ mod endpoint;
 pub mod mapping;
 mod tags;
 
-pub use bulk::{applied_op, created_ids, known_id};
+pub use bulk::{applied_op, known_id};
 pub use endpoint::normalize_endpoint;
 pub use tags::collect_tag_names;

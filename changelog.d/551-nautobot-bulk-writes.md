@@ -1,1 +1,1 @@
-- nautobot: apply sends creates and updates of one type in bulk requests of up to 25 objects and deletes in requests of up to 10, and stops when nautobot does not confirm a bulk create (#551)
+- nautobot: apply sends updates of one type in bulk requests of up to 25 objects and deletes in requests of up to 10 (#551)

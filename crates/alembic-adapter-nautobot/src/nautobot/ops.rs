@@ -5,7 +5,7 @@ use alembic_adapter_netbox_common::custom_fields::{
     declared_choices, CustomFieldBackend, CustomFieldPlanner, NativeFields, NewCustomField,
     PlannedFieldUpdate,
 };
-use alembic_adapter_netbox_common::{applied_op, created_ids, known_id};
+use alembic_adapter_netbox_common::{applied_op, known_id};
 use alembic_adapter_sdk::apply_retry::{is_missing_ref_error, RetryApplyDriver};
 use alembic_adapter_sdk::{AppliedOp, ApplyReport, BackendId, Op, ProvisionReport, StateMappings};
 use alembic_core::{
@@ -24,9 +24,9 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-/// creates or updates of one type sent in one bulk request. the client gives up on an answer
-/// after 30 s, and 25 of the slowest type measured, cables, take 4 s to create.
-const BULK_WRITE_SIZE: usize = 25;
+/// updates of one type sent in one bulk request. past 25 a request saves little per object, and
+/// the client gives up on an answer after 30 s: 25 interfaces take 4 s, 100 take 13 s.
+const BULK_UPDATE_SIZE: usize = 25;
 /// deletes of one type sent in one bulk request. what hangs off an object is deleted with it,
 /// so these take longer: 11 s for 10 devices with 48 interfaces each.
 const BULK_DELETE_SIZE: usize = 10;
@@ -233,9 +233,6 @@ impl Emitter for NautobotAdapter {
             registry: &'a ObjectTypeRegistry,
             schema: &'a Schema,
             custom_fields_by_type: &'a BTreeMap<String, BTreeSet<String>>,
-            /// a bulk create nautobot may have saved but did not confirm. sending its ops
-            /// again could make each object twice, so the next op fails with this instead.
-            unconfirmed: Option<anyhow::Error>,
         }
 
         impl Driver<'_> {
@@ -247,21 +244,6 @@ impl Emitter for NautobotAdapter {
                 Ok(self.adapter.client.resource(info.endpoint))
             }
 
-            fn bodies(&self, ops: &[Op]) -> Result<Vec<Value>> {
-                ops.iter()
-                    .map(|op| {
-                        write_body(
-                            op,
-                            &self.resolved,
-                            self.registry,
-                            self.schema,
-                            self.custom_fields_by_type,
-                        )
-                        .map(|(_, _, body)| body)
-                    })
-                    .collect()
-            }
-
             fn known_ids(&self, ops: &[Op]) -> Result<Vec<String>> {
                 let id = |op: &Op| {
                     let mapped = self.resolved.get(op.type_name().as_str(), &op.uid());
@@ -271,39 +253,21 @@ impl Emitter for NautobotAdapter {
                 ops.iter().map(id).collect()
             }
 
-            /// nautobot saves a bulk create in one transaction and answers in request order.
-            async fn create_batch(
-                &mut self,
-                type_name: &TypeName,
-                ops: &[Op],
-            ) -> Result<Vec<String>> {
-                let bodies = self.bodies(ops)?;
-                let created = match self.resource(type_name)?.bulk_create(&bodies).await {
-                    Ok(created) => {
-                        created_ids(&created, ops.len(), |id| id.as_str().map(str::to_string))
-                    }
-                    Err(err) if is_refusal(&err) => return Err(err.into()),
-                    Err(err) => Err(err.into()),
-                };
-                created.map_err(|err| {
-                    let unconfirmed = format!(
-                        "nautobot did not confirm a bulk create of {} {type_name} objects and may have saved them; make a new plan rather than re-run this one",
-                        ops.len()
-                    );
-                    self.unconfirmed = Some(err.context(unconfirmed));
-                    anyhow!("the create is not confirmed")
-                })
-            }
-
             /// nautobot updates the objects it finds in one transaction and answers with
             /// them in its own order. one it does not find is only missing from the answer.
             async fn update_batch(&self, type_name: &TypeName, ops: &[Op]) -> Result<Vec<String>> {
                 let ids = self.known_ids(ops)?;
-                let updates: Vec<_> = ids
-                    .iter()
-                    .zip(self.bodies(ops)?)
-                    .map(|(id, body)| BulkUpdate::new(id, body))
-                    .collect();
+                let mut updates = Vec::with_capacity(ops.len());
+                for (op, id) in ops.iter().zip(&ids) {
+                    let (_, _, body) = write_body(
+                        op,
+                        &self.resolved,
+                        self.registry,
+                        self.schema,
+                        self.custom_fields_by_type,
+                    )?;
+                    updates.push(BulkUpdate::new(id, body));
+                }
                 let updated = self.resource(type_name)?.bulk_patch(&updates).await?;
                 let mut answered: Vec<&str> = updated
                     .iter()
@@ -324,9 +288,6 @@ impl Emitter for NautobotAdapter {
             type Error = anyhow::Error;
 
             async fn apply_non_delete(&mut self, op: &Op) -> Result<AppliedOp> {
-                if let Some(err) = self.unconfirmed.take() {
-                    return Err(err);
-                }
                 match op {
                     Op::Create { .. } => self
                         .adapter
@@ -369,24 +330,22 @@ impl Emitter for NautobotAdapter {
             }
 
             fn batch_size(&self) -> usize {
-                BULK_WRITE_SIZE
+                BULK_UPDATE_SIZE
             }
 
             async fn apply_non_delete_batch(&mut self, ops: &[Op]) -> Result<Vec<AppliedOp>> {
                 let ids = match ops.first() {
-                    Some(Op::Create { type_name, .. }) => self.create_batch(type_name, ops).await?,
                     Some(Op::Update { type_name, .. }) => self.update_batch(type_name, ops).await?,
-                    Some(Op::Delete { .. }) | None => {
-                        return Err(anyhow!("a batch holds creates or updates"))
-                    }
+                    // nautobot checks every object of a bulk create before it saves the first, so
+                    // two that conflict with each other would both be saved
+                    Some(Op::Create { .. }) => return Err(anyhow!("creates go one at a time")),
+                    Some(Op::Delete { .. }) | None => return Err(anyhow!("a batch holds updates")),
                 };
-                let applied: Vec<_> = ops
+                Ok(ops
                     .iter()
                     .zip(ids)
                     .map(|(op, id)| applied_op(op, Some(BackendId::String(id))))
-                    .collect();
-                self.record_applied(&applied);
-                Ok(applied)
+                    .collect())
             }
         }
 
@@ -478,7 +437,6 @@ impl Emitter for NautobotAdapter {
             registry: &registry,
             schema,
             custom_fields_by_type: &custom_fields_by_type,
-            unconfirmed: None,
         };
         let mut report = apply_journaled(state, "nautobot", ops, &mut driver).await?;
         report.provision.created_tags = created_tags;
@@ -1263,18 +1221,6 @@ async fn check_declared_refs(
 
 fn is_404_error(err: &nautobot::Error) -> bool {
     matches!(err, nautobot::Error::ApiError { status: 404, .. })
-}
-
-/// nautobot itself turned the request down, so it saved nothing: a 4xx, or the 500 it rolls
-/// back on. a gateway's 502, 503 or 504 does not say what nautobot did.
-fn is_refusal(err: &nautobot::Error) -> bool {
-    matches!(
-        err,
-        nautobot::Error::ApiError {
-            status: 400..=500,
-            ..
-        }
-    )
 }
 
 fn is_conflict_error(err: &nautobot::Error) -> bool {

@@ -12,7 +12,7 @@ use alembic_adapter_netbox_common::custom_fields::{
     declared_choices, merge_shared_field_choices, CustomFieldBackend, CustomFieldDef,
     CustomFieldPlanner, NativeFields, NewCustomField, PlannedFieldUpdate,
 };
-use alembic_adapter_netbox_common::{applied_op, collect_tag_names, created_ids, known_id};
+use alembic_adapter_netbox_common::{applied_op, collect_tag_names, known_id};
 use alembic_adapter_sdk::apply_retry::{is_missing_ref_error, RetryApplyDriver};
 use alembic_adapter_sdk::{
     AdapterApplyError, AppliedOp, ApplyReport, BackendId, Op, ProvisionReport, StateMappings,
@@ -974,9 +974,24 @@ impl NetBoxAdapter {
             bodies.push(body);
         }
         let endpoint = endpoint.ok_or_else(|| anyhow!("empty create batch"))?;
-        let resource: Resource<Value> = self.client.resource(endpoint);
+        let resource: Resource<Value> = self.client.resource(endpoint.clone());
         let created = resource.bulk_create(&bodies).await?;
-        let ids = created_ids(&created, ops.len(), Value::as_u64)?;
+        if created.len() != ops.len() {
+            return Err(anyhow!(
+                "{endpoint}: created {} objects for {} creates",
+                created.len(),
+                ops.len()
+            ));
+        }
+        let ids = created
+            .iter()
+            .map(|object| {
+                object
+                    .get("id")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| anyhow!("{endpoint}: create returned no id"))
+            })
+            .collect::<Result<Vec<_>>>()?;
         for (op, id) in ops.iter().zip(&ids) {
             resolved.insert(op.type_name().as_str(), op.uid(), BackendId::Int(*id));
         }

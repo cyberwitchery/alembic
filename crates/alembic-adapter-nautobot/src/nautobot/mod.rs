@@ -1339,23 +1339,16 @@ mod tests {
         mock_empty_custom_fields(&server);
         let [gone_id, new_id] = [21, 22].map(|n| uid(n).to_string());
         let mut state = state(dir.path());
-        state.set_backend_id(TypeName::new("dcim.site"), uid(1), gone_id.clone().into());
-        let create = |body, answer| {
+        state.set_backend_id(TypeName::new("dcim.site"), uid(1), gone_id.into());
+        let create = |body| {
             server.mock(|when, then| {
                 when.method(POST).path("/api/dcim/sites/").json_body(body);
-                then.status(201).json_body(answer);
+                then.status(201).json_body(json!({ "id": new_id }));
             })
         };
-        let bulk = create(
-            json!([{ "name": "s2", "parent": gone_id }, { "name": "s1" }]),
-            json!([{ "id": uid(23) }, { "id": new_id }]),
-        );
         let requests = [
-            create(json!({ "name": "s1" }), json!({ "id": new_id })),
-            create(
-                json!({ "name": "s2", "parent": new_id }),
-                json!({ "id": uid(23) }),
-            ),
+            create(json!({ "name": "s1" })),
+            create(json!({ "name": "s2", "parent": new_id })),
         ];
 
         let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
@@ -1368,7 +1361,6 @@ mod tests {
             .await
             .unwrap();
 
-        bulk.assert_calls(0);
         requests.iter().for_each(|request| request.assert_calls(1));
     }
 
@@ -1447,73 +1439,30 @@ mod tests {
         mock_bulk(server, PATCH, json!([site(1), site(2)]), 200, json!(answer))
     }
 
+    /// nautobot checks a whole bulk create before it saves any of it, so it would save two
+    /// objects of which it refuses the second when they are sent in turn.
     #[tokio::test]
-    async fn creates_of_one_type_go_in_one_bulk_request() {
+    async fn creates_of_one_type_go_one_at_a_time() {
         let server = MockServer::start();
+        let [first, second] = [1, 2].map(|n| json!({ "name": format!("s{n}") }));
+        let id = |n| json!({ "id": site_id(n) });
         let bulk = mock_bulk(
             &server,
             POST,
-            json!([{ "name": "s2" }, { "name": "s1" }]),
+            json!([first, second]),
             201,
-            json!([{ "id": site_id(2) }, { "id": site_id(1) }]),
+            json!([id(1), id(2)]),
         );
+        let singles = [
+            mock_bulk(&server, POST, first.clone(), 201, id(1)),
+            mock_bulk(&server, POST, second.clone(), 201, id(2)),
+        ];
 
-        let ops = [2, 1].map(|n| site_create(n, json!({ "name": format!("s{n}") })));
-        let report = write_sites(&server, &ops).await.unwrap();
+        let ops = [site_create(1, first), site_create(2, second)];
+        write_sites(&server, &ops).await.unwrap();
 
-        bulk.assert_calls(1);
-        let ids: Vec<_> = report
-            .applied
-            .iter()
-            .map(|op| (op.uid, op.backend_id.clone()))
-            .collect();
-        assert_eq!(ids, [2, 1].map(|n| (uid(n), Some(site_id(n).into()))));
-    }
-
-    /// an error nautobot answered with means it saved none of the batch.
-    #[tokio::test]
-    async fn a_refused_bulk_create_goes_again_one_op_at_a_time() {
-        for status in [400, 500] {
-            let server = MockServer::start();
-            let [first, second] = [1, 2].map(|n| json!({ "name": format!("s{n}") }));
-            let id = |n| json!({ "id": site_id(n) });
-            let requests = [
-                mock_bulk(&server, POST, json!([first, second]), status, json!(null)),
-                mock_bulk(&server, POST, first.clone(), 201, id(1)),
-                mock_bulk(&server, POST, second.clone(), 201, id(2)),
-            ];
-
-            let ops = [site_create(1, first), site_create(2, second)];
-            write_sites(&server, &ops).await.unwrap();
-
-            requests.iter().for_each(|request| request.assert_calls(1));
-        }
-    }
-
-    /// a gateway's error, or an answer that does not name every site, leaves open what
-    /// nautobot saved, so no create goes out a second time.
-    #[tokio::test]
-    async fn a_bulk_create_nautobot_does_not_confirm_stops_the_apply() {
-        let one_site = json!([{ "id": site_id(1) }]);
-        for (status, answer) in [(504, json!(null)), (201, json!({})), (201, one_site)] {
-            let server = MockServer::start();
-            let [first, second] = [1, 2].map(|n| json!({ "name": format!("s{n}") }));
-            let bulk = mock_bulk(&server, POST, json!([first, second]), status, answer);
-            let single = mock_bulk(
-                &server,
-                POST,
-                first.clone(),
-                201,
-                json!({ "id": site_id(1) }),
-            );
-
-            let ops = [site_create(1, first), site_create(2, second)];
-            let err = write_sites(&server, &ops).await.unwrap_err();
-
-            assert!(err.to_string().contains("may have saved them"), "{err:#}");
-            bulk.assert_calls(1);
-            single.assert_calls(0);
-        }
+        bulk.assert_calls(0);
+        singles.iter().for_each(|single| single.assert_calls(1));
     }
 
     #[tokio::test]
@@ -1622,13 +1571,8 @@ mod tests {
         let server = MockServer::start();
         let id = |n| json!({ "id": site_id(n) });
         let requests = [
-            mock_bulk(
-                &server,
-                POST,
-                json!([{ "name": "s1" }, { "name": "s2" }]),
-                201,
-                json!([id(1), id(2)]),
-            ),
+            mock_bulk(&server, POST, json!({ "name": "s1" }), 201, id(1)),
+            mock_bulk(&server, POST, json!({ "name": "s2" }), 201, id(2)),
             mock_bulk_patch(&server, &[1, 2]),
             mock_bulk(&server, DELETE, json!([id(3), id(4)]), 204, json!(null)),
         ];
