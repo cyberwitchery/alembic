@@ -2,7 +2,11 @@ use alembic_adapter_netbox_common::normalize_endpoint;
 use alembic_core::TypeName;
 use anyhow::{anyhow, Result};
 use netbox::models::ObjectType;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+
+pub(super) type ObjectTypeRegistry =
+    alembic_adapter_netbox_common::ObjectTypeRegistry<ObjectTypeInfo>;
+
 #[derive(Debug, Clone)]
 pub(super) struct ObjectTypeInfo {
     pub(super) type_name: TypeName,
@@ -12,91 +16,45 @@ pub(super) struct ObjectTypeInfo {
     pub(super) model: String,
 }
 
-#[derive(Debug, Clone, Default)]
-pub(super) struct ObjectTypeRegistry {
-    by_type: BTreeMap<String, ObjectTypeInfo>,
-    by_endpoint: BTreeMap<String, String>,
+fn is_object_id(segment: &str) -> bool {
+    segment.chars().all(|c| c.is_ascii_digit())
 }
 
-impl ObjectTypeRegistry {
-    pub(super) fn from_object_types(types: Vec<ObjectType>) -> Result<Self> {
-        let mut registry = ObjectTypeRegistry::default();
-        for object_type in types {
-            let Some(endpoint) = object_type
-                .rest_api_endpoint
-                .as_deref()
-                .and_then(|e| normalize_endpoint(e, |s| s.chars().all(|c| c.is_ascii_digit())))
-            else {
-                continue;
-            };
-            let type_name = format!("{}.{}", object_type.app_label, object_type.model);
+/// every object type netbox reports a rest endpoint for, named `app_label.model`.
+pub(super) fn from_object_types(types: Vec<ObjectType>) -> Result<ObjectTypeRegistry> {
+    let mut registry = ObjectTypeRegistry::new(is_object_id);
+    for object_type in types {
+        let Some(endpoint) = object_type
+            .rest_api_endpoint
+            .as_deref()
+            .and_then(|e| normalize_endpoint(e, is_object_id))
+        else {
+            continue;
+        };
+        let info = ObjectTypeInfo {
+            type_name: TypeName::new(format!("{}.{}", object_type.app_label, object_type.model)),
+            endpoint,
             // netbox names features with underscores (`custom_fields`); the
             // adapters check the hyphenated spelling nautobot's registry uses.
-            let features: BTreeSet<String> = object_type
+            features: object_type
                 .features
                 .unwrap_or_default()
                 .into_iter()
                 .map(|feature| feature.replace('_', "-"))
-                .collect();
-            let info = ObjectTypeInfo {
-                type_name: TypeName::new(type_name.clone()),
-                endpoint: endpoint.clone(),
-                features,
-                app_label: object_type.app_label.clone(),
-                model: object_type.model.clone(),
-            };
-            registry.by_endpoint.insert(endpoint, type_name.clone());
-            registry.by_type.insert(type_name, info);
-        }
-
-        if registry.by_type.is_empty() {
-            return Err(anyhow!(
-                "netbox returned no object types with rest_api_endpoint"
-            ));
-        }
-
-        Ok(registry)
-    }
-
-    pub(super) fn info_for(&self, type_name: &TypeName) -> Option<ObjectTypeInfo> {
-        self.by_type.get(type_name.as_str()).cloned()
-    }
-
-    pub(super) fn contains_type(&self, type_name: &TypeName) -> bool {
-        self.by_type.contains_key(type_name.as_str())
-    }
-
-    pub(super) fn insert_custom_object_type(
-        &mut self,
-        type_name: TypeName,
-        endpoint: String,
-        features: BTreeSet<String>,
-        app_label: String,
-        model: String,
-    ) {
-        let info = ObjectTypeInfo {
-            type_name: type_name.clone(),
-            endpoint: endpoint.clone(),
-            features,
-            app_label,
-            model,
+                .collect(),
+            app_label: object_type.app_label,
+            model: object_type.model,
         };
-        self.by_endpoint
-            .insert(endpoint, type_name.as_str().to_string());
-        self.by_type.insert(type_name.as_str().to_string(), info);
+        registry.insert(info.type_name.clone(), info.endpoint.clone(), info);
     }
 
-    pub(super) fn type_names(&self) -> Vec<TypeName> {
-        self.by_type
-            .values()
-            .map(|info| info.type_name.clone())
-            .collect()
+    if registry.is_empty() {
+        return Err(anyhow!(
+            "netbox returned no object types with rest_api_endpoint"
+        ));
     }
 
-    pub(super) fn type_name_for_endpoint(&self, endpoint: &str) -> Option<&str> {
-        let normalized = normalize_endpoint(endpoint, |s| s.chars().all(|c| c.is_ascii_digit()))?;
-        self.by_endpoint.get(&normalized).map(|name| name.as_str())
-    }
+    Ok(registry)
 }
 
 #[cfg(test)]
@@ -115,7 +73,7 @@ mod tests {
     /// the name and the endpoint are what netbox reports; nothing is derived.
     #[test]
     fn a_type_is_its_app_label_and_model_at_its_reported_endpoint() {
-        let registry = ObjectTypeRegistry::from_object_types(vec![
+        let registry = from_object_types(vec![
             object_type("ipam", "ipaddress", "/api/ipam/ip-addresses/"),
             object_type(
                 "virtualization",

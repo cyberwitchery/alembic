@@ -6,7 +6,7 @@ use super::mapping::{
     describe_custom_field_update, slugify, supports_feature, tags_from_value,
     validation_regex_for_schema,
 };
-use super::registry::ObjectTypeRegistry;
+use super::registry::{ObjectTypeInfo, ObjectTypeRegistry};
 use super::NetBoxAdapter;
 use alembic_adapter_netbox_common::custom_fields::{
     declared_choices, declared_refs, merge_shared_field_choices, refuse_dropped_refs,
@@ -468,27 +468,10 @@ impl Emitter for NetBoxAdapter {
         // identity.
         let mut type_ids = Vec::with_capacity(plan.object_types.len());
         for object_type in &plan.object_types {
-            let type_id = match &object_type.existing {
-                Some(existing) => {
-                    let (app_label, model) =
-                        custom_object_type_parts(existing).unwrap_or_else(|| {
-                            (
-                                CUSTOM_OBJECT_APP_LABEL.to_string(),
-                                object_type.custom_name.clone(),
-                            )
-                        });
-                    registry.insert_custom_object_type(
-                        object_type.type_name.clone(),
-                        custom_object_endpoint(&object_type.custom_name),
-                        custom_object_features(),
-                        app_label,
-                        model,
-                    );
-                    existing.id
-                }
+            let custom_type = match &object_type.existing {
+                Some(existing) => existing.clone(),
                 None => {
                     self.create_custom_object_type(
-                        &mut registry,
                         &object_type.type_name,
                         &object_type.custom_name,
                         &mut created_object_types,
@@ -496,7 +479,13 @@ impl Emitter for NetBoxAdapter {
                     .await?
                 }
             };
-            type_ids.push(type_id);
+            register_custom_object_type(
+                &mut registry,
+                &object_type.type_name,
+                &object_type.custom_name,
+                Some(&custom_type),
+            );
+            type_ids.push(custom_type.id);
         }
 
         // create the planned fields for each custom object type. ensure reports
@@ -1176,10 +1165,7 @@ impl NetBoxAdapter {
         let mut custom_object_names: BTreeMap<String, TypeName> = BTreeMap::new();
         for (type_name, type_schema) in &schema.types {
             let type_name = TypeName::new(type_name);
-            if registry.contains_type(&type_name) {
-                let info = registry
-                    .info_for(&type_name)
-                    .ok_or_else(|| anyhow!("unsupported type {}", type_name))?;
+            if let Some(info) = registry.info_for(&type_name) {
                 if !supports_feature(&info.features, &["custom-fields"]) {
                     continue;
                 }
@@ -1409,16 +1395,15 @@ impl NetBoxAdapter {
     }
 
     /// creates a custom object type, keeping the create-then-conflict-refetch
-    /// fallback and registering it so field payloads can resolve it. reports the
-    /// create (via `created_object_types`) only when the create actually
-    /// succeeded, not when a concurrent create is discovered on refetch.
+    /// fallback. reports the create (via `created_object_types`) only when the
+    /// create actually succeeded, not when a concurrent create is discovered on
+    /// refetch.
     async fn create_custom_object_type(
         &self,
-        registry: &mut ObjectTypeRegistry,
         type_name: &TypeName,
         custom_name: &str,
         created_object_types: &mut Vec<String>,
-    ) -> Result<u64> {
+    ) -> Result<CustomObjectType> {
         let payload = Map::from_iter([
             ("name".to_string(), Value::String(custom_name.to_string())),
             ("slug".to_string(), Value::String(custom_name.to_string())),
@@ -1437,20 +1422,8 @@ impl NetBoxAdapter {
         match resource.create(&Value::Object(payload)).await {
             Ok(created) => {
                 let created_type = super::client::parse_custom_object_type(created)?;
-                let id = created_type.id;
-                let (app_label, model) =
-                    custom_object_type_parts(&created_type).unwrap_or_else(|| {
-                        (CUSTOM_OBJECT_APP_LABEL.to_string(), custom_name.to_string())
-                    });
-                registry.insert_custom_object_type(
-                    type_name.clone(),
-                    custom_object_endpoint(custom_name),
-                    custom_object_features(),
-                    app_label,
-                    model,
-                );
                 created_object_types.push(type_name.to_string());
-                Ok(id)
+                Ok(created_type)
             }
             Err(err) => {
                 let Some(types) = self.client.fetch_custom_object_types().await? else {
@@ -1459,17 +1432,7 @@ impl NetBoxAdapter {
                 let Some(existing) = types.into_iter().find(|item| item.name == custom_name) else {
                     return Err(err.into());
                 };
-                let (app_label, model) = custom_object_type_parts(&existing).unwrap_or_else(|| {
-                    (CUSTOM_OBJECT_APP_LABEL.to_string(), custom_name.to_string())
-                });
-                registry.insert_custom_object_type(
-                    type_name.clone(),
-                    custom_object_endpoint(custom_name),
-                    custom_object_features(),
-                    app_label,
-                    model,
-                );
-                Ok(existing.id)
+                Ok(existing)
             }
         }
     }
@@ -1829,7 +1792,7 @@ async fn build_registry_for_schema(
     let mut missing = Vec::new();
     for type_name in schema.types.keys() {
         let type_name = TypeName::new(type_name);
-        if !registry.contains_type(&type_name) {
+        if registry.info_for(&type_name).is_none() {
             missing.push(type_name);
         }
     }
@@ -1857,26 +1820,8 @@ async fn build_registry_for_schema(
     let mut custom_object_names: BTreeMap<String, TypeName> = BTreeMap::new();
     for type_name in missing {
         let custom_name = claim_custom_object_name(&mut custom_object_names, &type_name)?;
-        let endpoint = custom_object_endpoint(&custom_name);
-        if let Some(custom_type) = custom_by_name.get(&custom_name) {
-            if let Some((app_label, model)) = custom_object_type_parts(custom_type) {
-                registry.insert_custom_object_type(
-                    type_name,
-                    endpoint,
-                    custom_object_features(),
-                    app_label,
-                    model,
-                );
-                continue;
-            }
-        }
-        registry.insert_custom_object_type(
-            type_name,
-            endpoint,
-            custom_object_features(),
-            CUSTOM_OBJECT_APP_LABEL.to_string(),
-            custom_name,
-        );
+        let custom_type = custom_by_name.get(&custom_name);
+        register_custom_object_type(&mut registry, &type_name, &custom_name, custom_type);
     }
 
     Ok(registry)
@@ -2073,10 +2018,25 @@ fn claim_custom_object_name(
     Ok(custom_name)
 }
 
-fn custom_object_features() -> BTreeSet<String> {
-    [CUSTOM_OBJECT_FEATURE.to_string(), "tags".to_string()]
-        .into_iter()
-        .collect()
+/// registers a type that lives in the custom object type `custom_name`, with the content type
+/// `custom_type` reports. without one, `custom_name` stands in for its model.
+fn register_custom_object_type(
+    registry: &mut ObjectTypeRegistry,
+    type_name: &TypeName,
+    custom_name: &str,
+    custom_type: Option<&CustomObjectType>,
+) {
+    let (app_label, model) = custom_type
+        .and_then(custom_object_type_parts)
+        .unwrap_or_else(|| (CUSTOM_OBJECT_APP_LABEL.to_string(), custom_name.to_string()));
+    let info = ObjectTypeInfo {
+        type_name: type_name.clone(),
+        endpoint: format!("plugins/custom-objects/{custom_name}/"),
+        features: BTreeSet::from([CUSTOM_OBJECT_FEATURE, "tags"].map(String::from)),
+        app_label,
+        model,
+    };
+    registry.insert(info.type_name.clone(), info.endpoint.clone(), info);
 }
 
 fn custom_object_type_parts(custom_type: &CustomObjectType) -> Option<(String, String)> {
@@ -2095,10 +2055,6 @@ fn alembic_custom_object_name(custom_type: &CustomObjectType) -> Option<String> 
         .as_deref()
         .and_then(|desc| desc.strip_prefix(ALEMBIC_CUSTOM_OBJECT_PREFIX))
         .map(|name| name.to_string())
-}
-
-fn custom_object_endpoint(custom_name: &str) -> String {
-    format!("plugins/custom-objects/{custom_name}/")
 }
 
 fn custom_object_verbose_name_plural(type_name: &TypeName) -> String {
@@ -2288,10 +2244,7 @@ fn custom_object_field_payload(
     match &field_schema.r#type {
         FieldType::Ref { target } | FieldType::ListRef { target } => {
             let target_type = TypeName::new(target);
-            if registry.contains_type(&target_type) {
-                let info = registry
-                    .info_for(&target_type)
-                    .ok_or_else(|| anyhow!("invalid target type {}", target))?;
+            if let Some(info) = registry.info_for(&target_type) {
                 payload.insert("app_label".to_string(), Value::String(info.app_label));
                 payload.insert("model".to_string(), Value::String(info.model));
             } else {

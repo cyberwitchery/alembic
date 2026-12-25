@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::mapping::{slugify, ExistingCustomField};
-use super::registry::ObjectTypeRegistry;
+use super::registry::{from_object_types, ObjectTypeRegistry};
 
 /// the page size a listing asks for. a server that caps it lower answers with
 /// shorter pages, and the listing follows them.
@@ -154,7 +154,7 @@ impl NautobotClient {
 
     /// fetched once per client: nautobot.rs keeps the pairing for later calls.
     pub(super) async fn fetch_object_types(&self) -> Result<ObjectTypeRegistry> {
-        ObjectTypeRegistry::from_object_types(&self.client.object_types().await?)
+        from_object_types(&self.client.object_types().await?)
     }
 }
 

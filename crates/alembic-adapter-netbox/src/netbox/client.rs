@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::mapping::ExistingCustomField;
-use super::registry::ObjectTypeRegistry;
+use super::registry::{from_object_types, ObjectTypeRegistry};
 
 /// the page size a listing asks for. a server that caps it lower answers with
 /// shorter pages, and the listing follows them.
@@ -152,7 +152,7 @@ impl NetBoxClient {
 
     pub(super) async fn fetch_object_types(&self) -> Result<ObjectTypeRegistry> {
         let types = self.list_all("core/object-types/", None).await?;
-        ObjectTypeRegistry::from_object_types(types)
+        from_object_types(types)
     }
 
     pub(super) async fn fetch_custom_object_types(&self) -> Result<Option<Vec<CustomObjectType>>> {
