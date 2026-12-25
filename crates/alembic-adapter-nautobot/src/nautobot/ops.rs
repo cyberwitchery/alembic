@@ -1617,13 +1617,19 @@ mod tests {
     }
 
     #[test]
-    fn test_conflict_error_detects_unique_message() {
-        let err = nautobot::Error::ApiError {
-            status: 400,
-            message: "name: This field must be unique.".to_string(),
-            body: String::new(),
-        };
-        assert!(is_conflict_error(&err));
+    fn a_conflict_is_judged_by_status_message_and_body() {
+        for (status, message, body, expected) in [
+            (400, "name: This field must be unique.", "", true),
+            (400, "", "site with this name already exists.", true),
+            (404, "site with this name already exists.", "", false),
+        ] {
+            let err = nautobot::Error::ApiError {
+                status,
+                message: message.to_string(),
+                body: body.to_string(),
+            };
+            assert_eq!(is_conflict_error(&err), expected, "{err}");
+        }
     }
 
     fn field_schema(r#type: FieldType, pattern: Option<&str>) -> FieldSchema {

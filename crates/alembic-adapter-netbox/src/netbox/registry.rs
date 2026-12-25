@@ -106,4 +106,24 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn an_object_id_is_digits() {
+        assert!(is_object_id("7"));
+        assert!(!is_object_id("11111111-1111-1111-1111-111111111111"));
+        assert!(!is_object_id("sites"));
+    }
+
+    #[test]
+    fn a_netbox_that_serves_no_type_is_refused() {
+        let unserved = ObjectType {
+            rest_api_endpoint: None,
+            ..object_type("core", "job", "")
+        };
+        let err = from_object_types(vec![unserved]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "netbox returned no object types with rest_api_endpoint"
+        );
+    }
 }

@@ -2263,26 +2263,63 @@ fn is_conflict_error(err: &netbox::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_conflict_error;
+    use super::*;
 
     #[test]
-    fn conflict_error_detects_unique_message() {
-        let err = netbox::Error::ApiError {
-            status: 400,
-            message: "slug: This field must be unique.".to_string(),
-            body: String::new(),
-        };
-        assert!(is_conflict_error(&err));
+    fn a_conflict_is_judged_by_status_message_and_body() {
+        for (status, message, body, expected) in [
+            (400, "slug: This field must be unique.", "", true),
+            (400, "", "site with this name already exists.", true),
+            (404, "site with this name already exists.", "", false),
+        ] {
+            let err = netbox::Error::ApiError {
+                status,
+                message: message.to_string(),
+                body: body.to_string(),
+            };
+            assert_eq!(is_conflict_error(&err), expected, "{err}");
+        }
     }
 
     #[test]
-    fn conflict_error_rejects_other_status() {
-        let err = netbox::Error::ApiError {
-            status: 404,
-            message: "site with this name already exists.".to_string(),
-            body: String::new(),
+    fn a_listed_custom_object_loses_the_type_it_is_of() {
+        let object = json!({
+            "id": 7,
+            "custom_object_type": { "id": 42 },
+            "custom_fields": { "custom_object_type": "shelf" },
+        });
+        let (id, attrs) = extract_attrs(object).unwrap();
+        assert_eq!(id, 7);
+        assert_eq!(json!(attrs), json!({ "custom_object_type": "shelf" }));
+
+        let err = extract_attrs(json!({ "id": "7" })).unwrap_err();
+        assert_eq!(err.to_string(), "missing id in payload");
+    }
+
+    #[test]
+    fn a_custom_object_type_has_the_content_type_the_plugin_reports() {
+        let rack = TypeName::new("custom.rack");
+        let listed = |object_type_name: Option<&str>| CustomObjectType {
+            id: 42,
+            name: "custom_rack".to_string(),
+            object_type_name: object_type_name.map(str::to_string),
+            table_model_name: None,
+            description: None,
         };
-        assert!(!is_conflict_error(&err));
+        for (custom_type, expected) in [
+            (
+                Some(listed(Some("netbox_custom_objects.table42model"))),
+                "netbox_custom_objects.table42model",
+            ),
+            (Some(listed(None)), "netbox_custom_objects.custom_rack"),
+            (None, "netbox_custom_objects.custom_rack"),
+        ] {
+            let mut registry = ObjectTypeRegistry::default();
+            register_custom_object_type(&mut registry, &rack, "custom_rack", custom_type.as_ref());
+            assert_eq!(content_type_of(&registry, "custom.rack"), expected);
+            let info = registry.info_for(&rack).unwrap();
+            assert!(supports_feature(&info.features, &["tags"]));
+        }
     }
 }
 

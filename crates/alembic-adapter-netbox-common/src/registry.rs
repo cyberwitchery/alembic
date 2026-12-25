@@ -170,6 +170,7 @@ mod tests {
         for (name, declared, expected) in [
             ("dcim.rack", "dcim.rack", "unsupported type dcim.rack"),
             ("dcim.site", "dcim.region", "missing schema for dcim.site"),
+            ("dcim.rack", "dcim.region", "unsupported type dcim.rack"),
         ] {
             let schema = schema(&[declared]);
             let err = registry()

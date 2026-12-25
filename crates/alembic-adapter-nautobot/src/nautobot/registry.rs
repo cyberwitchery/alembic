@@ -36,3 +36,15 @@ pub(super) fn from_object_types(types: &ObjectTypes) -> Result<ObjectTypeRegistr
 
     Ok(registry)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_object_id_is_digits_or_a_uuid() {
+        assert!(is_object_id("7"));
+        assert!(is_object_id("11111111-1111-1111-1111-111111111111"));
+        assert!(!is_object_id("sites"));
+    }
+}
