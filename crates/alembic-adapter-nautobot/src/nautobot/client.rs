@@ -1,12 +1,13 @@
 use alembic_adapter_netbox_common::custom_fields::{accepted_fields, CustomFieldDef};
 use anyhow::Result;
 use nautobot::{Client, ClientConfig, QueryBuilder};
+use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::mapping::{slugify, ExistingCustomField};
-use super::registry::ObjectTypeRegistry;
+use super::registry::{from_object_types, ObjectTypeRegistry};
 
 /// the page size a listing asks for. a server that caps it lower answers with
 /// shorter pages, and the listing follows them.
@@ -121,21 +122,10 @@ impl NautobotClient {
         Ok(by_field)
     }
 
-    /// the fields an endpoint's create accepts, from its OPTIONS metadata. this
-    /// holds on an endpoint with no objects yet; `None` when the server does not
-    /// answer, so a caller can fall back to reading a sample object instead.
+    /// the fields an endpoint's create accepts, from its OPTIONS metadata.
     pub(super) async fn create_accepts(&self, endpoint: &str) -> Option<BTreeSet<String>> {
-        match self
-            .client
-            .request_raw(reqwest::Method::OPTIONS, endpoint, None)
-            .await
-        {
-            Ok(metadata) => accepted_fields(&metadata),
-            Err(err) => {
-                tracing::debug!(endpoint, error = %err, "no OPTIONS metadata for endpoint");
-                None
-            }
-        }
+        let options = self.client.request_raw(Method::OPTIONS, endpoint, None);
+        accepted_fields(endpoint, options.await)
     }
 
     pub(super) async fn fetch_tags(&self) -> Result<BTreeSet<String>> {
@@ -154,7 +144,7 @@ impl NautobotClient {
 
     /// fetched once per client: nautobot.rs keeps the pairing for later calls.
     pub(super) async fn fetch_object_types(&self) -> Result<ObjectTypeRegistry> {
-        ObjectTypeRegistry::from_object_types(&self.client.object_types().await?)
+        from_object_types(&self.client.object_types().await?)
     }
 }
 

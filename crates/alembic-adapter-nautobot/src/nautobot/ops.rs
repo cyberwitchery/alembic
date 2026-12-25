@@ -5,7 +5,7 @@ use alembic_adapter_netbox_common::custom_fields::{
     declared_choices, declared_refs, refuse_dropped_refs, CustomFieldBackend, CustomFieldPlanner,
     NativeFields, NewCustomField, PlannedFieldUpdate,
 };
-use alembic_adapter_netbox_common::{applied_op, known_id};
+use alembic_adapter_netbox_common::{applied_op, is_conflict, known_id, listed_object};
 use alembic_adapter_sdk::apply_retry::{is_missing_ref_error, RetryApplyDriver};
 use alembic_adapter_sdk::{AppliedOp, ApplyReport, BackendId, Op, ProvisionReport, StateMappings};
 use alembic_core::{
@@ -89,32 +89,11 @@ impl NautobotAdapter {
         let registry: ObjectTypeRegistry = self.client.fetch_object_types().await?;
         let mut mappings = state_mappings_from_state(state_store);
 
-        let requested: BTreeSet<TypeName> = if types.is_empty() {
-            // empty means every schema-declared type; skip backend types the schema omits.
-            registry
-                .type_names()
-                .into_iter()
-                .filter(|tn| schema.types.contains_key(tn.as_str()))
-                .collect()
-        } else {
-            types.iter().cloned().collect()
-        };
-
-        let mut checked = Vec::new();
-        for type_name in requested {
-            let info = registry
-                .info_for(&type_name)
-                .ok_or_else(|| anyhow!("unsupported type {}", type_name))?;
-            let type_schema = schema
-                .types
-                .get(type_name.as_str())
-                .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
-            checked.push((type_name, info, type_schema));
-        }
-        check_declared_refs(self, &checked).await?;
+        let requested = registry.requested(schema, types)?;
+        check_declared_refs(self, &requested).await?;
 
         let mut tasks = Vec::new();
-        for (type_name, info, _) in checked {
+        for (type_name, info, _) in requested {
             // An unbound type cannot affect this run, so skip its listing.
             let bound = bound_only
                 .then(|| bound_uuids(state_store, &type_name))
@@ -894,34 +873,14 @@ fn name_tag_briefs(tags: Value, tag_names: &BTreeMap<String, String>) -> Value {
     )
 }
 
-fn extract_attrs(value: Value, tag_names: &BTreeMap<String, String>) -> Result<(String, JsonMap)> {
-    let Value::Object(mut map) = value else {
-        return Err(anyhow!("expected object payload"));
-    };
-    let backend_id = map
-        .get("id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("missing id in payload"))?
-        .to_string();
-    let custom_fields = map.remove("custom_fields");
-    let tags = map.remove("tags");
-    map.remove("id");
-    map.remove("url");
-    map.remove("display");
-    let mut attrs: JsonMap = map.into_iter().collect::<BTreeMap<_, _>>().into();
-    if let Some(Value::Object(fields)) = custom_fields {
-        for (key, value) in fields {
-            attrs.entry(key).or_insert(value);
-        }
+fn extract_attrs(
+    mut value: Value,
+    tag_names: &BTreeMap<String, String>,
+) -> Result<(String, JsonMap)> {
+    if let Some(tags) = value.get_mut("tags") {
+        *tags = name_tag_briefs(tags.take(), tag_names);
     }
-    if let Some(tags_value) = tags {
-        let tags = tags_from_value(&name_tag_briefs(tags_value, tag_names))?;
-        attrs.insert(
-            "tags".to_string(),
-            Value::Array(tags.into_iter().map(Value::String).collect()),
-        );
-    }
-    Ok((backend_id, attrs))
+    listed_object(value, |id| id.as_str().map(str::to_string))
 }
 
 fn normalize_attrs(
@@ -1183,17 +1142,7 @@ fn is_conflict_error(err: &nautobot::Error) -> bool {
             status,
             message,
             body,
-        } => {
-            if !matches!(status, 400 | 409) {
-                return false;
-            }
-            let message = message.to_lowercase();
-            let body = body.to_lowercase();
-            message.contains("already exists")
-                || message.contains("unique")
-                || body.contains("already exists")
-                || body.contains("unique")
-        }
+        } => is_conflict(*status, message, body),
         _ => false,
     }
 }
@@ -1668,13 +1617,19 @@ mod tests {
     }
 
     #[test]
-    fn test_conflict_error_detects_unique_message() {
-        let err = nautobot::Error::ApiError {
-            status: 400,
-            message: "name: This field must be unique.".to_string(),
-            body: String::new(),
-        };
-        assert!(is_conflict_error(&err));
+    fn a_conflict_is_judged_by_status_message_and_body() {
+        for (status, message, body, expected) in [
+            (400, "name: This field must be unique.", "", true),
+            (400, "", "site with this name already exists.", true),
+            (404, "site with this name already exists.", "", false),
+        ] {
+            let err = nautobot::Error::ApiError {
+                status,
+                message: message.to_string(),
+                body: body.to_string(),
+            };
+            assert_eq!(is_conflict_error(&err), expected, "{err}");
+        }
     }
 
     fn field_schema(r#type: FieldType, pattern: Option<&str>) -> FieldSchema {

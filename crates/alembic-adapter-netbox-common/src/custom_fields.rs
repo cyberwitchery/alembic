@@ -100,9 +100,18 @@ impl NativeFields {
     }
 }
 
-/// the fields a create accepts, from an endpoint's answer to OPTIONS. `None` when the answer
-/// does not list them.
-pub fn accepted_fields(options: &Value) -> Option<BTreeSet<String>> {
+/// the fields a create at `endpoint` accepts, from its `answer` to OPTIONS. this holds on an
+/// endpoint with no objects; `None` when the server did not answer or the answer does not list
+/// them.
+pub fn accepted_fields(
+    endpoint: &str,
+    answer: Result<Value, impl Display>,
+) -> Option<BTreeSet<String>> {
+    let options = answer
+        .inspect_err(
+            |err| tracing::debug!(endpoint, error = %err, "no OPTIONS metadata for endpoint"),
+        )
+        .ok()?;
     let post = options.pointer("/actions/POST")?.as_object()?;
     Some(post.keys().cloned().collect())
 }
@@ -487,9 +496,11 @@ mod tests {
     fn an_options_answer_lists_the_fields_a_create_accepts() {
         let options =
             json!({ "name": "Site List", "actions": { "POST": { "name": {}, "up": {} } } });
-        assert_eq!(accepted_fields(&options), Some(names(&["name", "up"])));
+        let accepted = |answer: Result<Value, &str>| accepted_fields("dcim/sites/", answer);
+        assert_eq!(accepted(Ok(options)), Some(names(&["name", "up"])));
         // a token that cannot create gets an answer without them.
-        assert_eq!(accepted_fields(&json!({ "name": "Site List" })), None);
+        assert_eq!(accepted(Ok(json!({ "name": "Site List" }))), None);
+        assert_eq!(accepted(Err("405")), None);
     }
 
     #[test]

@@ -3031,6 +3031,139 @@ mod tests {
         assert_eq!(report.applied.len(), 2);
     }
 
+    /// a field that references a custom object type names it as the plugin does, whether this
+    /// run created the type (`custom.rack`) or someone else did meanwhile (`custom.asset`),
+    /// which is then not reported as created.
+    #[tokio::test]
+    async fn a_custom_object_field_names_the_type_the_plugin_reports() {
+        let server = MockServer::start();
+        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
+        let types = "/api/plugins/custom-objects/custom-object-types/";
+        let fields = "/api/plugins/custom-objects/custom-object-type-fields/";
+        let _object_types = mock_site_object_type(&server);
+        let _custom_fields = mock_list(&server, "/api/extras/custom-fields/", json!([]));
+        let first_fetch = std::sync::atomic::AtomicBool::new(true);
+        let _no_types = server.mock(|when, then| {
+            when.method(GET)
+                .path(types)
+                .is_true(move |_| first_fetch.swap(false, std::sync::atomic::Ordering::SeqCst));
+            then.status(200).json_body(page(json!([])));
+        });
+        let asset = json!({ "id": 1, "name": "custom_asset", "object_type_name": "plugin.table1" });
+        let rack = json!({ "id": 2, "name": "custom_rack", "object_type_name": "plugin.table2" });
+        let _types = mock_list(&server, types, json!([asset]));
+        let _no_fields = mock_list(&server, fields, json!([]));
+        for (name, status, answer) in [
+            ("custom_asset", 400, json!({ "name": ["already exists"] })),
+            ("custom_rack", 201, rack),
+        ] {
+            server.mock(|when, then| {
+                when.method(POST)
+                    .path(types)
+                    .json_body_includes(json!({ "name": name }).to_string());
+                then.status(status).json_body(answer);
+            });
+        }
+        let peers = [(1, "table2"), (2, "table1")].map(|(custom_object_type, model)| {
+            let field = json!({
+                "custom_object_type": custom_object_type,
+                "name": "peer",
+                "app_label": "plugin",
+                "model": model,
+            });
+            server.mock(|when, then| {
+                when.method(POST)
+                    .path(fields)
+                    .json_body_includes(field.to_string());
+                then.status(201).json_body(json!({ "id": 10 }));
+            })
+        });
+        let _other_fields = server.mock(|when, then| {
+            when.method(POST).path(fields);
+            then.status(201).json_body(json!({ "id": 11 }));
+        });
+
+        let mut schema = two_custom_types("custom.asset", "custom.rack");
+        for (type_name, target) in [
+            ("custom.asset", "custom.rack"),
+            ("custom.rack", "custom.asset"),
+        ] {
+            let fields = &mut schema.types.get_mut(type_name).unwrap().fields;
+            let peer = alembic_core::FieldSchema {
+                r#type: alembic_core::FieldType::Ref {
+                    target: target.to_string(),
+                },
+                pattern: None,
+                ..fields["owner"].clone()
+            };
+            fields.insert("peer".to_string(), peer);
+        }
+        let report = adapter.ensure_schema(&schema).await.unwrap();
+
+        assert_eq!(report.created_object_types, ["custom.rack"]);
+        for peer in peers {
+            peer.assert_calls(1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reference_to_a_custom_object_names_the_type_the_plugin_reports() {
+        let server = MockServer::start();
+        let dir = tempdir().unwrap();
+        let mut state = StateStore::load(dir.path().join("state.json")).unwrap();
+        state.set_backend_id(TypeName::new("custom.asset"), uid(1), BackendId::Int(7));
+        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
+        let _object_types = mock_list(
+            &server,
+            "/api/core/object-types/",
+            json!([{
+                "app_label": "ipam",
+                "model": "ipaddress",
+                "rest_api_endpoint": "/api/ipam/ip-addresses/",
+            }]),
+        );
+        let _types = mock_list(
+            &server,
+            "/api/plugins/custom-objects/custom-object-types/",
+            json!([{ "id": 1, "name": "custom_asset", "object_type_name": "plugin.table1" }]),
+        );
+        let _custom_fields = server.mock(|when, then| {
+            when.method(GET).path("/api/extras/custom-fields/");
+            then.status(200).json_body(page(json!([])));
+        });
+        let create = server.mock(|when, then| {
+            when.method(POST)
+                .path("/api/ipam/ip-addresses/")
+                .json_body(json!({
+                    "address": "10.0.0.1/32",
+                    "assigned_object_type": "plugin.table1",
+                    "assigned_object_id": 7,
+                }));
+            then.status(201).json_body(json!({ "id": 5 }));
+        });
+
+        let mut schema = ip_address_schema(&["address", "assigned_object"]);
+        let address = schema.types.get_mut("ipam.ipaddress").unwrap();
+        address.fields.get_mut("assigned_object").unwrap().r#type = alembic_core::FieldType::Ref {
+            target: "custom.asset".to_string(),
+        };
+        schema
+            .types
+            .extend(custom_asset_schema(None, None, false).types);
+        let ops = [Op::Create {
+            uid: uid(2),
+            type_name: TypeName::new("ipam.ipaddress"),
+            desired: obj(
+                uid(2),
+                "ipam.ipaddress",
+                key("address", json!("10.0.0.1/32")),
+                json!({ "address": "10.0.0.1/32", "assigned_object": uid(1).to_string() }),
+            ),
+        }];
+        adapter.write(&schema, &ops, &state).await.unwrap();
+        create.assert_calls(1);
+    }
+
     // the guard is about two declared names colliding, not about declaring two
     // custom types.
     #[tokio::test]

@@ -1,12 +1,13 @@
 use alembic_adapter_netbox_common::custom_fields::{accepted_fields, CustomFieldDef};
 use anyhow::{anyhow, Result};
 use netbox::{Client, ClientConfig};
+use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::mapping::ExistingCustomField;
-use super::registry::ObjectTypeRegistry;
+use super::registry::{from_object_types, ObjectTypeRegistry};
 
 /// the page size a listing asks for. a server that caps it lower answers with
 /// shorter pages, and the listing follows them.
@@ -72,20 +73,10 @@ impl NetBoxClient {
         Ok(resource.paginate(None)?.collect_all().await?)
     }
 
-    /// the fields an endpoint's create accepts, from its OPTIONS metadata. this
-    /// holds on an endpoint with no objects; `None` when the server does not answer.
+    /// the fields an endpoint's create accepts, from its OPTIONS metadata.
     pub(super) async fn endpoint_fields(&self, endpoint: &str) -> Option<BTreeSet<String>> {
-        match self
-            .client
-            .request_raw(reqwest::Method::OPTIONS, endpoint, None)
-            .await
-        {
-            Ok(metadata) => accepted_fields(&metadata),
-            Err(err) => {
-                tracing::debug!(endpoint, error = %err, "no OPTIONS metadata for endpoint");
-                None
-            }
-        }
+        let options = self.client.request_raw(Method::OPTIONS, endpoint, None);
+        accepted_fields(endpoint, options.await)
     }
 
     pub(super) async fn fetch_custom_fields(&self) -> Result<BTreeMap<String, BTreeSet<String>>> {
@@ -152,7 +143,7 @@ impl NetBoxClient {
 
     pub(super) async fn fetch_object_types(&self) -> Result<ObjectTypeRegistry> {
         let types = self.list_all("core/object-types/", None).await?;
-        ObjectTypeRegistry::from_object_types(types)
+        from_object_types(types)
     }
 
     pub(super) async fn fetch_custom_object_types(&self) -> Result<Option<Vec<CustomObjectType>>> {
