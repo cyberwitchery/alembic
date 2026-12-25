@@ -1,8 +1,9 @@
 //! the object types a backend serves, by name and by rest endpoint.
 
 use crate::normalize_endpoint;
-use alembic_core::TypeName;
-use std::collections::BTreeMap;
+use alembic_core::{Schema, TypeName, TypeSchema};
+use anyhow::{anyhow, Result};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// the object types a backend serves. `T` is what its adapter keeps of each.
 #[derive(Debug, Clone)]
@@ -38,10 +39,6 @@ impl<T> ObjectTypeRegistry<T> {
         self.by_type.is_empty()
     }
 
-    pub fn type_names(&self) -> Vec<TypeName> {
-        self.by_type.keys().cloned().collect()
-    }
-
     /// the type whose endpoint `url` is, or whose object it names.
     pub fn type_name_for_endpoint(&self, url: &str) -> Option<&str> {
         let endpoint = normalize_endpoint(url, self.is_object_id)?;
@@ -52,6 +49,34 @@ impl<T> ObjectTypeRegistry<T> {
 impl<T: Clone> ObjectTypeRegistry<T> {
     pub fn info_for(&self, type_name: &TypeName) -> Option<T> {
         self.by_type.get(type_name).cloned()
+    }
+
+    /// what a read of `types` goes over, in the order of their names: each type with its entry
+    /// and its schema. no `types` means every one `schema` declares and the backend serves.
+    pub fn requested<'a>(
+        &self,
+        schema: &'a Schema,
+        types: &[TypeName],
+    ) -> Result<Vec<(TypeName, T, &'a TypeSchema)>> {
+        let requested: BTreeSet<TypeName> = if types.is_empty() {
+            let declared = schema.types.keys().map(TypeName::new);
+            declared
+                .filter(|name| self.by_type.contains_key(name))
+                .collect()
+        } else {
+            types.iter().cloned().collect()
+        };
+        let resolve = |type_name: TypeName| {
+            let info = self
+                .info_for(&type_name)
+                .ok_or_else(|| anyhow!("unsupported type {type_name}"))?;
+            let type_schema = schema
+                .types
+                .get(type_name.as_str())
+                .ok_or_else(|| anyhow!("missing schema for {type_name}"))?;
+            Ok((type_name, info, type_schema))
+        };
+        requested.into_iter().map(resolve).collect()
     }
 }
 
@@ -99,6 +124,58 @@ mod tests {
             ("", None),
         ] {
             assert_eq!(registry.type_name_for_endpoint(url), expected, "{url}");
+        }
+    }
+
+    /// a schema that declares `types`, each without a field.
+    fn schema(types: &[&str]) -> Schema {
+        let empty = TypeSchema {
+            key: Default::default(),
+            fields: Default::default(),
+        };
+        Schema {
+            types: types
+                .iter()
+                .map(|name| (name.to_string(), empty.clone()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_read_of_no_types_goes_over_the_declared_ones_the_backend_serves() {
+        let schema = schema(&["dcim.rack", "dcim.site"]);
+        let requested = registry().requested(&schema, &[]).unwrap();
+        let site = &schema.types["dcim.site"];
+        assert_eq!(requested, [(TypeName::new("dcim.site"), 1, site)]);
+    }
+
+    #[test]
+    fn a_read_of_some_types_goes_over_each_once_in_order() {
+        let schema = schema(&["dcim.region", "dcim.site"]);
+        let requested = |types: &[&str]| {
+            let types: Vec<TypeName> = types.iter().copied().map(TypeName::new).collect();
+            registry().requested(&schema, &types)
+        };
+        let infos: Vec<u8> = requested(&["dcim.site", "dcim.region", "dcim.site"])
+            .unwrap()
+            .into_iter()
+            .map(|(_, info, _)| info)
+            .collect();
+        assert_eq!(infos, [2, 1]);
+        assert_eq!(requested(&["dcim.site"]).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_read_refuses_a_type_the_backend_or_the_schema_lacks() {
+        for (name, declared, expected) in [
+            ("dcim.rack", "dcim.rack", "unsupported type dcim.rack"),
+            ("dcim.site", "dcim.region", "missing schema for dcim.site"),
+        ] {
+            let schema = schema(&[declared]);
+            let err = registry()
+                .requested(&schema, &[TypeName::new(name)])
+                .unwrap_err();
+            assert_eq!(err.to_string(), expected);
         }
     }
 }

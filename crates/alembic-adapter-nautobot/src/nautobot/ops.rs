@@ -89,32 +89,11 @@ impl NautobotAdapter {
         let registry: ObjectTypeRegistry = self.client.fetch_object_types().await?;
         let mut mappings = state_mappings_from_state(state_store);
 
-        let requested: BTreeSet<TypeName> = if types.is_empty() {
-            // empty means every schema-declared type; skip backend types the schema omits.
-            registry
-                .type_names()
-                .into_iter()
-                .filter(|tn| schema.types.contains_key(tn.as_str()))
-                .collect()
-        } else {
-            types.iter().cloned().collect()
-        };
-
-        let mut checked = Vec::new();
-        for type_name in requested {
-            let info = registry
-                .info_for(&type_name)
-                .ok_or_else(|| anyhow!("unsupported type {}", type_name))?;
-            let type_schema = schema
-                .types
-                .get(type_name.as_str())
-                .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
-            checked.push((type_name, info, type_schema));
-        }
-        check_declared_refs(self, &checked).await?;
+        let requested = registry.requested(schema, types)?;
+        check_declared_refs(self, &requested).await?;
 
         let mut tasks = Vec::new();
-        for (type_name, info, _) in checked {
+        for (type_name, info, _) in requested {
             // An unbound type cannot affect this run, so skip its listing.
             let bound = bound_only
                 .then(|| bound_uuids(state_store, &type_name))

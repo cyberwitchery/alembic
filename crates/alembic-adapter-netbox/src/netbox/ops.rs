@@ -138,27 +138,9 @@ impl NetBoxAdapter {
         let registry: ObjectTypeRegistry = build_registry_for_schema(self, schema).await?;
         let mut mappings = state_mappings_from_state(state_store);
 
-        let requested: BTreeSet<TypeName> = if types.is_empty() {
-            // empty means every schema-declared type; skip backend types the schema omits.
-            registry
-                .type_names()
-                .into_iter()
-                .filter(|tn| schema.types.contains_key(tn.as_str()))
-                .collect()
-        } else {
-            types.iter().cloned().collect()
-        };
-
         let mut raw = Vec::new();
         let mut custom_fields = None;
-        for type_name in requested {
-            let info = registry
-                .info_for(&type_name)
-                .ok_or_else(|| anyhow!("unsupported type {}", type_name))?;
-            let type_schema = schema
-                .types
-                .get(type_name.as_str())
-                .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
+        for (type_name, info, type_schema) in registry.requested(schema, types)? {
             if !info.features.contains(CUSTOM_OBJECT_FEATURE) {
                 self.check_declared_refs(
                     &type_name,
