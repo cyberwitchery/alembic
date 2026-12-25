@@ -13,7 +13,7 @@ use alembic_adapter_netbox_common::custom_fields::{
     CustomFieldBackend, CustomFieldDef, CustomFieldPlanner, NativeFields, NewCustomField,
     PlannedFieldUpdate,
 };
-use alembic_adapter_netbox_common::{applied_op, collect_tag_names, known_id};
+use alembic_adapter_netbox_common::{applied_op, collect_tag_names, known_id, listed_object};
 use alembic_adapter_sdk::apply_retry::{is_missing_ref_error, RetryApplyDriver};
 use alembic_adapter_sdk::{
     AdapterApplyError, AppliedOp, ApplyReport, BackendId, Op, ProvisionReport, StateMappings,
@@ -1420,34 +1420,11 @@ impl NetBoxAdapter {
     }
 }
 
-fn extract_attrs(value: Value) -> Result<(u64, JsonMap)> {
-    let Value::Object(mut map) = value else {
-        return Err(anyhow!("expected object payload"));
-    };
-    let backend_id = map
-        .get("id")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| anyhow!("missing id in payload"))?;
-    let custom_fields = map.remove("custom_fields");
-    let tags = map.remove("tags");
-    map.remove("id");
-    map.remove("url");
-    map.remove("display");
-    map.remove("custom_object_type");
-    let mut attrs: JsonMap = map.into_iter().collect::<BTreeMap<_, _>>().into();
-    if let Some(Value::Object(fields)) = custom_fields {
-        for (key, value) in fields {
-            attrs.entry(key).or_insert(value);
-        }
+fn extract_attrs(mut value: Value) -> Result<(u64, JsonMap)> {
+    if let Value::Object(map) = &mut value {
+        map.remove("custom_object_type");
     }
-    if let Some(tags_value) = tags {
-        let tags = tags_from_value(&tags_value)?;
-        attrs.insert(
-            "tags".to_string(),
-            Value::Array(tags.into_iter().map(Value::String).collect()),
-        );
-    }
-    Ok((backend_id, attrs))
+    listed_object(value, Value::as_u64)
 }
 
 fn normalize_attrs(

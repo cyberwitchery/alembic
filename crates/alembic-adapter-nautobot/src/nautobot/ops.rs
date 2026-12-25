@@ -5,7 +5,7 @@ use alembic_adapter_netbox_common::custom_fields::{
     declared_choices, declared_refs, refuse_dropped_refs, CustomFieldBackend, CustomFieldPlanner,
     NativeFields, NewCustomField, PlannedFieldUpdate,
 };
-use alembic_adapter_netbox_common::{applied_op, known_id};
+use alembic_adapter_netbox_common::{applied_op, known_id, listed_object};
 use alembic_adapter_sdk::apply_retry::{is_missing_ref_error, RetryApplyDriver};
 use alembic_adapter_sdk::{AppliedOp, ApplyReport, BackendId, Op, ProvisionReport, StateMappings};
 use alembic_core::{
@@ -873,34 +873,14 @@ fn name_tag_briefs(tags: Value, tag_names: &BTreeMap<String, String>) -> Value {
     )
 }
 
-fn extract_attrs(value: Value, tag_names: &BTreeMap<String, String>) -> Result<(String, JsonMap)> {
-    let Value::Object(mut map) = value else {
-        return Err(anyhow!("expected object payload"));
-    };
-    let backend_id = map
-        .get("id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("missing id in payload"))?
-        .to_string();
-    let custom_fields = map.remove("custom_fields");
-    let tags = map.remove("tags");
-    map.remove("id");
-    map.remove("url");
-    map.remove("display");
-    let mut attrs: JsonMap = map.into_iter().collect::<BTreeMap<_, _>>().into();
-    if let Some(Value::Object(fields)) = custom_fields {
-        for (key, value) in fields {
-            attrs.entry(key).or_insert(value);
-        }
+fn extract_attrs(
+    mut value: Value,
+    tag_names: &BTreeMap<String, String>,
+) -> Result<(String, JsonMap)> {
+    if let Some(tags) = value.get_mut("tags") {
+        *tags = name_tag_briefs(tags.take(), tag_names);
     }
-    if let Some(tags_value) = tags {
-        let tags = tags_from_value(&name_tag_briefs(tags_value, tag_names))?;
-        attrs.insert(
-            "tags".to_string(),
-            Value::Array(tags.into_iter().map(Value::String).collect()),
-        );
-    }
-    Ok((backend_id, attrs))
+    listed_object(value, |id| id.as_str().map(str::to_string))
 }
 
 fn normalize_attrs(
