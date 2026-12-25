@@ -13,7 +13,9 @@ use alembic_adapter_netbox_common::custom_fields::{
     CustomFieldBackend, CustomFieldDef, CustomFieldPlanner, NativeFields, NewCustomField,
     PlannedFieldUpdate,
 };
-use alembic_adapter_netbox_common::{applied_op, collect_tag_names, known_id, listed_object};
+use alembic_adapter_netbox_common::{
+    applied_op, collect_tag_names, is_conflict, known_id, listed_object,
+};
 use alembic_adapter_sdk::apply_retry::{is_missing_ref_error, RetryApplyDriver};
 use alembic_adapter_sdk::{
     AdapterApplyError, AppliedOp, ApplyReport, BackendId, Op, ProvisionReport, StateMappings,
@@ -2254,17 +2256,7 @@ fn is_conflict_error(err: &netbox::Error) -> bool {
             status,
             message,
             body,
-        } => {
-            if !matches!(status, 400 | 409) {
-                return false;
-            }
-            let message = message.to_lowercase();
-            let body = body.to_lowercase();
-            message.contains("already exists")
-                || message.contains("unique")
-                || body.contains("already exists")
-                || body.contains("unique")
-        }
+        } => is_conflict(*status, message, body),
         _ => false,
     }
 }

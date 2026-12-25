@@ -5,7 +5,7 @@ use alembic_adapter_netbox_common::custom_fields::{
     declared_choices, declared_refs, refuse_dropped_refs, CustomFieldBackend, CustomFieldPlanner,
     NativeFields, NewCustomField, PlannedFieldUpdate,
 };
-use alembic_adapter_netbox_common::{applied_op, known_id, listed_object};
+use alembic_adapter_netbox_common::{applied_op, is_conflict, known_id, listed_object};
 use alembic_adapter_sdk::apply_retry::{is_missing_ref_error, RetryApplyDriver};
 use alembic_adapter_sdk::{AppliedOp, ApplyReport, BackendId, Op, ProvisionReport, StateMappings};
 use alembic_core::{
@@ -1142,17 +1142,7 @@ fn is_conflict_error(err: &nautobot::Error) -> bool {
             status,
             message,
             body,
-        } => {
-            if !matches!(status, 400 | 409) {
-                return false;
-            }
-            let message = message.to_lowercase();
-            let body = body.to_lowercase();
-            message.contains("already exists")
-                || message.contains("unique")
-                || body.contains("already exists")
-                || body.contains("unique")
-        }
+        } => is_conflict(*status, message, body),
         _ => false,
     }
 }
