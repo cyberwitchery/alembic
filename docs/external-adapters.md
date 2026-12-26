@@ -289,6 +289,55 @@ operator passed `--allow-delete`, and it omits the keys that are empty:
 }
 ```
 
+### preview_write
+
+the host calls this at plan time to ask what applying the plan does beyond its ops,
+and `plan` prints the answer below them. an adapter that restarts a service to change
+one field, or redeploys all it manages, says so here, since the op counts alone would
+hide it. it writes nothing.
+
+only an adapter that reports `"preview_write": true` in its
+[`capabilities`](#capabilities) is asked. the request is the one of [`write`](#write)
+without the `journal`, its ops in the order the apply sends them. a plan without ops
+asks too, because its apply sends a `write` as well.
+
+request:
+
+```json
+{
+  "version": 1,
+  "setup": {},
+  "method": "preview_write",
+  "schema": { "types": { /* alembic schema */ } },
+  "ops": [ /* plan ops */ ],
+  "state": { "mappings": { "dcim.device": { /* uid -> backend id */ } } }
+}
+```
+
+response:
+
+```json
+{
+  "ok": true,
+  "result": [
+    {
+      "message": "restarts every service on the backend",
+      "ops": [
+        { "uid": "00000000-0000-0000-0000-000000000001", "type_name": "dcim.device" }
+      ]
+    }
+  ]
+}
+```
+
+the result is a list, empty when there is nothing to say. it holds one entry per thing
+that happens, not one per op: a restart happens once, so it is one entry naming every
+op that needs it. leave `ops` out of an entry that follows from applying at all.
+
+the host refuses an entry with an empty `message`, or one naming an op the request does
+not hold. an error fails the plan, since nothing asks again before the apply: answer
+one only when you cannot tell what an apply would do.
+
 ### capabilities
 
 the host calls this once when it constructs the backend, to learn which side of
@@ -310,12 +359,15 @@ the adapter contract the adapter implements. the result carries a `role`:
   `--no-stale-check`.
 
 an adapter that can resume a partial apply also sets `"journal": true`, and the host
-then sends it the [`journal`](#write) with each write. an adapter that cannot resume
-leaves the key out, as the rust sdk does: a host that does not know the key rejects
-the whole answer and treats the adapter as `adapter`.
+then sends it the [`journal`](#write) with each write. one that answers
+[`preview_write`](#preview_write) sets `"preview_write": true`, and the host then asks
+it at plan time. leave out a key that does not apply, as the rust sdk does: a host that
+does not know one rejects the whole answer and treats the adapter as `adapter` without
+a journal. so an emitter that reports `preview_write` is asked to `read` by alembic
+0.14 and older, and `plan` fails there.
 
 an adapter that does not answer capabilities (the unknown-method error, or any
-other probe failure) defaults to `adapter` without a journal, so existing adapters
+other probe failure) defaults to `adapter` with neither key, so existing adapters
 keep working unchanged. the rust sdk answers it automatically: the trait's default
 reports `adapter`, and an adapter that implements one side overrides it in one method.
 the sdk runs `setup` first, and a `setup` that fails there fails the probe, so do not

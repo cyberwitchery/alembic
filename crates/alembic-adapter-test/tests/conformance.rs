@@ -1,5 +1,7 @@
 use alembic_adapter_sdk::external::ExternalResponse;
-use alembic_adapter_sdk::{ApplyReport, ExternalCapabilities, ExternalObject, ProvisionReport};
+use alembic_adapter_sdk::{
+    ApplyReport, Consequence, ExternalCapabilities, ExternalObject, ProvisionReport,
+};
 use alembic_adapter_test::{
     run_builtin, run_builtin_with, run_cases, Builtins, Case, Expect, Outcome,
 };
@@ -825,6 +827,10 @@ fn fixtures_match_the_protocol_types() {
                     serde_json::from_value::<ProvisionReport>(result)
                         .unwrap_or_else(|e| panic!("{name}: bad preview_schema result: {e}")),
                 ),
+                "preview_write" => drop(
+                    serde_json::from_value::<Vec<Consequence>>(result)
+                        .unwrap_or_else(|e| panic!("{name}: bad preview_write result: {e}")),
+                ),
                 "capabilities" => drop(
                     serde_json::from_value::<ExternalCapabilities>(result)
                         .unwrap_or_else(|e| panic!("{name}: bad capabilities result: {e}")),
@@ -843,7 +849,7 @@ fn fixtures_match_the_protocol_types() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 11, "expected 11 fixtures, checked {checked}");
+    assert_eq!(checked, 12, "expected 12 fixtures, checked {checked}");
 }
 
 fn protocol_fixtures() -> Vec<(String, serde_json::Value)> {
@@ -903,6 +909,13 @@ fn fixture_requests_match_what_the_host_sends() {
             ExternalRequest::EnsureSchema { schema } => ExternalRequestRef::EnsureSchema { schema },
             ExternalRequest::PreviewSchema { schema } => {
                 ExternalRequestRef::PreviewSchema { schema }
+            }
+            ExternalRequest::PreviewWrite { schema, ops, state } => {
+                ExternalRequestRef::PreviewWrite {
+                    schema,
+                    ops,
+                    state: state.clone(),
+                }
             }
             ExternalRequest::Capabilities => ExternalRequestRef::Capabilities,
         };
