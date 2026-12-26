@@ -14,7 +14,7 @@ the engine is responsible for loading, validating, planning, and applying change
 
 `import` is a command of its own, not a step after apply (see import below).
 
-a library caller runs the same plan as `alembic plan` with `run_plan` (the backend stamp check, then steps 3-5, plus the schema preview) and the same guarded apply as `alembic apply` with `run_apply` (the backend stamp and stale checks, then steps 6-7).
+a library caller runs the same plan as `alembic plan` with `run_plan` (the backend stamp check, then steps 3-5, plus the schema preview and what the backend says applying does beyond the ops) and the same guarded apply as `alembic apply` with `run_apply` (the backend stamp and stale checks, then steps 6-7).
 
 an object keyed on a ref only matches by key once that ref reads back in uid space, so an adapter resolves ref-keyed identity within its own read (`resolve_ref_keyed_identity`) rather than leaning on state.
 

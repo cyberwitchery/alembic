@@ -1,0 +1,1 @@
+- plan: ends with a `consequences:` block, also in the plan file's `summary` and the drift report, when the backend says that applying does more than the ops, such as restarting a service; django names the directory it rewrites and the `manage.py` commands it runs there (#306)

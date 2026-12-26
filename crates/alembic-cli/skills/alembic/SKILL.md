@@ -210,7 +210,9 @@ alembic plan --backend netbox -f inventory.yaml -o plan.json
 ```
 
 hand over `plan.json` and the printed summary together, and say which of the
-adoption lines the run reported. the plan is deterministic for a given inventory
+adoption lines the run reported. a `consequences:` block at the end of the summary is
+what the apply does beyond the ops, such as restarting a service or migrating a
+database: say that too. the plan is deterministic for a given inventory
 and observation, so it re-reads the same later. remember that an update in it will
 write every declared field of its object, not only the listed `changes`
 (invariant 4). `--dry-run` prints the same plan to stdout without writing a file

@@ -51,6 +51,11 @@ fn django_plan_from_documented_walkthrough_is_all_creates() {
     assert!(plan_json.contains("\"op\": \"create\""), "{plan_json}");
     assert!(!plan_json.contains("\"op\": \"update\""), "{plan_json}");
     assert!(!plan_json.contains("\"op\": \"delete\""), "{plan_json}");
+    // and it says that applying them migrates and loads the app's database.
+    assert!(
+        plan_json.contains("makemigrations, migrate and loaddata there"),
+        "{plan_json}"
+    );
 }
 
 #[test]

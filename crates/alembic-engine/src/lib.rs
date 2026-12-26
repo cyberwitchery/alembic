@@ -5,6 +5,7 @@
 
 mod adapter_ops;
 mod apply_retry;
+mod consequences;
 mod document;
 mod drift;
 mod extract;
@@ -42,8 +43,9 @@ pub use adapter_ops::{
 };
 pub use alembic_adapter_sdk::journal::Journal;
 pub use apply_retry::{apply_journaled, ApplyDriver, UnresolvedReferences};
+pub use consequences::guard_consequences;
 pub use document::{explain_parse_error, DocumentKind};
-pub use drift::{ChangedEntry, DriftEntry, DriftReport};
+pub use drift::{ChangedEntry, DriftConsequence, DriftEntry, DriftReport};
 pub use extract::{import_inventory, ImportReport};
 pub use inflect::{pluralize, slugify};
 pub use input_error::InputError;
@@ -217,7 +219,8 @@ pub async fn apply_plan(
 }
 
 /// plan as `alembic plan` does, with `schema_preview`, `effects` and the summary's
-/// `state` set. the store must answer to `context.backend`, as in [`run_apply`].
+/// `state` and `consequences` set. the store must answer to `context.backend`, as in
+/// [`run_apply`].
 /// `on_preview` gets the schema preview of a backend that can apply before the
 /// backend is observed; an error from it ends the run.
 pub async fn run_plan(
@@ -259,8 +262,14 @@ pub async fn run_plan(
     };
     plan.schema_preview = schema_preview;
     plan.effects = backend.effects();
+    let consequences = match backend.emitter() {
+        Ok(emitter) => consequences::preview_write(emitter, &plan, state).await?,
+        // read-only, so nothing applies the plan.
+        Err(_) => Vec::new(),
+    };
     if let Some(summary) = &mut plan.summary {
         summary.state = Some(context);
+        summary.consequences = consequences;
     }
     Ok((plan, bootstrap))
 }

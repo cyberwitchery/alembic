@@ -1,7 +1,7 @@
 //! django app generation from alembic ir.
 
 use crate::emit::{CommandRunner, DjangoConfig};
-use alembic_adapter_sdk::{AppliedOp, ApplyReport, Op};
+use alembic_adapter_sdk::{AppliedOp, ApplyReport, Consequence, Op};
 use alembic_core::{key_string, FieldFormat, FieldType, Inventory, Object, Schema, TypeSchema};
 use alembic_engine::{pluralize, Emitter, StateStore};
 use anyhow::{anyhow, bail, Context, Result};
@@ -67,6 +67,15 @@ impl Emitter for DjangoAdapter {
         let runner = CommandRunner::new();
         emit::run_emit(&runner, &inventory, &self.config)?;
         Ok(apply_report)
+    }
+
+    async fn preview_write(
+        &self,
+        _schema: &Schema,
+        ops: &[Op],
+        _state: &StateStore,
+    ) -> Result<Vec<Consequence>> {
+        Ok(vec![emit::preview_emit(&self.config, !ops.is_empty())])
     }
 }
 

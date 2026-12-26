@@ -1,4 +1,5 @@
 use crate::DjangoEmitOptions;
+use alembic_adapter_sdk::Consequence;
 use alembic_core::Inventory;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -165,6 +166,25 @@ pub fn run_emit(runner: &dyn Runner, inventory: &Inventory, config: &DjangoConfi
         );
     }
     Ok(())
+}
+
+/// what [`run_emit`] does besides writing the objects, told from the config alone.
+pub(crate) fn preview_emit(config: &DjangoConfig, has_objects: bool) -> Consequence {
+    let (commands, database) = match (config.no_migrate, has_objects) {
+        (true, _) => (
+            "check and makemigrations",
+            "; no_migrate leaves the database alone",
+        ),
+        (false, false) => ("check, makemigrations and migrate", ""),
+        (false, true) => ("check, makemigrations, migrate and loaddata", ""),
+    };
+    Consequence {
+        message: format!(
+            "rewrites the generated files in {} and runs manage.py {commands} there{database}",
+            config.output.display()
+        ),
+        ops: Vec::new(),
+    }
 }
 
 fn ensure_django_project(runner: &dyn Runner, output_dir: &Path, project_name: &str) -> Result<()> {
@@ -593,6 +613,42 @@ mod tests {
 
         assert!(!runner.ran("manage.py migrate"), "{:?}", runner.calls());
         assert!(!runner.ran("loaddata"), "{:?}", runner.calls());
+    }
+
+    #[test]
+    fn preview_emit_names_the_commands_run_emit_runs() {
+        for (objects, no_migrate) in [
+            (vec![site_object()], false),
+            (vec![], false),
+            (vec![site_object()], true),
+        ] {
+            let dir = tempdir().unwrap();
+            scaffold_project(dir.path(), "proj", "app");
+            let runner = FakeRunner::default();
+            let config = DjangoConfig {
+                no_migrate,
+                ..config_for(dir.path())
+            };
+            let consequence = preview_emit(&config, !objects.is_empty());
+            run_emit(&runner, &one_type_inventory(objects), &config).expect("emit the app");
+
+            let calls = runner.calls();
+            let ran: Vec<&str> = calls
+                .iter()
+                .filter_map(|call| call.split_once("manage.py ")?.1.split(' ').next())
+                .collect();
+            let (last, others) = ran.split_last().unwrap();
+            let mut message = format!(
+                "rewrites the generated files in {} and runs manage.py {} and {last} there",
+                dir.path().display(),
+                others.join(", ")
+            );
+            if no_migrate {
+                message.push_str("; no_migrate leaves the database alone");
+            }
+            assert_eq!(consequence.message, message);
+            assert!(consequence.ops.is_empty(), "{consequence:?}");
+        }
     }
 
     fn setup_project(urls_py: &str) -> (tempfile::TempDir, String) {
