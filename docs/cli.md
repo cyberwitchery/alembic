@@ -152,6 +152,7 @@ NETBOX_URL=https://netbox.example.com NETBOX_TOKEN=$NETBOX_TOKEN \
 - honors `--allow-delete` if you want delete ops; delete candidates are the observed objects the inventory asserts completeness over — bounded by its `scope:` block when one is declared (`docs/inventory.md`), the whole backend per declared type otherwise
 - says first, on stderr, which state it loaded: `state: <path or row key> for <backend>, N bindings`, or `state: none at <path> for <backend>, 0 bindings` when nothing was saved there yet. the plan's `summary.state` records the same, as loaded before any adoption (`storage`, `location`, `present`, `backend`, `bindings_loaded`); postgres state names the row key, never the url
 - prints how declared objects matched, under the operation counts: `matching: 12 by state, 3 by key (3 adopted), 2 to create`, also in `summary.matching` (`by_state`, `by_key`, `adopted`, `to_create`). `adopted` is the part of `by_key` the run bound by key; an object the backend reports without an id matches by key and leaves nothing to bind. a write-only backend matches nothing and omits `matching`
+- ends that summary with a `consequences:` block when the backend says that applying does more than the ops, such as restarting a service or migrating a database: one entry per thing that happens, above the objects whose ops cause it, also in `summary.consequences`. `django` says it (`docs/django.md`), and so can an external adapter (`docs/external-adapters.md`, preview_write); the other built-in backends say nothing. one that cannot tell fails the plan, since nothing asks again before the apply
 - reports what bootstrapping wrote into identity memory, on stderr like the schema preview so `--dry-run`'s stdout stays raw json: `adopted N existing object(s) by key` names each backend object the run bound to a declared uid, and `superseded:` names any binding an adoption displaced. adoption persists with the plan's state save, so it is never silent; `--no-adopt` disables key adoption (state-known objects still match, everything else plans as a create), and the plan records it, so its apply fails a create that conflicts with a same-key object instead of binding it (`docs/identity.md`). it conflicts with `--allow-delete` at parse time: refusing to identify a backend object by key is refusing to know enough to replace it, and their combination would plan the unidentified twin of every declared object as a delete beside its create
 - a uid planned as one create and one delete under two types renders as a `retype`: one logical object re-materialized (see `docs/identity.md`), created under the new type before the old one is deleted
 - plan never writes schema. it asks the backend for a read-only schema preview (what `apply --provision` would create/delete, writing nothing) and prints it to stderr as `schema preview: ...`; the machine-readable copy rides in the plan's `schema_preview`, and under `--report` (which writes no plan) in the drift report's. backends that cannot preview report `schema preview: unavailable for this backend`, and a preview that fails is reported as `schema preview failed: ...` while the plan goes on. a preview that finds a schema the backend will reject (a netbox custom object field name outside `[A-Za-z0-9_]`) fails the plan instead, since apply would refuse it
@@ -178,8 +179,9 @@ standalone human-readable summary grouped into three categories:
 - **missing**: declared in intent but absent from the backend
 - **extra**: present on the backend but not declared in intent, within what the inventory asserts completeness over (its `scope:` when declared, every declared type otherwise; `docs/inventory.md`)
 
-the json report also carries the plan's `state` and `matching`; neither is a
-drift category, and neither changes the exit code.
+the json report also carries the plan's `state` and `matching`, and its `consequences`
+with each op named by `type_name` and `key`, which the printed report ends with as
+`plan` does; none is a drift category, and none changes the exit code.
 
 it is one-way by construction: it only ever describes how observed state diverges
 from intent and never writes observed state back into the inventory or state
@@ -530,6 +532,7 @@ of parsing the version string:
     "exit-codes",
     "map-objects",
     "map-starlark",
+    "plan-consequences",
     "plan-effects",
     "stale-check"
   ]
@@ -550,6 +553,8 @@ of parsing the version string:
   - `exit-codes`: failures exit with the codes under [exit codes](#exit-codes)
   - `map-objects`: a map spec's `objects:` block, including `{ v5: ... }` refs
   - `map-starlark`: a map spec's `transforms:` block and `map transform`
+  - `plan-consequences`: `plan` asks the backend what applying does beyond its
+    ops, prints it and records it in `summary.consequences`
   - `plan-effects`: plans record `effects`, and apply refuses a plan made for
     the other kind of backend
   - `stale-check`: apply refuses a plan the backend changed since it was made

@@ -16,7 +16,9 @@ async fn build_plan(
 use crate::adapter_ops::state_mappings_from_state;
 use crate::pipeline::guard_schema_deletes;
 use crate::planner::plan;
-use alembic_adapter_sdk::{AppliedOp, ApplyReport, BackendId, Op, ProvisionReport, StateData};
+use alembic_adapter_sdk::{
+    AppliedOp, ApplyReport, BackendId, Consequence, Op, OpRef, ProvisionReport, StateData,
+};
 use alembic_core::{
     FieldSchema, FieldType, Inventory, JsonMap, Key, Object, Schema, TypeName, TypeSchema, Uid,
 };
@@ -4086,6 +4088,10 @@ async fn run_plan_completes_the_plan_for_every_kind_of_backend() {
         assert_eq!(plan.effects, effects);
         assert_eq!(plan.schema_preview, previewed);
         assert_eq!(handed, previewed);
+        // none of them has a consequence to report, and the plan leaves the key out, so
+        // an older alembic still reads it.
+        let written = serde_json::to_value(&plan).unwrap();
+        assert_eq!(written["summary"].get("consequences"), None);
         assert_eq!(
             plan.summary.and_then(|summary| summary.state),
             Some(test_context(&identity))
@@ -4332,5 +4338,170 @@ fn apply_plan_refuses_a_report_naming_ops_outside_the_plan() {
                 "{msg}"
             );
         }
+    }
+}
+
+/// a backend that answers `preview_write` with `says` and keeps what it was handed:
+/// the uids of the ops, and the id state holds for the site.
+struct ForetellingAdapter {
+    observed: ObservedState,
+    says: Result<Vec<Consequence>, &'static str>,
+    handed: Handed,
+}
+
+type Handed = std::sync::Arc<std::sync::Mutex<Option<(Vec<Uid>, Option<BackendId>)>>>;
+
+#[async_trait::async_trait]
+impl Observer for ForetellingAdapter {
+    async fn read(
+        &self,
+        _schema: &alembic_core::Schema,
+        _types: &[TypeName],
+        _state: &StateStore,
+    ) -> anyhow::Result<ObservedState> {
+        Ok(self.observed.clone())
+    }
+}
+
+#[async_trait::async_trait]
+impl Emitter for ForetellingAdapter {
+    async fn write(
+        &self,
+        _schema: &alembic_core::Schema,
+        _ops: &[Op],
+        _state: &StateStore,
+    ) -> anyhow::Result<ApplyReport> {
+        unreachable!("planning writes nothing")
+    }
+
+    async fn preview_write(
+        &self,
+        schema: &alembic_core::Schema,
+        ops: &[Op],
+        state: &StateStore,
+    ) -> anyhow::Result<Vec<Consequence>> {
+        assert!(schema.types.contains_key("dcim.site"), "{schema:?}");
+        *self.handed.lock().unwrap() = Some((
+            ops.iter().map(Op::uid).collect(),
+            state.backend_id(t("dcim.site"), uid(1)),
+        ));
+        self.says.clone().map_err(|err| anyhow::anyhow!(err))
+    }
+}
+
+impl Adapter for ForetellingAdapter {}
+
+fn restarts(ops: Vec<OpRef>) -> Consequence {
+    Consequence {
+        message: "restarts every service on the backend".to_string(),
+        ops,
+    }
+}
+
+fn op_ref(n: u128, type_name: &str) -> OpRef {
+    OpRef {
+        uid: uid(n),
+        type_name: t(type_name),
+    }
+}
+
+/// plan a site, and a device on it when `with_device`, against a backend that
+/// `says` that. the site is on the backend already, under another name.
+async fn plan_foretold(
+    says: Result<Vec<Consequence>, &'static str>,
+    with_device: bool,
+    backend: fn(ForetellingAdapter) -> Backend,
+) -> (anyhow::Result<Plan>, Handed) {
+    let site = obj(uid(1), "dcim.site", "slug=fra1", json!({"name": "B"}));
+    let device = obj(
+        uid(2),
+        "dcim.device",
+        "name=leaf01",
+        json!({"site": uid(1)}),
+    );
+    let mut inventory = inv(vec![site, device]);
+    let fields = &mut inventory
+        .schema
+        .types
+        .get_mut("dcim.device")
+        .unwrap()
+        .fields;
+    fields.get_mut("site").unwrap().r#type = FieldType::Ref {
+        target: "dcim.site".to_string(),
+    };
+    if !with_device {
+        inventory.objects.truncate(1);
+    }
+    let handed = Handed::default();
+    let backend = backend(ForetellingAdapter {
+        observed: observed_site(if with_device { "A" } else { "B" }),
+        says,
+        handed: handed.clone(),
+    });
+    let identity = BackendIdentity::new("test", "one");
+    let mut state = StateStore::new(None, StateData::default());
+    let planned = run_plan(
+        &backend,
+        &inventory,
+        &mut state,
+        test_context(&identity),
+        false,
+        true,
+        |_| Ok(()),
+    )
+    .await;
+    (planned.map(|(plan, _)| plan), handed)
+}
+
+#[tokio::test]
+async fn run_plan_asks_a_backend_that_can_write_what_applying_does() {
+    let adapter: fn(ForetellingAdapter) -> Backend = |it| Backend::Adapter(Box::new(it));
+    let emitter: fn(ForetellingAdapter) -> Backend = |it| Backend::Emitter(Box::new(it));
+    let bound = Some(BackendId::Int(1));
+    // the plan lists the device first; the apply writes the site it refers to first,
+    // and so are they handed over. state holds what bootstrap adopted by key. a plan
+    // without ops asks too, since its apply writes as well.
+    for (backend, with_device, handed_ops, handed_id) in [
+        (adapter, true, vec![uid(1), uid(2)], bound.clone()),
+        (adapter, false, vec![], bound),
+        (emitter, true, vec![uid(1), uid(2)], None),
+    ] {
+        let says = vec![restarts(
+            handed_ops.iter().map(|_| op_ref(1, "dcim.site")).collect(),
+        )];
+        let (plan, handed) = plan_foretold(Ok(says.clone()), with_device, backend).await;
+        let plan = plan.unwrap();
+        if with_device {
+            assert_eq!(plan.ops[0].uid(), uid(2), "{:?}", plan.ops);
+        }
+        assert_eq!(plan.summary.unwrap().consequences, says);
+        assert_eq!(*handed.lock().unwrap(), Some((handed_ops, handed_id)));
+    }
+}
+
+#[tokio::test]
+async fn run_plan_refuses_an_answer_it_cannot_print_or_did_not_get() {
+    let blank = Consequence {
+        message: " \n".to_string(),
+        ops: vec![],
+    };
+    let stray = |op: OpRef| Ok(vec![restarts(vec![op_ref(1, "dcim.site"), op])]);
+    let cases = [
+        (Ok(vec![blank]), "without saying what it is"),
+        (
+            stray(op_ref(9, "dcim.site")),
+            "- dcim.site 00000000-0000-0000-0000-000000000009",
+        ),
+        // the uid is in the plan, but not under this type.
+        (
+            stray(op_ref(1, "dcim.device")),
+            "- dcim.device 00000000-0000-0000-0000-000000000001",
+        ),
+        (Err("the controller is down"), "controller is down"),
+    ];
+    for (says, reason) in cases {
+        let (plan, _) = plan_foretold(says, true, |it| Backend::Adapter(Box::new(it))).await;
+        let msg = plan.err().map(|err| format!("{err:#}")).unwrap_or_default();
+        assert!(msg.contains(reason), "{reason}: {msg}");
     }
 }

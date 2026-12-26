@@ -58,6 +58,11 @@ a silently ignored key. that matters most for the two booleans: a discarded
   generated files, and runs `check`, `makemigrations`, `migrate` and `loaddata`.
   each type is then served at `/api/<class name, lowercased and plural>/`:
   `dcim.site` at `/api/dcimsites/`.
+- `plan` names that under `consequences:` (`docs/cli.md`, plan): the directory `apply`
+  rewrites and the `manage.py` commands it runs there, `loaddata` only when there are
+  objects. with `no_migrate` it says that the database is left alone. it reads the
+  config and runs nothing, so it does not say whether the project and app are created
+  first.
 
 ## generated files
 

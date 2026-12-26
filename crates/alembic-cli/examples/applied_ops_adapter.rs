@@ -1,5 +1,8 @@
 use alembic_adapter_sdk::alembic_external_main;
-use alembic_adapter_sdk::{AppliedOp, ApplyReport, ExternalAdapter, ExternalObject, Op, StateData};
+use alembic_adapter_sdk::{
+    AppliedOp, ApplyReport, Consequence, ExternalAdapter, ExternalCapabilities, ExternalObject, Op,
+    OpRef, StateData,
+};
 use alembic_core::{Schema, TypeName};
 use anyhow::Result;
 
@@ -41,5 +44,24 @@ impl ExternalAdapter for AppliedOpsAdapter {
                 .collect(),
             ..ApplyReport::default()
         })
+    }
+
+    fn preview_write(
+        &mut self,
+        _schema: &Schema,
+        ops: &[Op],
+        _state: &StateData,
+    ) -> Result<Vec<Consequence>> {
+        Ok(vec![Consequence {
+            message: "restarts every service on the backend".to_string(),
+            ops: ops.iter().map(OpRef::from).collect(),
+        }])
+    }
+
+    fn capabilities(&mut self) -> ExternalCapabilities {
+        ExternalCapabilities {
+            preview_write: true,
+            ..ExternalCapabilities::default()
+        }
     }
 }

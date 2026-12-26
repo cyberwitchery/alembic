@@ -2,12 +2,13 @@
 
 use alembic_adapter_sdk::external::{ExternalResponse, EXTERNAL_PROTOCOL_VERSION};
 use alembic_adapter_sdk::{
-    ApplyReport, ExternalCapabilities, ExternalObject, ExternalRole, ProvisionReport,
+    ApplyReport, Consequence, ExternalCapabilities, ExternalObject, ExternalRole, Op,
+    ProvisionReport,
 };
 use alembic_core::{
     key_string, uid_v5, validate_inventory, Inventory, Object, Schema, ValidationError,
 };
-use alembic_engine::{guard_observation, ObservedObject, ObservedState};
+use alembic_engine::{guard_consequences, guard_observation, ObservedObject, ObservedState};
 use anyhow::Context;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::Deserialize;
@@ -92,7 +93,8 @@ pub fn run_builtin_with(adapter: &[String], timeout: Duration, builtins: Builtin
     let version = EXTERNAL_PROTOCOL_VERSION;
     // the declared role decides which liveness checks run below, so probe it first.
     let setup = &builtins.setup;
-    let (role, capabilities) = probe_capabilities(adapter, timeout, setup);
+    let (reported, capabilities) = probe_capabilities(adapter, timeout, setup);
+    let role = reported.role;
     let read_empty = (
         "protocol/read-empty",
         "read",
@@ -201,6 +203,23 @@ pub fn run_builtin_with(adapter: &[String], timeout: Duration, builtins: Builtin
             // means for a provisioning run is in docs/external-adapters.md.
             Expectation::MustSucceed,
         ));
+        if reported.preview_write {
+            outcomes.push(check(
+                adapter,
+                timeout,
+                "protocol/preview-write-empty",
+                &request_bytes(&json!({
+                    "version": version,
+                    "setup": setup,
+                    "method": "preview_write",
+                    "schema": { "types": {} },
+                    "ops": [],
+                    "state": {}
+                })),
+                "preview_write",
+                Expectation::MustSucceed,
+            ));
+        }
         outcomes.push(if builtins.writes {
             check(
                 adapter,
@@ -234,7 +253,7 @@ fn skipped(name: &str, reason: &str) -> Outcome {
     }
 }
 
-/// probe the adapter's declared role with a capabilities request. answering with
+/// probe what the adapter declares with a capabilities request. answering with
 /// a structured error (an adapter predating the method) is conformant and means
 /// the default read+write role, exactly as the registry defaults at construction;
 /// only a broken exchange fails the check.
@@ -242,7 +261,7 @@ fn probe_capabilities(
     adapter: &[String],
     timeout: Duration,
     setup: &Map<String, Value>,
-) -> (ExternalRole, Outcome) {
+) -> (ExternalCapabilities, Outcome) {
     let request = request_bytes(&json!({
         "version": EXTERNAL_PROTOCOL_VERSION,
         "setup": setup,
@@ -255,13 +274,13 @@ fn probe_capabilities(
             // adapter to read+write and report the fault as the `read` it then fails.
             (true, Some(_), None) => {
                 typed_result::<ExternalCapabilities>("capabilities", &run.stdout)
-                    .map(|capabilities| capabilities.unwrap_or_default().role)
+                    .map(Option::unwrap_or_default)
             }
             (false, None, Some(error)) => {
                 if error.is_empty() {
                     Err("inconsistent envelope: error message is empty".to_string())
                 } else {
-                    Ok(ExternalRole::default())
+                    Ok(ExternalCapabilities::default())
                 }
             }
             (ok, result, error) => Err(format!(
@@ -272,10 +291,10 @@ fn probe_capabilities(
             )),
         }
     });
-    let (role, failure) = match judged {
-        Ok(role) => (role, None),
+    let (reported, failure) = match judged {
+        Ok(capabilities) => (capabilities, None),
         Err(message) => (
-            ExternalRole::default(),
+            ExternalCapabilities::default(),
             Some(Failure {
                 message,
                 status: status_label(&run),
@@ -285,7 +304,7 @@ fn probe_capabilities(
         ),
     };
     (
-        role,
+        reported,
         Outcome {
             name: "protocol/capabilities".to_string(),
             failure,
@@ -465,10 +484,10 @@ fn validate(run: &RunResult, method: &str, expectation: &Expectation) -> Result<
             }
             match (&response.result, &response.error) {
                 (Some(result), _) => {
-                    if method == "read" {
-                        check_read(request, &run.stdout)?;
-                    } else {
-                        check_payload(method, &run.stdout)?;
+                    match method {
+                        "read" => check_read(request, &run.stdout)?,
+                        "preview_write" => check_preview_write(request, &run.stdout)?,
+                        method => check_payload(method, &run.stdout)?,
                     }
                     if let Some(want) = &expect.result {
                         if result != want {
@@ -507,6 +526,8 @@ fn check_payload(method: &str, stdout: &[u8]) -> Result<(), String> {
         "ensure_schema" | "preview_schema" => {
             typed_result::<ProvisionReport>(method, stdout).map(drop)
         }
+        // only the built-in check comes here, and its request holds no op to name.
+        "preview_write" => check_consequences(&[], stdout),
         "capabilities" => typed_result::<ExternalCapabilities>(method, stdout).map(drop),
         other => Err(format!("unknown method {other}")),
     }
@@ -518,6 +539,24 @@ fn typed_result<T: DeserializeOwned>(method: &str, stdout: &[u8]) -> Result<Opti
     serde_json::from_slice::<ExternalResponse<T>>(stdout)
         .map(|response| response.result)
         .map_err(|e| format!("bad {method} result: {e}"))
+}
+
+/// a `preview_write` case passes when `plan` takes the answer to the request's ops.
+fn check_preview_write(request: &Value, stdout: &[u8]) -> Result<(), String> {
+    let ops = request
+        .get("ops")
+        .cloned()
+        .ok_or_else(|| "preview_write case request carries no ops".to_string())?;
+    let ops: Vec<Op> = serde_json::from_value(ops)
+        .map_err(|e| format!("preview_write case request ops do not parse: {e}"))?;
+    check_consequences(&ops, stdout)
+}
+
+fn check_consequences(ops: &[Op], stdout: &[u8]) -> Result<(), String> {
+    let consequences =
+        typed_result::<Vec<Consequence>>("preview_write", stdout)?.unwrap_or_default();
+    guard_consequences(&consequences, ops)
+        .map_err(|e| format!("alembic refuses this answer: {e:#}"))
 }
 
 /// a read case passes when `plan` takes the read, by the engine's own

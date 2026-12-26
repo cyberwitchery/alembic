@@ -103,6 +103,11 @@ fn plan_over_a_backend_that_provisions_nothing_reports_no_capability_gap() {
     // the machine-readable half of the same answer: an empty report, not a null.
     let plan: serde_json::Value = serde_json::from_str(&stdout).expect("plan json");
     assert_eq!(plan["schema_preview"], serde_json::json!({}), "{stdout}");
+    // an apply still migrates the app, with no objects to load into it.
+    assert!(
+        stdout.contains("makemigrations and migrate there"),
+        "{stdout}"
+    );
 }
 
 fn apply_provision(adapter: &str, allow_delete: bool) -> (bool, String, String) {
