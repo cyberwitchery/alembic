@@ -91,6 +91,19 @@ fn shape_case(name: &str, request: serde_json::Value, result: Option<serde_json:
     }
 }
 
+/// a `preview_write` of one delete, of the `dcim.site` under this uid.
+fn preview_of_a_delete() -> serde_json::Value {
+    json!({
+        "version": 1, "setup": {}, "method": "preview_write",
+        "schema": { "types": {} },
+        "ops": [{
+            "op": "delete", "uid": "11111111-1111-1111-1111-111111111111",
+            "type_name": "dcim.site", "key": { "site": "fra1" }
+        }],
+        "state": {}
+    })
+}
+
 /// a read of `a.thing`, keyed by `name`, declaring `fields`.
 fn thing_with(fields: serde_json::Value) -> serde_json::Value {
     json!({
@@ -208,6 +221,23 @@ fn a_case_answer_outside_the_protocol_fails_naming_why() {
             r#"cat >/dev/null; printf '{"ok":true,"result":null}\n'"#,
             "result did not match",
         ),
+        // `plan` refuses an entry that names an op it did not send, or says nothing.
+        (
+            shape_case("preview-write-stray-op", preview_of_a_delete(), None),
+            r#"cat >/dev/null; printf '{"ok":true,"result":[{"message":"restarts it","ops":[{"uid":"11111111-1111-1111-1111-111111111111","type_name":"dcim.device"}]}]}\n'"#,
+            "- dcim.device 11111111-1111-1111-1111-111111111111",
+        ),
+        (
+            shape_case("preview-write-blank", preview_of_a_delete(), None),
+            r#"cat >/dev/null; printf '{"ok":true,"result":[{"message":""}]}\n'"#,
+            "without saying what it is",
+        ),
+        // the answer is a list, so an adapter with nothing to say answers an empty one.
+        (
+            shape_case("preview-write-null", preview_of_a_delete(), None),
+            r#"cat >/dev/null; printf '{"ok":true,"result":null}\n'"#,
+            "inconsistent envelope",
+        ),
     ];
     for (case, script, expected) in rows {
         let outcomes = run_cases(&sh(script), TIMEOUT, std::slice::from_ref(&case));
@@ -286,6 +316,12 @@ fn a_case_answer_inside_the_protocol_passes() {
                 None,
             ),
             r#"cat >/dev/null; printf '{"ok":true,"result":[{"type_name":"dcim.site","key":{"site":"fra1"},"attrs":{"name":"FRA1","slug":"fra1"}}]}\n'"#
+                .to_string(),
+        ),
+        // one entry names the op that causes it, the other follows from applying at all.
+        (
+            shape_case("preview-write", preview_of_a_delete(), None),
+            r#"cat >/dev/null; printf '{"ok":true,"result":[{"message":"restarts it","ops":[{"uid":"11111111-1111-1111-1111-111111111111","type_name":"dcim.site"}]},{"message":"reloads it"}]}\n'"#
                 .to_string(),
         ),
     ];
@@ -990,8 +1026,8 @@ fn emitter_writing(path: &str) -> String {
     )
 }
 
-/// the same emitter, appending every method it is sent to `log`, so a check can
-/// assert on what arrived rather than on what the report claims.
+/// the same emitter, reporting `preview_write` and appending every method it is sent
+/// to `log`, so a check can assert on what arrived rather than on what the report claims.
 fn emitter_logging(log: &str) -> String {
     format!(
         r#"req=$(cat)
@@ -1001,13 +1037,15 @@ fn emitter_logging(log: &str) -> String {
     esac
     case "$req" in
       *'"method":"capabilities"'*) echo capabilities >> {log}
-        printf '{{"ok":true,"result":{{"role":"emitter"}}}}' ;;
+        printf '{{"ok":true,"result":{{"role":"emitter","preview_write":true}}}}' ;;
       *'"method":"write"'*) echo write >> {log}
         printf '{{"ok":true,"result":{{"applied":[]}}}}' ;;
       *'"method":"ensure_schema"'*) echo ensure_schema >> {log}
         printf '{{"ok":true,"result":{{}}}}' ;;
       *'"method":"preview_schema"'*) echo preview_schema >> {log}
         printf '{{"ok":true,"result":null}}' ;;
+      *'"method":"preview_write"'*) echo preview_write >> {log}
+        printf '{{"ok":true,"result":[]}}' ;;
       *) printf '{{"ok":false,"error":"this adapter is write-only"}}' ;;
     esac"#
     )
@@ -1029,14 +1067,24 @@ fn no_writing_method_reaches_the_adapter_by_default() {
     let log = dir.path().join("methods");
     let adapter = sh(&emitter_logging(&log.display().to_string()));
 
-    run_builtin(&adapter, TIMEOUT);
-    assert_eq!(received(&log), ["capabilities", "preview_schema"]);
+    let outcomes = run_builtin(&adapter, TIMEOUT);
+    assert_eq!(
+        received(&log),
+        ["capabilities", "preview_schema", "preview_write"]
+    );
+    assert!(find(&outcomes, "protocol/preview-write-empty").passed());
 
     std::fs::remove_file(&log).unwrap();
     run_builtin_writing(&adapter);
     assert_eq!(
         received(&log),
-        ["capabilities", "write", "preview_schema", "ensure_schema"]
+        [
+            "capabilities",
+            "write",
+            "preview_schema",
+            "preview_write",
+            "ensure_schema"
+        ]
     );
 }
 
@@ -1309,4 +1357,21 @@ fn the_default_setup_is_empty() {
     let outcomes = run_builtin(&sh(NEEDS_URL), TIMEOUT);
     let read = find(&outcomes, "protocol/read-empty");
     assert!(message(read).contains("missing url"), "{}", message(read));
+}
+
+/// the empty request holds no op, so an entry that names one is a stray.
+#[test]
+fn an_op_named_for_the_empty_preview_write_fails() {
+    let script = r#"req=$(cat)
+    case "$req" in
+      *'"method":"capabilities"'*) printf '{"ok":true,"result":{"preview_write":true}}' ;;
+      *) printf '{"ok":true,"result":[{"message":"restarts it","ops":[{"uid":"11111111-1111-1111-1111-111111111111","type_name":"dcim.site"}]}]}' ;;
+    esac"#;
+    let outcomes = run_builtin(&sh(script), TIMEOUT);
+    let preview = find(&outcomes, "protocol/preview-write-empty");
+    assert!(
+        message(preview).contains("- dcim.site 11111111-1111-1111-1111-111111111111"),
+        "{}",
+        message(preview)
+    );
 }

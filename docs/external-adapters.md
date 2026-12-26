@@ -635,7 +635,8 @@ exactly one json document (surrounding whitespace and multi-line json are fine,
 logs on stdout are not); the envelope is consistent; and a valid read of an empty
 inventory succeeds with a right-shaped payload, as do an empty write, a schema
 preview and an empty provisioning, so an adapter that errors on every request
-does not pass. provisioning follows the declared role, since only an emitting
+does not pass. an adapter that reports `preview_write` is sent an empty one too, and
+has to answer it with a list. provisioning follows the declared role, since only an emitting
 adapter is ever asked for it. the runner probes `capabilities` first: the
 liveness checks are the methods the host sends that role, an empty read for an
 observer, an empty write for an emitter, both for a full read+write adapter. an
@@ -689,8 +690,8 @@ fails every check. raise it:
 alembic-adapter-test --timeout 60 -- ./alembic-adapter-mybackend
 ```
 
-to exercise `read`, `write`, and `ensure_schema` with requests of your own,
-pass `--cases` a file or directory of cases. a case is a complete request and
+to exercise `read`, `write`, `ensure_schema` and `preview_write` with requests of your
+own, pass `--cases` a file or directory of cases. a case is a complete request and
 an expectation:
 
 ```json
@@ -719,7 +720,9 @@ key fields, that leaves out a required attr, or that holds a value outside the
 value-space contract above. both apply even when `expect.result` is omitted. what
 `plan` treats as data passes: objects sharing a key, a ref to an object the read did
 not return or to one of another type, attrs the schema does not declare, and objects
-of types it does not declare. `error` pins the exact message an `ok: false` case must
+of types it does not declare. a `preview_write` case fails on an answer `plan` would
+refuse: an entry with an empty message, or one naming an op the request does not hold.
+`error` pins the exact message an `ok: false` case must
 come back with. a key that is none of those three is a parse error naming it, and so
 is a stray key beside `name`/`request`/`expect`: `result` and `error` are the
 assertions, so a typo in one would drop it and report the case as passing. the runner
