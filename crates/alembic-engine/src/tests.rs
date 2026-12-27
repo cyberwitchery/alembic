@@ -4485,9 +4485,11 @@ async fn run_plan_refuses_an_answer_it_cannot_print_or_did_not_get() {
         message: " \n".to_string(),
         ops: vec![],
     };
-    let stray = |op: OpRef| Ok(vec![restarts(vec![op_ref(1, "dcim.site"), op])]);
+    // each comes after an entry that is fine.
+    let fine = || restarts(vec![op_ref(1, "dcim.site")]);
+    let stray = |op: OpRef| Ok(vec![fine(), restarts(vec![op_ref(1, "dcim.site"), op])]);
     let cases = [
-        (Ok(vec![blank]), "without saying what it is"),
+        (Ok(vec![fine(), blank]), "without saying what it is"),
         (
             stray(op_ref(9, "dcim.site")),
             "- dcim.site 00000000-0000-0000-0000-000000000009",

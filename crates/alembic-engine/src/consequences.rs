@@ -226,6 +226,16 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_without_ops_still_ends_with_the_block() {
+        let text = render_plan(&plan_with(vec![]));
+        let block = "\n\nconsequences:\n  \
+                     restarts every service on the backend\n  \
+                     and drops its sessions\n  \
+                     reloads the config";
+        assert!(text.ends_with(block), "{text}");
+    }
+
+    #[test]
     fn a_long_list_of_ops_is_cut() {
         let ops = (0..MAX_LISTED as u128 + 5).map(create).collect();
         let text = render_plan(&plan_with(ops));
