@@ -14,6 +14,7 @@ const FEATURES: &[&str] = &[
     "exit-codes",
     "map-objects",
     "map-starlark",
+    "plan-consequences",
     "plan-effects",
     "stale-check",
 ];

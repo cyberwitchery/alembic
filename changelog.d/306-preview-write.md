@@ -1,0 +1,1 @@
+- external adapters: one that reports `"preview_write": true` in its `capabilities` is asked at plan time, through the new `preview_write` method, what applying the ops does beyond them; `alembic-adapter-sdk`: `ExternalAdapter` gains `preview_write`; `alembic-engine`: so does `Emitter` (#306)

@@ -6,6 +6,7 @@
 //! as drift (changed / missing / extra, desired-vs-observed). here the framing
 //! is the operations apply will perform.
 
+use crate::consequences::{consequences_by_key, write_consequences};
 use crate::types::Plan;
 use alembic_adapter_sdk::Op;
 use alembic_core::{key_string, Key, TypeName, Uid};
@@ -13,7 +14,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 /// how many operations to list per category before truncating the tail.
-const MAX_LISTED: usize = 50;
+pub(crate) const MAX_LISTED: usize = 50;
 
 /// render a plan's operations as a human-readable summary: a one-line count
 /// header, then each op grouped under create / update / delete with its type and
@@ -21,7 +22,8 @@ const MAX_LISTED: usize = 50;
 /// create and one delete under different types is one logical object changing
 /// its materialization, so the pair is rendered as one retype line naming the old
 /// and the new type and key. long categories are truncated with an
-/// `... and N more` line so a large plan stays readable.
+/// `... and N more` line so a large plan stays readable. what applying the plan does
+/// beyond its ops comes last, where a long plan does not scroll it away.
 pub fn render_plan(plan: &Plan) -> String {
     let retyped = retype_pairs(&plan.ops);
     let mut retype = Vec::new();
@@ -111,6 +113,7 @@ pub fn render_plan(plan: &Plan) -> String {
             let _ = write!(out, "\n  ... and {} more", lines.len() - MAX_LISTED);
         }
     }
+    let _ = write_consequences(&mut out, &consequences_by_key(plan));
     out
 }
 

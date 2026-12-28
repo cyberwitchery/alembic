@@ -1,7 +1,7 @@
 //! core engine types and adapter contract.
 
 use crate::state::BackendIdentity;
-use alembic_adapter_sdk::{ApplyReport, BackendId, Op, ProvisionReport};
+use alembic_adapter_sdk::{ApplyReport, BackendId, Consequence, Op, ProvisionReport};
 use alembic_core::ir::{ParsedSchema, ParsedSchemaExpansionError};
 use alembic_core::{key_string, JsonMap, Key, Schema, TypeName, Uid};
 use anyhow::{anyhow, Result};
@@ -118,6 +118,9 @@ pub struct PlanSummary {
     pub state: Option<StateContext>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matching: Option<MatchSummary>,
+    /// what applying the plan does beyond its ops, as the backend said.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub consequences: Vec<Consequence>,
 }
 
 impl Plan {
@@ -326,6 +329,18 @@ pub trait Emitter: Send + Sync {
     /// to provision. `None` means "cannot preview", and refuses to provision at all.
     async fn preview_schema(&self, _schema: &Schema) -> anyhow::Result<Option<ProvisionReport>> {
         Ok(Some(ProvisionReport::default()))
+    }
+
+    /// read-only counterpart to [`Emitter::write`]: say what writing `ops` does beyond
+    /// them. the engine asks at plan time, with the ops in the order `write` gets them.
+    /// the default is that there is nothing to say.
+    async fn preview_write(
+        &self,
+        _schema: &Schema,
+        _ops: &[Op],
+        _state: &crate::state::StateStore,
+    ) -> anyhow::Result<Vec<Consequence>> {
+        Ok(Vec::new())
     }
 }
 

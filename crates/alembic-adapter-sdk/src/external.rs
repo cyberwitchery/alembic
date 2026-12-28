@@ -1,5 +1,6 @@
 //! helpers for implementing external adapters.
 
+use crate::consequence::Consequence;
 use crate::journal::JournalSpec;
 use crate::state::StateData;
 use crate::types::{ApplyReport, BackendId, Op, ProvisionReport};
@@ -46,7 +47,13 @@ pub enum ExternalRequest {
     EnsureSchema { schema: Schema },
     /// preview what ensuring the backend schema would provision, writing nothing.
     PreviewSchema { schema: Schema },
-    /// report which role the adapter implements and whether it journals.
+    /// say what applying a set of operations does beyond them, writing nothing.
+    PreviewWrite {
+        schema: Schema,
+        ops: Vec<Op>,
+        state: StateData,
+    },
+    /// report which role the adapter implements and which optional parts it answers.
     Capabilities,
 }
 
@@ -84,7 +91,13 @@ pub enum ExternalRequestRef<'a> {
     EnsureSchema { schema: &'a Schema },
     /// preview what ensuring the backend schema would provision, writing nothing.
     PreviewSchema { schema: &'a Schema },
-    /// report which role the adapter implements and whether it journals.
+    /// say what applying a set of operations does beyond them, writing nothing.
+    PreviewWrite {
+        schema: &'a Schema,
+        ops: &'a [Op],
+        state: StateData,
+    },
+    /// report which role the adapter implements and which optional parts it answers.
     Capabilities,
 }
 
@@ -96,6 +109,7 @@ impl ExternalRequestRef<'_> {
             Self::Write { .. } => "write",
             Self::EnsureSchema { .. } => "ensure_schema",
             Self::PreviewSchema { .. } => "preview_schema",
+            Self::PreviewWrite { .. } => "preview_write",
             Self::Capabilities => "capabilities",
         }
     }
@@ -125,6 +139,10 @@ pub struct ExternalCapabilities {
     /// in a write only when this is true.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub journal: bool,
+    /// whether the adapter answers `preview_write`. the host sends it only when this
+    /// is true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preview_write: bool,
 }
 
 /// observed object representation for external adapters.
@@ -251,13 +269,27 @@ pub trait ExternalAdapter {
         Ok(Some(ProvisionReport::default()))
     }
 
+    /// say what applying `ops` does beyond them, writing nothing: a restart, say, or a
+    /// redeploy of everything the backend holds. `plan` prints the answer; the default
+    /// is that there is nothing to say.
+    fn preview_write(
+        &mut self,
+        schema: &Schema,
+        ops: &[Op],
+        state: &StateData,
+    ) -> Result<Vec<Consequence>, Self::Error> {
+        let _ = (schema, ops, state);
+        Ok(Vec::new())
+    }
+
     /// report which role this adapter implements. the default, the full read+write
     /// [`ExternalRole::Adapter`], keeps existing adapters unchanged; an emit-only
     /// adapter overrides this to report [`ExternalRole::Emitter`] so the host
     /// errors on observe instead of reading nothing; a read-only one reports
     /// [`ExternalRole::Observer`] so the host errors on apply instead of writing.
     /// an adapter that overrides [`ExternalAdapter::write_journaled`] reports `journal`
-    /// too, or the host never sends it a journal.
+    /// too, or the host never sends it a journal, and one that overrides
+    /// [`ExternalAdapter::preview_write`] reports `preview_write`, or the host never asks.
     fn capabilities(&mut self) -> ExternalCapabilities {
         ExternalCapabilities::default()
     }
@@ -370,6 +402,11 @@ pub fn run_external_adapter<A: ExternalAdapter>(
         }
         ExternalRequest::PreviewSchema { schema } => {
             let response = ExternalResponse::from_result(adapter.preview_schema(&schema));
+            write_response(&mut writer, response)
+        }
+        ExternalRequest::PreviewWrite { schema, ops, state } => {
+            let response =
+                ExternalResponse::from_result(adapter.preview_write(&schema, &ops, &state));
             write_response(&mut writer, response)
         }
         ExternalRequest::Capabilities => {
@@ -485,6 +522,7 @@ mod tests {
         EXTERNAL_PROTOCOL_VERSION,
     };
     use crate::apply_retry::{apply_non_delete_with_requested_journal, RetryApplyDriver};
+    use crate::consequence::{Consequence, OpRef};
     use crate::journal::{JournalSpec, PostgresTlsMode};
     use crate::state::StateData;
     use crate::types::{AppliedOp, ApplyReport, BackendId, FieldChange, Op, ProvisionReport};
@@ -509,6 +547,8 @@ mod tests {
             "atrs",
         );
         rejects::<ExternalCapabilities>(r#"{"rol":"adapter"}"#, "rol");
+        // `ops` defaults too, and an entry without any reads as one no op causes.
+        rejects::<Consequence>(r#"{"message":"restarts it","op":[]}"#, "op");
         rejects::<ApplyReport>(r#"{"aplied":[]}"#, "aplied");
         // a typo'd id reads as the adapter returning none, and the run drops a
         // mapping it was told to keep.
@@ -646,6 +686,11 @@ mod tests {
             },
             ExternalRequestRef::EnsureSchema { schema: &schema },
             ExternalRequestRef::PreviewSchema { schema: &schema },
+            ExternalRequestRef::PreviewWrite {
+                schema: &schema,
+                ops: &ops,
+                state: state.clone(),
+            },
             ExternalRequestRef::Capabilities,
         ];
         for request in requests {
@@ -1465,21 +1510,24 @@ mod tests {
     }
 
     #[test]
-    fn capabilities_journal_wire_shape() {
-        // `journal` is left out when false, so a host that does not know the key still
-        // reads the answer of an adapter that does not journal.
+    fn capabilities_optional_keys_wire_shape() {
+        // an optional key is left out when false, so a host that does not know it still
+        // reads the answer of an adapter that leaves that part out.
         let round_trip = |answer: Value| {
             let capabilities: ExternalCapabilities = serde_json::from_value(answer).unwrap();
             serde_json::to_value(capabilities).unwrap()
         };
-        assert_eq!(
-            round_trip(json!({"role": "emitter", "journal": true})),
-            json!({"role": "emitter", "journal": true})
-        );
-        assert_eq!(
-            round_trip(json!({"role": "emitter", "journal": false})),
-            json!({"role": "emitter"})
-        );
+        for key in ["journal", "preview_write"] {
+            assert_eq!(
+                round_trip(json!({"role": "emitter", key: true})),
+                json!({"role": "emitter", key: true})
+            );
+            assert_eq!(
+                round_trip(json!({"role": "emitter", key: false})),
+                json!({"role": "emitter"})
+            );
+            assert!(serde_json::from_value::<ExternalCapabilities>(json!({key: "yes"})).is_err());
+        }
         assert_eq!(
             round_trip(json!({"role": "emitter"})),
             json!({"role": "emitter"})
@@ -1488,7 +1536,6 @@ mod tests {
             serde_json::to_value(ExternalCapabilities::default()).unwrap(),
             json!({"role": "adapter"})
         );
-        assert!(serde_json::from_value::<ExternalCapabilities>(json!({"journal": "yes"})).is_err());
     }
 
     fn capabilities_over_stdio<A: ExternalAdapter + Send + 'static>(
@@ -1712,5 +1759,76 @@ mod tests {
         };
         let input = serde_json::to_vec(&envelope).unwrap();
         run_external_adapter(NoRead, (input.as_slice(), std::io::sink())).unwrap();
+    }
+
+    #[test]
+    fn preview_write_reaches_the_adapter_and_has_nothing_to_say_by_default() {
+        // answers with what it was handed, so the response shows the whole request.
+        struct Restarts;
+        impl ExternalAdapter for Restarts {
+            type Error = anyhow::Error;
+            type Config = Value;
+            const CHECK_SETUP_KEYS: bool = false;
+
+            fn setup(&mut self, _configuration: Value) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn write(
+                &mut self,
+                _schema: &Schema,
+                _ops: &[Op],
+                _state: &StateData,
+            ) -> anyhow::Result<ApplyReport> {
+                unreachable!("a preview writes nothing")
+            }
+            fn preview_write(
+                &mut self,
+                schema: &Schema,
+                ops: &[Op],
+                state: &StateData,
+            ) -> anyhow::Result<Vec<Consequence>> {
+                Ok(vec![Consequence {
+                    message: format!("{:?}, {} bound", schema.types.keys(), state.mappings.len()),
+                    ops: ops.iter().map(OpRef::from).collect(),
+                }])
+            }
+        }
+
+        let site = TypeName::new("dcim.site");
+        let type_schema = TypeSchema {
+            key: [].into(),
+            fields: [].into(),
+        };
+        let envelope = ExternalEnvelope {
+            version: EXTERNAL_PROTOCOL_VERSION,
+            setup: Default::default(),
+            request: ExternalRequest::PreviewWrite {
+                schema: Schema {
+                    types: [("dcim.site".to_string(), type_schema)].into(),
+                },
+                ops: vec![create(1), create(2)],
+                state: StateData {
+                    mappings: [(site.clone(), Default::default())].into(),
+                },
+            },
+        };
+
+        let response: ExternalResponse<Value> = send_to_adapter(Restarts, &envelope);
+        assert_eq!(
+            response.result,
+            Some(json!([{
+                "message": "[\"dcim.site\"], 1 bound",
+                "ops": [
+                    {"uid": Uid::from_u128(1), "type_name": "dcim.site"},
+                    {"uid": Uid::from_u128(2), "type_name": "dcim.site"},
+                ],
+            }])),
+            "{:?}",
+            response.error
+        );
+
+        // `TestExternalAdapter` overrides neither `preview_write` nor `capabilities`.
+        let response: ExternalResponse<Value> = send_to_test_adapter(&envelope);
+        assert_eq!(response.result, Some(json!([])), "{:?}", response.error);
     }
 }

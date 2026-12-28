@@ -14,7 +14,8 @@ protocol](../../docs/external-adapters.md). each file describes one exchange:
 there is one fixture per protocol case: `read`, a `write` of each op (`write`,
 `write_update`, `write_delete`), `write_journal`, `ensure_schema`,
 `preview_schema`, a `preview_schema` that reports it cannot preview (a null
-result), `capabilities`, an adapter `error`, and a `version_mismatch`.
+result), `preview_write`, `capabilities`, an adapter `error`, and a
+`version_mismatch`.
 
 these fixtures are the compatibility contract for adapter implementations in any
 language: feed each `request` on stdin and emit the matching `response` on stdout.

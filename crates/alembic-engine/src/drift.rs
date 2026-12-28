@@ -6,6 +6,7 @@
 //! from intent and never writes observed state back into the inventory or state
 //! store. there is deliberately no "adopt observed" mode.
 
+use crate::consequences::{consequences_by_key, write_consequences};
 use crate::types::{
     Adoption, BootstrapReport, MatchSummary, Plan, StateContext, SupersededBinding,
 };
@@ -33,6 +34,17 @@ pub struct DriftEntry {
     pub type_name: TypeName,
     /// human key identifying the object.
     pub key: Key,
+}
+
+/// a [`Consequence`](alembic_adapter_sdk::Consequence) of applying the plan, its ops
+/// named by the objects they are for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DriftConsequence {
+    /// what happens, in the backend's words.
+    pub message: String,
+    /// the objects whose ops cause it, or none when it follows from applying at all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ops: Vec<DriftEntry>,
 }
 
 /// read-only report of how observed backend state diverges from declared intent.
@@ -74,6 +86,9 @@ pub struct DriftReport {
     pub state: Option<StateContext>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matching: Option<MatchSummary>,
+    /// what applying the plan does beyond closing the drift; not a drift category.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub consequences: Vec<DriftConsequence>,
 }
 
 impl DriftReport {
@@ -119,6 +134,7 @@ impl DriftReport {
         report.schema_preview = plan.schema_preview.clone();
         report.state = plan.summary.as_ref().and_then(|s| s.state.clone());
         report.matching = plan.summary.as_ref().and_then(|s| s.matching.clone());
+        report.consequences = consequences_by_key(plan);
         report
     }
 
@@ -156,7 +172,8 @@ impl fmt::Display for DriftReport {
                 f,
                 "no drift: observed backend state matches declared intent"
             )?;
-            return write_matching(f, self.matching.as_ref());
+            write_matching(f, self.matching.as_ref())?;
+            return write_consequences(f, &self.consequences);
         }
 
         write!(
@@ -195,7 +212,8 @@ impl fmt::Display for DriftReport {
             }
         }
 
-        write_matching(f, self.matching.as_ref())
+        write_matching(f, self.matching.as_ref())?;
+        write_consequences(f, &self.consequences)
     }
 }
 

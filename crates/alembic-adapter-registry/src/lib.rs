@@ -3,7 +3,7 @@
 use alembic_adapter_sdk::external::{
     ExternalEnvelopeRef, ExternalRequestRef, ExternalResponse, EXTERNAL_PROTOCOL_VERSION,
 };
-use alembic_adapter_sdk::{ExternalCapabilities, ExternalObject, ExternalRole};
+use alembic_adapter_sdk::{Consequence, ExternalCapabilities, ExternalObject, ExternalRole};
 use alembic_engine::{
     Adapter, Backend, BackendIdentity, Emitter, InputError, ObservedObject, ObservedState,
     Observer, StateStore,
@@ -379,6 +379,7 @@ impl AdapterConfig {
                 let mut adapter = ProcessAdapter::new(cfg)?;
                 let capabilities = adapter.probe_capabilities();
                 adapter.journals = capabilities.journal;
+                adapter.previews_write = capabilities.preview_write;
                 // box the adapter into the backend variant matching its declared
                 // role, so an emit-only external adapter gets the same handling a
                 // built-in emitter like django gets (all-creates plan, up-front
@@ -433,6 +434,8 @@ struct ProcessAdapter {
     setup: serde_json::Value,
     // whether the probe reported `journal`. a write names a journal only if it did.
     journals: bool,
+    // whether the probe reported `preview_write`. the method is sent only if it did.
+    previews_write: bool,
 }
 
 impl ProcessAdapter {
@@ -451,6 +454,7 @@ impl ProcessAdapter {
             timeout,
             setup: cfg.setup,
             journals: false,
+            previews_write: false,
         })
     }
 
@@ -504,10 +508,10 @@ impl ProcessAdapter {
         }
     }
 
-    /// ask the adapter for its role and whether it journals, once at construction.
-    /// any failure, such as an adapter without the method, a crash or an unreadable
-    /// answer, falls back to the full read+write role and no journal. the probe never
-    /// fails construction.
+    /// ask the adapter for its role and which optional parts it answers, once at
+    /// construction. any failure, such as an adapter without the method, a crash or an
+    /// unreadable answer, falls back to the full read+write role and none of them. the
+    /// probe never fails construction.
     fn probe_capabilities(&self) -> ExternalCapabilities {
         // build() is sync but may run inside the cli's tokio runtime, where
         // blocking on a future in place is not allowed; a scoped thread with its
@@ -646,6 +650,20 @@ impl Emitter for ProcessAdapter {
         schema: &alembic_core::Schema,
     ) -> Result<Option<ProvisionReport>> {
         self.call_optional(ExternalRequestRef::PreviewSchema { schema })
+            .await
+    }
+
+    async fn preview_write(
+        &self,
+        schema: &alembic_core::Schema,
+        ops: &[Op],
+        state: &StateStore,
+    ) -> Result<Vec<Consequence>> {
+        if !self.previews_write {
+            return Ok(Vec::new());
+        }
+        let state = StateData::from(state);
+        self.call(ExternalRequestRef::PreviewWrite { schema, ops, state })
             .await
     }
 }
@@ -1282,6 +1300,85 @@ esac
     }
 
     #[tokio::test]
+    async fn external_preview_write_is_sent_only_to_an_adapter_that_reports_it() {
+        let _spawn = spawn_lock().lock().await;
+        let dir = tempdir().unwrap();
+        let uid = Uid::from_u128(1);
+        let site = TypeName::new("dcim.site");
+        let schema: Schema = serde_json::from_value(json!({
+            "types": {"dcim.site": {"key": {"site": {"type": "slug"}}, "fields": {}}}
+        }))
+        .unwrap();
+        let ops = [Op::Delete {
+            uid,
+            type_name: site.clone(),
+            key: Key::from(BTreeMap::from([("site".to_string(), json!("fra1"))])),
+            backend_id: Some(BackendId::Int(7)),
+            refs: Default::default(),
+        }];
+        let mut state = StateStore::new(None, StateData::default());
+        state.set_backend_id(site, uid, BackendId::Int(7));
+
+        let answers = [
+            (
+                "reported",
+                r#"{"ok":true,"result":{"role":"emitter","preview_write":true}}"#,
+                true,
+            ),
+            (
+                "unreported",
+                r#"{"ok":true,"result":{"role":"emitter"}}"#,
+                false,
+            ),
+            (
+                "old",
+                r#"{"ok":false,"error":"invalid request: unknown method"}"#,
+                false,
+            ),
+        ];
+        for (name, capabilities, reported) in answers {
+            let request_path = dir.path().join(format!("{name}.json"));
+            let answer = format!(
+                r#"printf '%s' "$req" > '{}'; printf '{{"ok":true,"result":[{{"message":"restarts it"}}]}}'"#,
+                request_path.display()
+            );
+            let backend = build_external(
+                dir.path(),
+                &format!("{name}.sh"),
+                &answering_script_with(capabilities, &answer),
+            );
+            let said = backend
+                .emitter()
+                .unwrap()
+                .preview_write(&schema, &ops, &state)
+                .await
+                .unwrap();
+            if !reported {
+                assert!(said.is_empty(), "{name}: {said:?}");
+                assert!(!request_path.exists(), "{name} was asked");
+                continue;
+            }
+            assert_eq!(said.len(), 1, "{name}: {said:?}");
+            assert_eq!(said[0].message, "restarts it");
+            let mut sent: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&request_path).unwrap()).unwrap();
+            assert_eq!(
+                sent["state"],
+                json!({"mappings": {"dcim.site": {uid.to_string(): 7}}})
+            );
+            // the request of a write, under its own method and without a journal.
+            let keys: Vec<_> = sent.as_object().unwrap().keys().cloned().collect();
+            assert_eq!(
+                keys,
+                ["method", "ops", "schema", "setup", "state", "version"]
+            );
+            assert_eq!(sent["method"], "preview_write");
+            assert_eq!(sent["schema"], serde_json::to_value(&schema).unwrap());
+            assert_eq!(sent["ops"].take(), serde_json::to_value(&ops).unwrap());
+        }
+    }
+
+    #[tokio::test]
     async fn external_capabilities_probe_failure_defaults_to_adapter() {
         let _spawn = spawn_lock().lock().await;
         let dir = tempdir().unwrap();
@@ -1412,6 +1509,7 @@ esac
             timeout: Duration::from_secs(1),
             setup: serde_json::Value::default(),
             journals: false,
+            previews_write: false,
         };
 
         let err = adapter.run(Vec::new()).await.unwrap_err();
@@ -1454,6 +1552,7 @@ esac
             timeout: Duration::from_secs(5),
             setup: serde_json::Value::default(),
             journals: false,
+            previews_write: false,
         };
 
         // 100 KB > the 64 KB pipe buffer, so the unread write hits BrokenPipe.
@@ -1489,6 +1588,7 @@ esac
             timeout: Duration::from_secs(1),
             setup: serde_json::Value::default(),
             journals: false,
+            previews_write: false,
         };
 
         // 256 KB > the 64 KB pipe buffer, so an un-drained write blocks once the
