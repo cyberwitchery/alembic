@@ -171,7 +171,7 @@ jobs:
     # a manual rebuild skips sbom; a tag push only ships binaries once it passed.
     if: ${{ !cancelled() && (needs.sbom.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.sbom.result == 'skipped')) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 120
     permissions:
       contents: write
       id-token: write
