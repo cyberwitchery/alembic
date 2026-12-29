@@ -150,4 +150,7 @@ cargo llvm-cov --workspace --all-features --fail-under-lines 80 \
   dependencies in the root one, in `Cargo.lock` and in the `version --json` example in
   `docs/cli.md`, and regenerates `sbom/`, which gates the release.
 - tag a release with `v*` to trigger the publish workflow.
+- a publish job that stopped halfway can be re-run: it passes over a crate whose version
+  is already on crates.io. that crate stays as it was published, also after the tag is
+  moved to a fixed commit.
 - ensure `CARGO_REGISTRY_TOKEN` is set in repository secrets.

@@ -103,67 +103,67 @@ jobs:
       - name: publish alembic-core
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish -p alembic-core --no-verify
+        run: scripts/publish.sh alembic-core
 
       - name: publish alembic-adapter-sdk
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish -p alembic-adapter-sdk --no-verify
+        run: scripts/publish.sh alembic-adapter-sdk
 
       - name: publish alembic-engine
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish -p alembic-engine --no-verify
+        run: scripts/publish.sh alembic-engine
 
       - name: publish alembic-adapter-netbox-common
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish -p alembic-adapter-netbox-common --no-verify
+        run: scripts/publish.sh alembic-adapter-netbox-common
 
       - name: publish alembic-adapter-netbox
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish -p alembic-adapter-netbox --no-verify
+        run: scripts/publish.sh alembic-adapter-netbox
 
       - name: publish alembic-adapter-nautobot
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish -p alembic-adapter-nautobot --no-verify
+        run: scripts/publish.sh alembic-adapter-nautobot
 
       - name: publish alembic-adapter-infrahub
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish -p alembic-adapter-infrahub --no-verify
+        run: scripts/publish.sh alembic-adapter-infrahub
 
       - name: publish alembic-adapter-generic
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish -p alembic-adapter-generic --no-verify
+        run: scripts/publish.sh alembic-adapter-generic
 
       - name: publish alembic-adapter-peeringdb
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish -p alembic-adapter-peeringdb --no-verify
+        run: scripts/publish.sh alembic-adapter-peeringdb
 
       - name: publish alembic-adapter-django
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish -p alembic-adapter-django --no-verify
+        run: scripts/publish.sh alembic-adapter-django
 
       - name: publish alembic-adapter-registry
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish -p alembic-adapter-registry --no-verify
+        run: scripts/publish.sh alembic-adapter-registry
 
       - name: publish alembic-cli
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish -p alembic-cli --no-verify
+        run: scripts/publish.sh alembic-cli
 
       - name: publish alembic-adapter-test
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish -p alembic-adapter-test --no-verify
+        run: scripts/publish.sh alembic-adapter-test
 
   binaries:
     name: binaries (${{ matrix.target }})
@@ -171,7 +171,7 @@ jobs:
     # a manual rebuild skips sbom; a tag push only ships binaries once it passed.
     if: ${{ !cancelled() && (needs.sbom.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.sbom.result == 'skipped')) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 120
     permissions:
       contents: write
       id-token: write

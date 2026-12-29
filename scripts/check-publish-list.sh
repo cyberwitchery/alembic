@@ -37,14 +37,14 @@ done < <(awk '
 steps=()
 while read -r crate; do
   steps+=("$crate")
-done < <(grep -oE 'cargo publish -p [A-Za-z0-9_-]+' "$release" | awk '{ print $NF }')
+done < <(grep -oE 'scripts/publish\.sh [A-Za-z0-9_-]+' "$release" | awk '{ print $NF }')
 
 if [ "${#members[@]}" -eq 0 ]; then
   echo "read no [workspace] members out of $root/Cargo.toml" >&2
   exit 1
 fi
 if [ "${#steps[@]}" -eq 0 ]; then
-  echo "read no \`cargo publish -p\` steps out of $release" >&2
+  echo "read no \`scripts/publish.sh\` steps out of $release" >&2
   exit 1
 fi
 
@@ -77,7 +77,7 @@ for path in "${members[@]}"; do
       problems+=("$crate says publish = false, but release.yml publishes it")
     fi
   elif ! contains "$crate" "${steps[@]}"; then
-    problems+=("$crate is a workspace member release.yml never publishes: add a \`cargo publish -p $crate\` step, or set publish = false in $path/Cargo.toml")
+    problems+=("$crate is a workspace member release.yml never publishes: add a \`scripts/publish.sh $crate\` step, or set publish = false in $path/Cargo.toml")
   fi
 done
 
