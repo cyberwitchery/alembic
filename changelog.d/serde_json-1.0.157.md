@@ -1,0 +1,1 @@
+- security: release binaries are built against serde_json 1.0.157, which fixes RUSTSEC-2026-0649, 0650 and 0659
