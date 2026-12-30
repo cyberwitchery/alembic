@@ -9,9 +9,9 @@ mod version;
 
 use alembic_adapter_registry::{create_backend, Plugin};
 use alembic_engine::{
-    guard_drift_report, guard_unprovisioned_schema, load_inventory, load_inventory_unvalidated,
-    render_plan, run_apply, run_plan, select_ops, DriftReport, InputError, Plan, SchemaPreview,
-    StateLock, StateSettings, StateStore,
+    guard_drift_report, guard_unlisted_schema, guard_unprovisioned_schema, load_inventory,
+    load_inventory_unvalidated, render_plan, run_apply, run_plan, select_ops, DriftReport,
+    InputError, Plan, SchemaPreview, StateLock, StateSettings, StateStore,
 };
 use anyhow::{anyhow, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
@@ -493,6 +493,9 @@ pub(crate) async fn run(
                     return Err(anyhow!(
                         "plan contains delete operations; re-run with --allow-delete"
                     ));
+                }
+                if !no_stale_check {
+                    guard_unlisted_schema(&backend, &plan).await?;
                 }
                 if !provision {
                     guard_unprovisioned_schema(

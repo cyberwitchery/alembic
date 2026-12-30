@@ -75,7 +75,8 @@ these hold whatever the task is.
    update means approving that whole write.
 5. **only `apply --provision` writes schema.** `plan` only previews it. a plain
    `apply` of a plan whose preview lists schema changes is refused before it
-   writes anything.
+   writes anything, and so is any `apply` when the backend by then needs a schema
+   change the preview does not list: plan again and have that reviewed.
 6. **planning can persist identity.** when no state mapping answers for a
    declared object, or the backend id it names is gone, `plan` adopts the backend
    object sharing its key and saves that binding, which later authorizes updates

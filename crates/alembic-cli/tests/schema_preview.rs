@@ -202,3 +202,50 @@ fn apply_provision_still_refuses_a_previewed_delete_and_allow_delete_waives_both
         assert!(ok, "{adapter} failed; stdout:\n{stdout}\nstderr:\n{stderr}");
     }
 }
+
+/// the plan lists `dcim.widget` and `dcim.gadget.color` as creates. by now the backend
+/// needs three changes more, and `dcim.gadget.color` is there and needs an update.
+#[test]
+fn apply_refuses_schema_changes_the_plan_does_not_list() {
+    let dir = tempdir().expect("create temp dir");
+    let config = external_backend(dir.path(), "converging_emitter_adapter");
+    let plan = dir.path().join("plan.json");
+    std::fs::write(
+        &plan,
+        r#"{"schema":{"types":{}},"ops":[],"schema_preview":{"created_object_types":["dcim.widget"],"created_object_fields":["dcim.gadget.color"]}}"#,
+    )
+    .expect("write plan");
+
+    let apply = |flags: &[&str]| {
+        let mut cmd = Command::new(bin_path());
+        cmd.env("ALEMBIC_STATE_PATH", dir.path().join("state.json"));
+        cmd.args(["apply", "--backend", "external"])
+            .args(flags)
+            .arg("--plan")
+            .arg(&plan)
+            .arg("--backend-config")
+            .arg(&config);
+        cmd.output().expect("run alembic apply")
+    };
+    for flags in [
+        &[][..],
+        &["--provision"],
+        &["--provision", "--allow-delete"],
+        &["--provision", "--allow-delete", "--interactive"],
+    ] {
+        let output = apply(flags);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(65), "{flags:?}: {stderr}");
+        assert!(
+            stderr.contains("provisioning would update dcim.gadget.color, which the plan"),
+            "{flags:?}: {stderr}"
+        );
+        assert!(!stderr.contains("dcim.widget"), "{flags:?}: {stderr}");
+    }
+    let waived = ["--provision", "--allow-delete", "--no-stale-check"];
+    for flags in [&waived[..], &[&waived[..], &["--interactive"]].concat()] {
+        let output = apply(flags);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{flags:?}: {stderr}");
+    }
+}

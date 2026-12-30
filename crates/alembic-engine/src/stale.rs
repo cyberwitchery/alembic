@@ -2,7 +2,7 @@
 
 use crate::state::StateStore;
 use crate::types::{Backend, Plan};
-use alembic_adapter_sdk::{BackendId, FieldChange, Op, StateData};
+use alembic_adapter_sdk::{BackendId, FieldChange, Op, StateData, Tense};
 use alembic_core::{key_string, Inventory, Key, Object, TypeName, Uid};
 use anyhow::Result;
 use serde_json::Value;
@@ -11,7 +11,8 @@ use std::fmt;
 use thiserror::Error;
 
 /// the backend moved since the plan was made: applying it would overwrite or
-/// collide with what changed. each line names an object and what moved.
+/// collide with what changed. each line names an object and what moved, or a schema
+/// change the plan does not list.
 #[derive(Debug, Error)]
 pub struct StalePlan {
     pub changed: Vec<String>,
@@ -34,10 +35,36 @@ impl fmt::Display for StalePlan {
 ///
 /// an op the diff no longer needs was applied already (an interrupted run, or
 /// the same edit made by hand), which is not a conflict, unless it updates an
-/// object since recreated under another backend id (`recreated`). deletes and write-only
-/// backends are not checked.
+/// object since recreated under another backend id (`recreated`). deletes and the objects
+/// of a write-only backend are not checked. the schema comes first, see
+/// [`guard_unlisted_schema`].
 pub async fn guard_stale_plan(backend: &Backend, plan: &Plan, state: &StateStore) -> Result<()> {
     creates_in_place(backend, plan, state).await.map(drop)
+}
+
+/// refuse a plan when provisioning its schema would now do something its schema preview
+/// does not list, since nobody was shown that. a listed change that is no longer needed is
+/// not a conflict. a plan without a preview has no list to hold the backend to, and a
+/// backend that cannot preview is left to apply's own gates.
+pub async fn guard_unlisted_schema(backend: &Backend, plan: &Plan) -> Result<()> {
+    let (Some(listed), Ok(emitter)) = (&plan.schema_preview, backend.emitter()) else {
+        return Ok(());
+    };
+    let Some(needed) = emitter.preview_schema(&plan.schema).await? else {
+        return Ok(());
+    };
+    let listed = listed.named_changes(Tense::Would);
+    let changed: Vec<String> = needed
+        .named_changes(Tense::Would)
+        .into_iter()
+        .filter(|change| !listed.contains(change))
+        .map(|(label, name)| format!("provisioning {label} {name}, which the plan does not list"))
+        .collect();
+    if changed.is_empty() {
+        Ok(())
+    } else {
+        Err(StalePlan { changed }.into())
+    }
 }
 
 /// `guard_stale_plan`, handing back what it found out on the way: the plan's creates
@@ -47,6 +74,7 @@ pub(crate) async fn creates_in_place(
     plan: &Plan,
     state: &StateStore,
 ) -> Result<BTreeMap<(Uid, TypeName), BackendId>> {
+    guard_unlisted_schema(backend, plan).await?;
     let Ok(observer) = backend.observer() else {
         return Ok(BTreeMap::new());
     };

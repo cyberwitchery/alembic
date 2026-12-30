@@ -242,6 +242,10 @@ writing anything, and again on every `apply`. return the same `ProvisionReport` 
 declare the `observer` role: leaving it to the unknown-method branch fails the
 built-in `protocol/preview-schema-empty` check.
 
+`apply` compares the report with the one in the plan and refuses what the plan did not
+list (`docs/cli.md`, apply), so name a change the same way on every call, also when an
+earlier `ensure_schema` made only some of the changes.
+
 a plain `apply` refuses when the report lists anything (`plan needs schema
 provisioning; re-run with --provision:`), when it is `null`, and when the call fails.
 so list only what is still missing: an adapter that always lists its types can only

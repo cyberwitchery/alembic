@@ -4415,6 +4415,116 @@ async fn run_apply_refuses_a_stale_plan_unless_the_check_is_off() {
         .unwrap();
 }
 
+/// a schema preview that creates `created` and updates `updated`.
+fn preview_of(created: &[&str], updated: &[&str]) -> ProvisionReport {
+    let owned = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+    ProvisionReport {
+        created_fields: owned(created),
+        updated_fields: owned(updated),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn run_apply_refuses_schema_changes_its_plan_does_not_list() {
+    let identity = BackendIdentity::new("test", "one");
+    let tier = preview_of(&["dcim.site.tier"], &[]);
+    let plan = Plan {
+        schema_preview: Some(tier.clone()),
+        ..empty_plan()
+    };
+    // what provisioning would do by now, and what of it the plan does not list
+    let cases = [
+        (
+            preview_of(&["dcim.site.tier"], &["dcim.site.area"]),
+            "would update dcim.site.area",
+        ),
+        (
+            preview_of(&[], &["dcim.site.tier"]),
+            "would update dcim.site.tier",
+        ),
+    ];
+    for (needed, unlisted) in cases {
+        for (allow_delete, provision) in [(false, false), (false, true), (true, true)] {
+            let (backend, provisioned) =
+                provisioning_emitter(ProvisionReport::default(), Some(needed.clone()));
+            let mut state = stamped_state(&identity);
+            let err = run_apply(
+                &backend,
+                &identity,
+                &plan,
+                &mut state,
+                allow_delete,
+                provision,
+                true,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<StalePlan>()
+                    .map(|stale| stale.changed.clone()),
+                Some(vec![format!(
+                    "provisioning {unlisted}, which the plan does not list"
+                )]),
+                "{err:#}"
+            );
+            assert_eq!(provisioned.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+        // like the rest of the stale check, this is off with it
+        let (backend, provisioned) = provisioning_emitter(ProvisionReport::default(), Some(needed));
+        let mut state = stamped_state(&identity);
+        run_apply(&backend, &identity, &plan, &mut state, false, true, false)
+            .await
+            .unwrap();
+        assert_eq!(provisioned.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn run_apply_provisions_what_its_plan_lists_and_what_is_left_of_it() {
+    let identity = BackendIdentity::new("test", "one");
+    let listed = preview_of(&["dcim.site.area", "dcim.site.tier"], &[]);
+    // all of it, the rest after an interrupted apply, and nothing any more
+    for needed in [
+        listed.clone(),
+        preview_of(&["dcim.site.tier"], &[]),
+        ProvisionReport::default(),
+    ] {
+        let (backend, provisioned) = provisioning_emitter(ProvisionReport::default(), Some(needed));
+        let plan = Plan {
+            schema_preview: Some(listed.clone()),
+            ..empty_plan()
+        };
+        let mut state = stamped_state(&identity);
+        run_apply(&backend, &identity, &plan, &mut state, false, true, true)
+            .await
+            .unwrap();
+        assert_eq!(provisioned.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+}
+
+/// the preview failed at plan time, or a library caller never asked for one. with no list
+/// to hold the backend to, `--provision` provisions what is needed, as it says.
+#[tokio::test]
+async fn run_apply_provisions_for_a_plan_without_a_preview() {
+    let identity = BackendIdentity::new("test", "one");
+    let needed = preview_of(&["dcim.site.tier"], &[]);
+    let (backend, provisioned) = provisioning_emitter(ProvisionReport::default(), Some(needed));
+    let mut state = stamped_state(&identity);
+    run_apply(
+        &backend,
+        &identity,
+        &empty_plan(),
+        &mut state,
+        false,
+        true,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(provisioned.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn run_apply_refuses_a_plan_made_for_the_other_kind_of_backend() {
     let identity = BackendIdentity::new("test", "one");
