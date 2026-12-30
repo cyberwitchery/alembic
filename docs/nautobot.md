@@ -24,6 +24,8 @@ ci against the same image. use that pin when reporting a compatibility issue.
   sent again one object at a time.
 - creates go one at a time: nautobot does not check the objects of a bulk create against each
   other, so it would save two that conflict.
+- plan and apply read objects bound in state by id, up to 25 in a request, so a request stays
+  within the 4096 bytes nautobot's docker image takes.
 
 ## credentials
 

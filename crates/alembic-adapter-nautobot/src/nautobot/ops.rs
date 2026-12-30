@@ -30,6 +30,9 @@ const BULK_UPDATE_SIZE: usize = 25;
 /// deletes of one type sent in one bulk request. what hangs off an object is deleted with it,
 /// so these take longer: 11 s for 10 devices with 48 interfaces each.
 const BULK_DELETE_SIZE: usize = 10;
+/// bound objects of one type read in one request. uwsgi counts the ids in the url twice, and in
+/// nautobot's docker image it drops a request past 4096 bytes: 25 ids make 2480, 46 make 4160.
+const BOUND_READ_SIZE: usize = 25;
 
 #[async_trait]
 impl Observer for NautobotAdapter {
@@ -107,9 +110,8 @@ impl NautobotAdapter {
                 let resource: Resource<Value> = client.resource(info.endpoint.clone());
                 let objects = match &bound {
                     Some(ids) => {
-                        const CHUNK: usize = 100;
                         let mut objects = Vec::new();
-                        for chunk in ids.chunks(CHUNK) {
+                        for chunk in ids.chunks(BOUND_READ_SIZE) {
                             objects.extend(
                                 client
                                     .list_all(&resource, Some(query_for_ids(chunk)))
