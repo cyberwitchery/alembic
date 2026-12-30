@@ -18,7 +18,8 @@ use alembic_adapter_netbox_common::{
 };
 use alembic_adapter_sdk::apply_retry::{is_missing_ref_error, RetryApplyDriver};
 use alembic_adapter_sdk::{
-    AdapterApplyError, AppliedOp, ApplyReport, BackendId, Op, ProvisionReport, StateMappings,
+    AdapterApplyError, AppliedOp, ApplyReport, BackendId, Op, ProvisionReport, StateData,
+    StateMappings,
 };
 use alembic_core::{
     key_string, FieldSchema, FieldType, JsonMap, Key, Schema, TypeName, TypeSchema, Uid,
@@ -27,7 +28,7 @@ use alembic_engine::{
     apply_journaled, build_key_from_schema, describe_missing_refs, query_filters_from_key,
     resolve_nested_ref_uid, resolve_ref_keyed_identity, resolved_ids_identity,
     state_mappings_from_state, Adapter, ApplyDriver, Emitter, ObservedState, Observer, RawNode,
-    ResolvedIds,
+    ResolvedIds, StateStore,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -250,6 +251,8 @@ impl Emitter for NetBoxAdapter {
             registry: &'a ObjectTypeRegistry,
             schema: &'a Schema,
             custom_fields_by_type: &'a BTreeMap<String, BTreeSet<String>>,
+            // whether the plan adopts by key
+            adopt_by_key: bool,
             // objects of an unanswered bulk create, found by key
             found: BTreeMap<Uid, u64>,
         }
@@ -330,18 +333,30 @@ impl Emitter for NetBoxAdapter {
                                 self.registry,
                                 self.schema,
                                 self.custom_fields_by_type,
+                                self.adopt_by_key,
                             )
                             .await;
                         match created {
                             Err(err) if err.is::<Unanswered>() => {
                                 let found = self
                                     .adapter
-                                    .find_created(ops, &self.resolved, self.registry, self.schema)
+                                    .find_created(
+                                        ops,
+                                        self.schema,
+                                        &self.resolved,
+                                        self.adopt_by_key,
+                                    )
                                     .await;
                                 match found {
                                     Ok(ids) if !ids.is_empty() => self.found = ids,
                                     // netbox is through with a request it answers with a 500
                                     Ok(_) if is_internal_error(&err) => {}
+                                    // the lookup may find netbox down, which its 500 does not say
+                                    Err(lookup) if is_internal_error(&err) => {
+                                        let answer = err.root_cause().to_string();
+                                        let unanswered = err.downcast::<Unanswered>()?;
+                                        return Err(lookup.context(answer).context(unanswered));
+                                    }
                                     _ => return Err(err),
                                 }
                                 return Err(anyhow!("netbox gave no usable answer"));
@@ -411,6 +426,7 @@ impl Emitter for NetBoxAdapter {
             registry: &registry,
             schema,
             custom_fields_by_type: &custom_fields_by_type,
+            adopt_by_key: state.adopt_by_key(),
             found: BTreeMap::new(),
         };
         let mut report = apply_journaled(state, "netbox", ops, &mut driver).await?;
@@ -944,6 +960,7 @@ impl NetBoxAdapter {
         registry: &ObjectTypeRegistry,
         schema: &Schema,
         custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
+        adopt_by_key: bool,
     ) -> Result<Vec<u64>> {
         let mut endpoint = None;
         let mut bodies = Vec::with_capacity(ops.len());
@@ -957,6 +974,7 @@ impl NetBoxAdapter {
         let unanswered = || Unanswered {
             creates: ops.len(),
             type_name: ops[0].type_name().clone(),
+            adopt_by_key,
         };
         let resource: Resource<Value> = self.client.resource(endpoint.clone());
         let created = match resource.bulk_create(&bodies).await {
@@ -986,47 +1004,50 @@ impl NetBoxAdapter {
         Ok(ids)
     }
 
-    /// the objects of an unanswered bulk create, looked up by key. netbox makes all of
-    /// them or none, so the first one missing means none is there.
+    /// the objects of an unanswered bulk create, by uid: all of them, or none if they are not
+    /// there. an error leaves that open. reads the whole type and matches it by key as a plan
+    /// does, since netbox's filters do not cover every key.
     async fn find_created(
         &self,
         ops: &[Op],
-        resolved: &ResolvedIds,
-        registry: &ObjectTypeRegistry,
         schema: &Schema,
+        resolved: &ResolvedIds,
+        adopt_by_key: bool,
     ) -> Result<BTreeMap<Uid, u64>> {
-        let mut found = BTreeMap::new();
+        let Some(type_name) = ops.first().map(Op::type_name) else {
+            return Ok(BTreeMap::new());
+        };
+        let mappings = resolved.mappings();
+        let bindings = StateStore::new(None, StateData { mappings });
+        let observed = self
+            .read(schema, std::slice::from_ref(type_name), &bindings)
+            .await?;
+        let mut there = Vec::with_capacity(ops.len());
         for op in ops {
-            let Op::Create {
-                uid,
-                type_name,
-                desired,
-            } = op
-            else {
+            let Op::Create { uid, desired, .. } = op else {
                 return Err(anyhow!("expected create operation"));
             };
-            let info = registry
-                .info_for(type_name)
-                .ok_or_else(|| anyhow!("unsupported type {}", type_name))?;
-            let type_schema = schema
-                .types
-                .get(type_name.as_str())
-                .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
-            match self
-                .lookup_backend_id(type_name, &info, type_schema, &desired.key, resolved)
-                .await?
-            {
-                Some(id) => found.insert(*uid, id),
-                None if found.is_empty() => return Ok(found),
-                None => return Err(anyhow!("only some of the objects are there")),
-            };
+            match observed.unique_by_key(type_name, &key_string(&desired.key)) {
+                Ok(None) => {}
+                object => there.push((*uid, object)),
+            }
         }
-        // netbox ignores a filter it does not know, and then answers every key alike
-        let distinct: BTreeSet<_> = found.values().collect();
-        if distinct.len() != ops.len() {
-            return Err(anyhow!("{} keys match one object", ops.len()));
+        // netbox makes all of them or none, so one missing means none was made. only a
+        // `--no-adopt` plan expects others' objects under its keys, though. for any other plan
+        // finding some of them says that the type changed meanwhile, which settles nothing.
+        if there.is_empty() || (there.len() < ops.len() && !adopt_by_key) {
+            return Ok(BTreeMap::new());
         }
-        Ok(found)
+        if there.len() < ops.len() {
+            return Err(anyhow!("only some of the objects are there"));
+        }
+        there
+            .into_iter()
+            .map(|(uid, object)| {
+                let id = object?.and_then(|object| object.backend_id.as_ref().and_then(int_id));
+                Ok((uid, id.ok_or_else(|| anyhow!("an object without an id"))?))
+            })
+            .collect()
     }
 
     /// update `ops`, all of one type and each with a known backend id, in one request,
@@ -2343,14 +2364,22 @@ fn is_404_error(err: &netbox::Error) -> bool {
 struct Unanswered {
     creates: usize,
     type_name: TypeName,
+    adopt_by_key: bool,
 }
 
 impl fmt::Display for Unanswered {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // the stale check of a re-run finds what was made, but only by key
+        let then = if self.adopt_by_key {
+            "run the same apply again, without --no-stale-check"
+        } else {
+            "look for them there: the plan was made with --no-adopt, so the same apply would \
+             create them again. if they exist, plan again without --no-adopt"
+        };
         write!(
             f,
             "netbox did not say whether it created {} {} object(s), so they may exist; wait \
-             until it is through with the request, then run the same apply again",
+             until it is through with the request, then {then}",
             self.creates, self.type_name
         )
     }

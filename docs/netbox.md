@@ -53,10 +53,12 @@ token: nbt_xxx_replace_me
 - apply sends creates, updates and deletes of one type in bulk requests of up to 100 objects,
   which netbox writes all or nothing. a batch netbox refuses is sent again one object at a time.
 - a bulk create without a usable answer (a timeout, a `502` or `504` from a proxy) may have been
-  written, so it is not sent again. apply looks its objects up by key and adopts them (a
-  `--no-adopt` plan stops at the first). if they are not there, netbox may still be at work on the
-  request, and apply stops: once netbox is done, run the same apply again. its stale check finds
-  what was made, and apply adopts it.
+  written, so it is not sent again. apply reads the type back, matches the objects by key as `plan`
+  does and adopts them (a `--no-adopt` plan stops at the first). if they are not there, netbox may
+  still be at work on the request, and apply stops. once netbox is done, run the same apply again,
+  without `--no-stale-check`: its stale check finds what was made, and apply adopts it. a
+  `--no-adopt` plan would create it again, so look for the objects on netbox first, and if they
+  exist, plan again without `--no-adopt`.
 
 ## generic foreign keys
 

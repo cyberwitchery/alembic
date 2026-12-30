@@ -277,6 +277,14 @@ impl ResolvedIds {
             .insert(uid, id);
     }
 
+    /// every binding, in the shape state keeps them in.
+    pub fn mappings(&self) -> BTreeMap<TypeName, BTreeMap<Uid, BackendId>> {
+        let by_type = self.by_type.iter();
+        by_type
+            .map(|(name, ids)| (TypeName::new(name), ids.clone()))
+            .collect()
+    }
+
     /// drop the binding of `uid` under `type_name`.
     pub fn remove(&mut self, type_name: &str, uid: &Uid) -> Option<BackendId> {
         self.by_type
