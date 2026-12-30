@@ -1,0 +1,1 @@
+- nautobot: plan and apply read bound objects 25 at a time, so they no longer fail against nautobot's stock docker image once 46 objects of one type are bound

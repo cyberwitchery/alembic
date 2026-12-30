@@ -32,9 +32,10 @@ mod tests {
     };
     use alembic_engine::{Emitter, Observer, StateStore};
     use httpmock::Method::{DELETE, GET, PATCH, POST};
-    use httpmock::MockServer;
+    use httpmock::{HttpMockRequest, HttpMockResponse, MockServer};
     use serde_json::json;
     use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
     use tempfile::tempdir;
     use uuid::Uuid;
 
@@ -611,6 +612,70 @@ mod tests {
 
         sites.assert();
         assert_eq!(observed.len(), 1);
+    }
+
+    /// the ids go in the url, and the uwsgi in nautobot's docker image drops a request past
+    /// 4096 bytes. it counts the query twice, as `REQUEST_URI` and as `QUERY_STRING`.
+    #[tokio::test]
+    async fn a_bound_read_fits_the_request_size_a_stock_nautobot_takes() {
+        const BUFFER_SIZE: usize = 4096;
+        // the path, the host, the token and what a proxy adds.
+        const HEADERS: usize = 1024;
+
+        let server = MockServer::start();
+        let dir = tempdir().unwrap();
+        mock_content_types(&server);
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let asked = Arc::clone(&queries);
+        // answers with the sites it is asked for.
+        server.mock(|when, then| {
+            when.method(GET).path("/api/dcim/sites/");
+            then.respond_with(move |request: &HttpMockRequest| {
+                let query = request.uri().query().unwrap_or_default().to_string();
+                let ids: Vec<String> = request
+                    .query_params()
+                    .into_iter()
+                    .filter_map(|(param, value)| (param == "id").then_some(value))
+                    .collect();
+                let sites: Vec<_> = ids
+                    .iter()
+                    .map(|id| json!({ "id": id, "name": id, "slug": id }))
+                    .collect();
+                asked.lock().unwrap().push((query, ids));
+                HttpMockResponse::builder()
+                    .status(200)
+                    .body(page(json!(sites)).to_string())
+                    .build()
+            });
+        });
+
+        let bound: Vec<String> = (1..=60)
+            .map(|n| format!("11111111-1111-1111-1111-{n:012}"))
+            .collect();
+        let mut store = state(dir.path());
+        for (n, id) in (1..).zip(&bound) {
+            store.set_backend_id(TypeName::new("dcim.site"), uid(n), id.clone().into());
+        }
+
+        let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
+        let observed = adapter
+            .read_bound(&site_schema(), &[TypeName::new("dcim.site")], &store)
+            .await
+            .unwrap();
+
+        let queries = queries.lock().unwrap();
+        for (query, ids) in queries.iter() {
+            let size = 2 * query.len() + HEADERS;
+            assert!(
+                size <= BUFFER_SIZE,
+                "{} ids make a request of {size} bytes, and uwsgi drops one past {BUFFER_SIZE}",
+                ids.len()
+            );
+        }
+        let mut asked: Vec<_> = queries.iter().flat_map(|(_, ids)| ids.clone()).collect();
+        asked.sort();
+        assert_eq!(asked, bound);
+        assert_eq!(observed.len(), bound.len());
     }
 
     #[tokio::test]
