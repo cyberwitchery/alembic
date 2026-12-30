@@ -52,6 +52,11 @@ token: nbt_xxx_replace_me
   drop it on write`), since `ref` fields are never provisioned on a native type.
 - apply sends creates, updates and deletes of one type in bulk requests of up to 100 objects,
   which netbox writes all or nothing. a batch netbox refuses is sent again one object at a time.
+- a bulk create without a usable answer (a timeout, a `502` or `504` from a proxy) may have been
+  written, so it is not sent again. apply looks its objects up by key and adopts them (a
+  `--no-adopt` plan stops at the first). if they are not there, netbox may still be at work on the
+  request, and apply stops: once netbox is done, run the same apply again. its stale check finds
+  what was made, and apply adopts it.
 
 ## generic foreign keys
 

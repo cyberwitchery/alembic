@@ -3505,6 +3505,8 @@ async fn first_contact_adoption_rebinds_a_bare_string_backend_id_ref() {
 
 // --- guard_stale_plan (issue #467) ---
 
+type InPlace = BTreeMap<(Uid, TypeName), BackendId>;
+
 fn observed_site(name: &str) -> ObservedState {
     let mut observed = ObservedState::default();
     observed
@@ -3551,7 +3553,7 @@ fn fra2_uid() -> Uid {
 /// their creates, and an update for the device's deferred `site`. the guard then runs
 /// with them created and that field holding `held`. with `bound`, state still holds
 /// the ids of an earlier pair that is gone.
-fn stale_check_deferred(held: serde_json::Value, bound: bool) -> anyhow::Result<()> {
+fn stale_check_deferred(held: serde_json::Value, bound: bool) -> anyhow::Result<InPlace> {
     let site = FieldType::Ref {
         target: "dcim.site".to_string(),
     };
@@ -3564,7 +3566,7 @@ fn stale_check_deferred_as(
     wanted: serde_json::Value,
     held: serde_json::Value,
     bound: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<InPlace> {
     let mut inventory = ref_backend_inventory(uid(1), uid(2));
     let device_schema = inventory.schema.types.get_mut("dcim.device").unwrap();
     device_schema.fields.get_mut("site").unwrap().r#type = field_type;
@@ -3599,7 +3601,7 @@ fn stale_check_deferred_as(
         (t("dcim.site"), BackendId::Int(5), json!({ "slug": "fra2" })),
     ]);
     let backend = Backend::Observer(Box::new(now));
-    futures::executor::block_on(guard_stale_plan(&backend, &plan, &state))
+    futures::executor::block_on(crate::stale::creates_in_place(&backend, &plan, &state))
 }
 
 #[test]
@@ -3628,6 +3630,182 @@ fn guard_stale_plan_names_a_field_that_moved() {
             r#"dcim.device {{"name":"leaf01"}}: `site` is "{fra2}", planned against null"#
         )]
     );
+}
+
+/// one of two planned sites is there, with the plan's values.
+#[test]
+fn the_stale_check_hands_back_the_creates_that_are_in_place() {
+    let inventory = inv(vec![
+        obj(uid(1), "dcim.site", "slug=fra1", json!({"name": "B"})),
+        obj(uid(2), "dcim.site", "slug=fra2", json!({"name": "C"})),
+    ]);
+    let mut state = StateStore::new(None, StateData::default());
+    let empty = site_backend(ObservedState::default());
+    let mut plan = futures::executor::block_on(build_plan(
+        empty.observer().unwrap(),
+        &inventory,
+        &mut state,
+        false,
+    ))
+    .unwrap();
+    let in_place = |plan: &Plan| {
+        let now = site_backend(observed_site("B"));
+        futures::executor::block_on(crate::stale::creates_in_place(&now, plan, &state)).unwrap()
+    };
+    let fra1 = ((uid(1), t("dcim.site")), BackendId::Int(1));
+    assert_eq!(in_place(&plan), BTreeMap::from([fra1]));
+
+    // a plan that does not adopt by key cannot tell that the site is its own
+    plan.adopt_by_key = Some(false);
+    assert_eq!(in_place(&plan), BTreeMap::new());
+}
+
+/// a later write with the same store has its own plan.
+#[test]
+fn what_was_in_place_for_one_apply_is_forgotten_after_it() {
+    let inventory = inv(vec![obj(uid(1), "dcim.site", "slug=fra1", json!({}))]);
+    let mut state = StateStore::new(None, StateData::default());
+    let backend = site_backend(ObservedState::default());
+    let observer = backend.observer().unwrap();
+    let plan =
+        futures::executor::block_on(build_plan(observer, &inventory, &mut state, false)).unwrap();
+    let in_place = BTreeMap::from([((uid(1), t("dcim.site")), BackendId::Int(1))]);
+    futures::executor::block_on(crate::pipeline::apply(
+        &backend, &plan, &mut state, false, false, in_place,
+    ))
+    .unwrap();
+    assert!(state.in_place().is_empty());
+}
+
+/// a backend that makes what it is sent, twins included, and lists it.
+#[derive(Clone, Default)]
+struct KeepingAdapter(std::sync::Arc<std::sync::Mutex<Vec<Object>>>);
+
+#[async_trait::async_trait]
+impl Observer for KeepingAdapter {
+    async fn read(
+        &self,
+        _schema: &Schema,
+        _types: &[TypeName],
+        _state: &StateStore,
+    ) -> anyhow::Result<ObservedState> {
+        let mut observed = ObservedState::default();
+        for (id, object) in (1..).zip(self.0.lock().unwrap().iter()) {
+            observed.insert(ObservedObject {
+                type_name: object.type_name.clone(),
+                key: object.key.clone(),
+                attrs: object.attrs.clone(),
+                backend_id: Some(BackendId::Int(id)),
+            })?;
+        }
+        Ok(observed)
+    }
+}
+
+#[async_trait::async_trait]
+impl Emitter for KeepingAdapter {
+    async fn write(
+        &self,
+        _schema: &Schema,
+        ops: &[Op],
+        state: &StateStore,
+    ) -> anyhow::Result<ApplyReport> {
+        crate::apply_journaled(state, "keeping", ops, &mut self.clone()).await
+    }
+}
+
+impl Adapter for KeepingAdapter {}
+
+#[async_trait::async_trait]
+impl alembic_adapter_sdk::apply_retry::RetryApplyDriver for KeepingAdapter {
+    type Error = anyhow::Error;
+
+    async fn apply_non_delete(&mut self, op: &Op) -> anyhow::Result<AppliedOp> {
+        let Op::Create { desired, .. } = op else {
+            unreachable!("the plan only creates")
+        };
+        let mut kept = self.0.lock().unwrap();
+        kept.push(desired.clone());
+        Ok(AppliedOp {
+            uid: op.uid(),
+            type_name: op.type_name().clone(),
+            backend_id: Some(BackendId::Int(kept.len() as u64)),
+            adopted: false,
+        })
+    }
+
+    fn is_retryable(&self, _err: &anyhow::Error) -> bool {
+        false
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::ApplyDriver for KeepingAdapter {
+    fn record_applied(&mut self, _applied: &[AppliedOp]) {}
+
+    fn missing_refs(&self, _pending: &[Op]) -> String {
+        String::new()
+    }
+
+    async fn apply_delete(&mut self, _op: &Op) -> anyhow::Result<AppliedOp> {
+        unreachable!("the plan holds no delete")
+    }
+}
+
+/// state binds what the first run made, so the second has nothing to send or to adopt.
+#[tokio::test]
+async fn a_finished_plan_applied_again_sends_and_adopts_nothing() {
+    let identity = BackendIdentity::new("test", "one");
+    let site = obj(uid(1), "dcim.site", "slug=fra1", json!({"name": "B"}));
+    let inventory = inv(vec![site]);
+    for adopt_by_key in [true, false] {
+        let kept = KeepingAdapter::default();
+        let mut state = StateStore::new(None, StateData::default());
+        let (plan, _) = crate::build_plan(&kept, &inventory, &mut state, false, adopt_by_key)
+            .await
+            .unwrap();
+        let backend = Backend::Adapter(Box::new(kept.clone()));
+        for run in ["first", "second"] {
+            let report = run_apply(&backend, &identity, &plan, &mut state, false, false, true)
+                .await
+                .unwrap();
+            let adopted: Vec<bool> = report.applied.iter().map(|op| op.adopted).collect();
+            assert_eq!(adopted, [false], "{run} run, adopt_by_key {adopt_by_key}");
+            assert_eq!(kept.0.lock().unwrap().len(), 1, "{run} run");
+        }
+    }
+}
+
+/// state binds the site to an object that is gone, which is why the plan creates it.
+#[test]
+fn a_create_bound_to_an_object_that_is_gone_is_not_in_place() {
+    let site = obj(uid(1), "dcim.site", "slug=fra1", json!({"name": "B"}));
+    let inventory = inv(vec![site]);
+    let mut state = StateStore::new(None, StateData::default());
+    state.set_backend_id(t("dcim.site"), uid(1), BackendId::Int(5));
+    let empty = site_backend(ObservedState::default());
+    let plan = futures::executor::block_on(build_plan(
+        empty.observer().unwrap(),
+        &inventory,
+        &mut state,
+        false,
+    ))
+    .unwrap();
+    assert_eq!(plan.ops.len(), 1);
+    state.set_backend_id(t("dcim.site"), uid(1), BackendId::Int(5));
+
+    let in_place =
+        futures::executor::block_on(crate::stale::creates_in_place(&empty, &plan, &state)).unwrap();
+    assert_eq!(in_place, BTreeMap::new());
+}
+
+/// the pair is there and the device's `site` is not set yet: neither create goes out
+/// again, though the plan still has an update for the device.
+#[test]
+fn a_create_is_in_place_while_its_deferred_ref_is_still_to_come() {
+    let in_place = stale_check_deferred(json!(null), false).unwrap();
+    let ids: Vec<BackendId> = in_place.into_values().collect();
+    assert_eq!(ids, [3, 4, 5].map(BackendId::Int));
 }
 
 #[test]

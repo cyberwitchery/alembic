@@ -1,0 +1,1 @@
+- `alembic-adapter-sdk`: `RetryApplyDriver` has a new `outcome_unknown`, false by default: where a driver says so of a failed batch's error, the loop stops instead of applying each op on its own

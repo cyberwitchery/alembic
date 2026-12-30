@@ -111,7 +111,8 @@ appeared after the plan was made or an earlier run created it, binds that
 object only if the plan adopted by key: apply then reports it like `plan` does,
 `adopted N existing object(s) by key at apply` on stderr and `"adopted": true`
 on its entry in the apply report. the stale check (`docs/cli.md`, apply) comes
-first, and refuses when that object's declared attrs differ; binding writes no
+first: it refuses when that object's declared attrs differ, and where they match
+a built-in writer binds the object without sending the create. binding writes no
 attrs, so under `--no-stale-check` a difference is left to the next plan. under
 a `--no-adopt` plan the create fails instead, naming the object, and nothing is
 bound. a built-in writer is refused at that create, before any operation that

@@ -215,7 +215,8 @@ pub async fn apply_plan(
     allow_delete: bool,
     provision: bool,
 ) -> Result<ApplyReport> {
-    pipeline::apply(backend, plan, state, allow_delete, provision).await
+    let in_place = Default::default();
+    pipeline::apply(backend, plan, state, allow_delete, provision, in_place).await
 }
 
 /// plan as `alembic plan` does, with `schema_preview`, `effects` and the summary's
@@ -276,7 +277,8 @@ pub async fn run_plan(
 
 /// apply as `alembic apply` does: the store must answer to `identity` (an empty,
 /// unstamped one takes the stamp) and the stale check runs unless `stale_check`
-/// is off, before [`apply_plan`]'s gates.
+/// is off, before [`apply_plan`]'s gates. a create whose object that check found is
+/// bound to it, and [`apply_journaled`] does not send it.
 pub async fn run_apply(
     backend: &Backend,
     identity: &BackendIdentity,
@@ -287,8 +289,10 @@ pub async fn run_apply(
     stale_check: bool,
 ) -> Result<ApplyReport> {
     state.ensure_backend(identity)?;
-    if stale_check {
-        guard_stale_plan(backend, plan, state).await?;
-    }
-    pipeline::apply(backend, plan, state, allow_delete, provision).await
+    let in_place = if stale_check {
+        stale::creates_in_place(backend, plan, state).await?
+    } else {
+        Default::default()
+    };
+    pipeline::apply(backend, plan, state, allow_delete, provision, in_place).await
 }

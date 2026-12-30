@@ -1215,6 +1215,57 @@ async fn run_apply_resumes_with_the_ids_the_interrupted_run_created() {
     );
 }
 
+/// applies `generic_resume_fixture` to a backend that holds the plan's site already, under
+/// id 7. returns how many sites were created and the id state binds the site to.
+async fn apply_over_a_site_that_is_there(
+    flags: &[&dyn AsRef<std::ffi::OsStr>],
+) -> (usize, Option<BackendId>) {
+    use httpmock::Method::{GET, POST};
+
+    let dir = tempdir().unwrap();
+    let state_path = dir.path().join(".alembic").join("state.json");
+    let server = httpmock::MockServer::start();
+    server.mock(|when, then| {
+        when.method(GET).path("/sites/");
+        then.status(200)
+            .json_body(serde_json::json!([{"id": 7, "name": "fra1"}]));
+    });
+    serve_empty_listings(&server);
+    let sites = server.mock(|when, then| {
+        when.method(POST).path("/sites/");
+        then.status(201).json_body(serde_json::json!({"id": 99}));
+    });
+    server.mock(|when, then| {
+        when.method(POST).path("/devices/");
+        then.status(201).json_body(serde_json::json!({"id": 9}));
+    });
+    let (plan, config) = generic_resume_fixture(dir.path(), &server.base_url());
+    let mut args: Vec<&dyn AsRef<std::ffi::OsStr>> =
+        vec![&"apply", &"-p", &plan, &"--backend-config", &config];
+    args.extend(flags);
+    let settings = local_state(&state_path);
+    let result = run(argv(&args), config_in(dir.path()), &settings, dir.path()).await;
+    assert_eq!(result.unwrap(), ExitCode::SUCCESS);
+
+    let state = StateStore::load(&state_path).unwrap();
+    let site = alembic_core::TypeName::new("dcim.site");
+    (
+        sites.calls(),
+        state.backend_id(site, uuid::Uuid::from_u128(1)),
+    )
+}
+
+/// an interrupted run created the site and never heard back.
+#[tokio::test(flavor = "multi_thread")]
+async fn run_apply_adopts_a_create_that_landed_unrecorded() {
+    let (created, bound) = apply_over_a_site_that_is_there(&[]).await;
+    assert_eq!((created, bound), (0, Some(BackendId::Int(7))));
+
+    // nothing looked, so nothing is known
+    let (created, bound) = apply_over_a_site_that_is_there(&[&"--no-stale-check"]).await;
+    assert_eq!((created, bound), (1, Some(BackendId::Int(99))));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn run_apply_writes_no_report_when_the_apply_fails() {
     use httpmock::Method::POST;

@@ -64,14 +64,21 @@ pub trait RetryApplyDriver: Send {
         1
     }
     /// apply `ops`, of one type and kind, all or nothing: on an error none of them is
-    /// applied, and the loop applies each on its own instead. the default applies them
-    /// in turn, so a driver raising `batch_size` overrides this too.
+    /// applied, and the loop applies each on its own instead, unless `outcome_unknown`.
+    /// the default applies them in turn, so a driver raising `batch_size` overrides this
+    /// too.
     async fn apply_non_delete_batch(&mut self, ops: &[Op]) -> Result<Vec<AppliedOp>, Self::Error> {
         let mut applied = Vec::with_capacity(ops.len());
         for op in ops {
             applied.push(self.apply_non_delete(op).await?);
         }
         Ok(applied)
+    }
+    /// whether `err`, which `apply_non_delete_batch` failed with, leaves open if the ops
+    /// were applied: the request went out and no usable answer came back. the loop then
+    /// stops, since a create sent again could be made twice. no by default.
+    fn outcome_unknown(&self, _err: &Self::Error) -> bool {
+        false
     }
     /// handed the ops an earlier run applied, before this run's first op, so the
     /// driver can resolve references into objects it is not going to create again.
@@ -122,17 +129,21 @@ pub async fn apply_non_delete_with_retries<'a, D: RetryApplyDriver>(
 
         for batch in batches(current, driver.batch_size()) {
             if batch.len() > 1 {
-                if let Ok(applied_ops) = driver.apply_non_delete_batch(&batch).await {
-                    if applied_ops.len() == batch.len() {
+                match driver.apply_non_delete_batch(&batch).await {
+                    Ok(applied_ops) if applied_ops.len() == batch.len() => {
                         for (op, applied_op) in batch.iter().zip(applied_ops) {
                             mark_done(journal.as_deref_mut(), op, &applied_op).await?;
                             applied.push(applied_op);
                         }
                         continue;
                     }
+                    Err(err) if driver.outcome_unknown(&err) => {
+                        return Err(stopped(journal.as_deref(), err));
+                    }
+                    // nothing in the batch was applied: each op goes on its own, which names
+                    // the one that failed and lets a missing ref wait for the next pass
+                    _ => {}
                 }
-                // nothing in the batch was applied: each op goes on its own, which names
-                // the one that failed and lets a missing ref wait for the next pass
             }
             for op in batch {
                 match driver.apply_non_delete(&op).await {
@@ -141,18 +152,7 @@ pub async fn apply_non_delete_with_retries<'a, D: RetryApplyDriver>(
                         applied.push(applied_op);
                     }
                     Err(err) if driver.is_retryable(&err) => pending.push(op),
-                    Err(err) => {
-                        return Err(match journal.as_deref().and_then(resumable) {
-                            Some((applied, total, journal)) => RetryApplyError::Interrupted {
-                                applied,
-                                total,
-                                journal,
-                                source: err.into(),
-                            }
-                            .into(),
-                            None => err,
-                        });
-                    }
+                    Err(err) => return Err(stopped(journal.as_deref(), err)),
                 }
             }
         }
@@ -180,6 +180,24 @@ pub async fn apply_non_delete_with_retries<'a, D: RetryApplyDriver>(
         },
         JournalGuard::borrowed(journal),
     ))
+}
+
+/// what the loop fails with when `err` stops it: `err` itself, or `Interrupted` around it
+/// once the journal holds something to resume from.
+fn stopped<E>(journal: Option<&Journal>, err: E) -> E
+where
+    E: From<RetryApplyError> + Into<Box<dyn StdError + Send + Sync>>,
+{
+    match journal.and_then(resumable) {
+        Some((applied, total, journal)) => RetryApplyError::Interrupted {
+            applied,
+            total,
+            journal,
+            source: err.into(),
+        }
+        .into(),
+        None => err,
+    }
 }
 
 /// the journal is append-only, so marking is the persist: the record is on disk before
@@ -938,6 +956,8 @@ mod tests {
         refuse_batches: bool,
         // a batch answers for one op fewer than it was given
         short_batches: bool,
+        // the batch holding this op gets no answer
+        unanswered: Option<u128>,
         calls: Vec<String>,
     }
 
@@ -978,8 +998,18 @@ mod tests {
             if self.refuse_batches {
                 return Err(anyhow!("batch refused"));
             }
+            if ops
+                .iter()
+                .any(|op| Some(op.uid().as_u128()) == self.unanswered)
+            {
+                return Err(anyhow!("no answer"));
+            }
             let answered = ops.len() - usize::from(self.short_batches);
             Ok(ops[..answered].iter().map(Self::applied).collect())
+        }
+
+        fn outcome_unknown(&self, err: &anyhow::Error) -> bool {
+            err.to_string() == "no answer"
         }
 
         fn resume(&mut self, resumed: &[AppliedOp]) {
@@ -1009,6 +1039,7 @@ mod tests {
             size: 2,
             refuse_batches: false,
             short_batches: false,
+            unanswered: None,
             calls: vec![],
         };
 
@@ -1040,6 +1071,7 @@ mod tests {
             size: 1,
             refuse_batches: false,
             short_batches: false,
+            unanswered: None,
             calls: vec![],
         };
 
@@ -1057,6 +1089,7 @@ mod tests {
             size: 10,
             refuse_batches: true,
             short_batches: false,
+            unanswered: None,
             calls: vec![],
         };
 
@@ -1069,12 +1102,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unanswered_batch_stops_the_loop() {
+        let ops: Vec<Op> = (1..=5).map(|uid| create_of(uid, "a")).collect();
+        let dir = tempdir().unwrap();
+        let mut journal = Journal::load_or_create_with_file(dir.path(), "unanswered", &ops)
+            .await
+            .unwrap();
+        let mut driver = BatchDriver {
+            size: 2,
+            refuse_batches: false,
+            short_batches: false,
+            unanswered: Some(3),
+            calls: vec![],
+        };
+
+        let err = apply_non_delete_with_retries(&ops, Some(&mut journal), &mut driver)
+            .await
+            .unwrap_err();
+
+        assert_eq!(driver.calls, ["batch:1,2", "batch:3,4"]);
+        assert!(matches!(
+            err.downcast_ref::<RetryApplyError>(),
+            Some(RetryApplyError::Interrupted {
+                applied: 2,
+                total: 5,
+                ..
+            })
+        ));
+        assert!(format!("{err:#}").contains("no answer"), "{err:#}");
+    }
+
+    #[tokio::test]
     async fn a_batch_answering_for_fewer_ops_applies_each_of_its_ops_on_its_own() {
         let ops = vec![create_of(1, "a"), create_of(2, "a")];
         let mut driver = BatchDriver {
             size: 10,
             refuse_batches: false,
             short_batches: true,
+            unanswered: None,
             calls: vec![],
         };
 
@@ -1107,6 +1172,7 @@ mod tests {
             size: 10,
             refuse_batches: false,
             short_batches: false,
+            unanswered: None,
             calls: vec![],
         };
 

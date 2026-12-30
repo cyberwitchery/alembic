@@ -1551,6 +1551,148 @@ mod tests {
         );
     }
 
+    /// applies the creates of sites 1 and 2. netbox answers their bulk request with
+    /// `status` and then lists `there` under each name. returns how many creates went
+    /// out one at a time as well.
+    async fn write_unanswered_creates(
+        status: u16,
+        there: [Option<u64>; 2],
+        adopt_by_key: bool,
+    ) -> (anyhow::Result<alembic_adapter_sdk::ApplyReport>, usize) {
+        let server = MockServer::start();
+        let mut state = StateStore::new(None, StateData::default());
+        state.set_adopt_by_key(adopt_by_key);
+        mock_site_type(&server);
+        let site = |n: usize| json!({ "slug": format!("s{n}"), "name": format!("s{n}") });
+        let bulk = server.mock(|when, then| {
+            when.method(POST)
+                .path("/api/dcim/sites/")
+                .json_body(json!([site(1), site(2)]));
+            then.status(status).json_body(json!({ "detail": "no" }));
+        });
+        let singles = [1, 2].map(|n| {
+            server.mock(|when, then| {
+                when.method(POST)
+                    .path("/api/dcim/sites/")
+                    .json_body(site(n));
+                then.status(201).json_body(json!({ "id": 20 + n }));
+            })
+        });
+        for (n, id) in [1, 2].into_iter().zip(there) {
+            server.mock(|when, then| {
+                when.method(GET)
+                    .path("/api/dcim/sites/")
+                    .query_param("name", format!("s{n}"));
+                let found = id.map(|id| json!({ "id": id })).into_iter();
+                then.status(200)
+                    .json_body(page(found.collect::<serde_json::Value>()));
+            });
+        }
+        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
+        let result = adapter
+            .write(
+                &site_name_schema(),
+                &[site_create(1), site_create(2)],
+                &state,
+            )
+            .await;
+        bulk.assert_calls(1);
+        (result, singles.iter().map(|single| single.calls()).sum())
+    }
+
+    #[tokio::test]
+    async fn creates_netbox_made_without_answering_are_adopted_and_not_sent_again() {
+        for status in [500, 502, 504] {
+            let (result, singles) =
+                write_unanswered_creates(status, [Some(11), Some(12)], true).await;
+            let applied: Vec<_> = result
+                .unwrap()
+                .applied
+                .into_iter()
+                .map(|op| (op.uid, op.backend_id, op.adopted))
+                .collect();
+            assert_eq!(
+                applied,
+                [
+                    (uid(1), Some(BackendId::Int(11)), true),
+                    (uid(2), Some(BackendId::Int(12)), true)
+                ]
+            );
+            assert_eq!(singles, 0, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ref_to_a_create_adopted_that_way_goes_out_with_its_id() {
+        let server = MockServer::start();
+        let mut state = StateStore::new(None, StateData::default());
+        state.set_backend_id(TypeName::new("dcim.site"), uid(3), BackendId::Int(3));
+        mock_site_type(&server);
+        server.mock(|when, then| {
+            when.method(POST).path("/api/dcim/sites/");
+            then.status(504);
+        });
+        for n in [1, 2] {
+            server.mock(|when, then| {
+                when.method(GET)
+                    .path("/api/dcim/sites/")
+                    .query_param("name", format!("s{n}"));
+                then.status(200).json_body(page(json!([{ "id": 10 + n }])));
+            });
+        }
+        let patch = server.mock(|when, then| {
+            when.method(PATCH)
+                .path("/api/dcim/sites/3/")
+                .json_body_includes(r#"{ "parent": 11 }"#);
+            then.status(200).json_body(json!({ "id": 3 }));
+        });
+        let mut under_first = site_update(3);
+        if let Op::Update { desired, .. } = &mut under_first {
+            let parent = json!(uid(1).to_string());
+            desired.attrs.insert("parent".to_string(), parent);
+        }
+        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
+        let ops = [site_create(1), site_create(2), under_first];
+        adapter
+            .write(&site_parent_schema(), &ops, &state)
+            .await
+            .unwrap();
+        patch.assert_calls(1);
+    }
+
+    /// netbox may still be at work on them, or one id under both names means it did not
+    /// filter by the key.
+    #[tokio::test]
+    async fn unanswered_creates_that_are_not_found_stop_the_apply() {
+        for there in [[None, None], [Some(11), None], [Some(11), Some(11)]] {
+            let (result, singles) = write_unanswered_creates(504, there, true).await;
+            let err = result.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "netbox did not say whether it created 2 dcim.site object(s), so they may exist; \
+                 wait until it is through with the request, then run the same apply again"
+            );
+            assert_eq!(singles, 0, "{there:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn creates_netbox_refused_or_failed_on_go_again_one_by_one() {
+        for status in [400, 500] {
+            let (result, singles) = write_unanswered_creates(status, [None, None], true).await;
+            assert_eq!(result.unwrap().applied.len(), 2);
+            assert_eq!(singles, 2, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_no_adopt_plan_stops_at_creates_netbox_made_without_answering() {
+        let (result, singles) = write_unanswered_creates(504, [Some(11), Some(12)], false).await;
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("(backend id 11)"), "{err}");
+        assert_eq!(singles, 0);
+    }
+
     #[tokio::test]
     async fn updates_of_one_type_go_in_one_bulk_request() {
         use httpmock::Method::PATCH;

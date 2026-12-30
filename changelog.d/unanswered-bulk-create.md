@@ -1,0 +1,1 @@
+- netbox: a bulk create that gets no usable answer (a timeout, a `504` from a proxy) no longer creates its objects twice: apply adopts them by key if they are there, and otherwise stops

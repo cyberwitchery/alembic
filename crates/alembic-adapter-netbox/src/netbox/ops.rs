@@ -34,6 +34,7 @@ use async_trait::async_trait;
 use netbox::{BulkDelete, QueryBuilder, Resource};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 const CUSTOM_OBJECT_FEATURE: &str = "custom-object";
 const CUSTOM_OBJECT_APP_LABEL: &str = "netbox_custom_objects";
@@ -249,6 +250,8 @@ impl Emitter for NetBoxAdapter {
             registry: &'a ObjectTypeRegistry,
             schema: &'a Schema,
             custom_fields_by_type: &'a BTreeMap<String, BTreeSet<String>>,
+            // objects of an unanswered bulk create, found by key
+            found: BTreeMap<Uid, u64>,
         }
 
         #[async_trait]
@@ -256,6 +259,15 @@ impl Emitter for NetBoxAdapter {
             type Error = anyhow::Error;
 
             async fn apply_non_delete(&mut self, op: &Op) -> Result<AppliedOp> {
+                if let Some(id) = self.found.remove(&op.uid()) {
+                    let id = BackendId::Int(id);
+                    self.resolved
+                        .insert(op.type_name().as_str(), op.uid(), id.clone());
+                    return Ok(AppliedOp {
+                        adopted: true,
+                        ..applied_op(op, Some(id))
+                    });
+                }
                 match op {
                     Op::Create { .. } => self
                         .adapter
@@ -301,10 +313,17 @@ impl Emitter for NetBoxAdapter {
                 BULK_WRITE_SIZE
             }
 
+            fn outcome_unknown(&self, err: &anyhow::Error) -> bool {
+                err.is::<Unanswered>()
+            }
+
+            // netbox writes a bulk request all or nothing. creates it gave no usable
+            // answer to are looked up by key: found, they are adopted one by one.
             async fn apply_non_delete_batch(&mut self, ops: &[Op]) -> Result<Vec<AppliedOp>> {
                 let ids = match ops.first() {
                     Some(Op::Create { .. }) => {
-                        self.adapter
+                        let created = self
+                            .adapter
                             .apply_create_batch(
                                 ops,
                                 &mut self.resolved,
@@ -312,7 +331,23 @@ impl Emitter for NetBoxAdapter {
                                 self.schema,
                                 self.custom_fields_by_type,
                             )
-                            .await?
+                            .await;
+                        match created {
+                            Err(err) if err.is::<Unanswered>() => {
+                                let found = self
+                                    .adapter
+                                    .find_created(ops, &self.resolved, self.registry, self.schema)
+                                    .await;
+                                match found {
+                                    Ok(ids) if !ids.is_empty() => self.found = ids,
+                                    // netbox is through with a request it answers with a 500
+                                    Ok(_) if is_internal_error(&err) => {}
+                                    _ => return Err(err),
+                                }
+                                return Err(anyhow!("netbox gave no usable answer"));
+                            }
+                            created => created?,
+                        }
                     }
                     Some(Op::Update { .. }) => {
                         self.adapter
@@ -376,6 +411,7 @@ impl Emitter for NetBoxAdapter {
             registry: &registry,
             schema,
             custom_fields_by_type: &custom_fields_by_type,
+            found: BTreeMap::new(),
         };
         let mut report = apply_journaled(state, "netbox", ops, &mut driver).await?;
         report.provision.created_tags = created_tags;
@@ -899,7 +935,8 @@ impl NetBoxAdapter {
     }
 
     /// create `ops`, all of one type, in one request. netbox creates them in one
-    /// transaction and answers in request order.
+    /// transaction and answers in request order. any other answer than that or a refusal
+    /// is an `Unanswered`.
     async fn apply_create_batch(
         &self,
         ops: &[Op],
@@ -917,28 +954,79 @@ impl NetBoxAdapter {
             bodies.push(body);
         }
         let endpoint = endpoint.ok_or_else(|| anyhow!("empty create batch"))?;
+        let unanswered = || Unanswered {
+            creates: ops.len(),
+            type_name: ops[0].type_name().clone(),
+        };
         let resource: Resource<Value> = self.client.resource(endpoint.clone());
-        let created = resource.bulk_create(&bodies).await?;
+        let created = match resource.bulk_create(&bodies).await {
+            Ok(created) => created,
+            Err(err) if is_refused(&err) => return Err(err.into()),
+            Err(err) => return Err(anyhow::Error::from(err).context(unanswered())),
+        };
         if created.len() != ops.len() {
             return Err(anyhow!(
                 "{endpoint}: created {} objects for {} creates",
                 created.len(),
                 ops.len()
-            ));
+            )
+            .context(unanswered()));
         }
         let ids = created
             .iter()
             .map(|object| {
-                object
-                    .get("id")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| anyhow!("{endpoint}: create returned no id"))
+                object.get("id").and_then(Value::as_u64).ok_or_else(|| {
+                    anyhow!("{endpoint}: create returned no id").context(unanswered())
+                })
             })
             .collect::<Result<Vec<_>>>()?;
         for (op, id) in ops.iter().zip(&ids) {
             resolved.insert(op.type_name().as_str(), op.uid(), BackendId::Int(*id));
         }
         Ok(ids)
+    }
+
+    /// the objects of an unanswered bulk create, looked up by key. netbox makes all of
+    /// them or none, so the first one missing means none is there.
+    async fn find_created(
+        &self,
+        ops: &[Op],
+        resolved: &ResolvedIds,
+        registry: &ObjectTypeRegistry,
+        schema: &Schema,
+    ) -> Result<BTreeMap<Uid, u64>> {
+        let mut found = BTreeMap::new();
+        for op in ops {
+            let Op::Create {
+                uid,
+                type_name,
+                desired,
+            } = op
+            else {
+                return Err(anyhow!("expected create operation"));
+            };
+            let info = registry
+                .info_for(type_name)
+                .ok_or_else(|| anyhow!("unsupported type {}", type_name))?;
+            let type_schema = schema
+                .types
+                .get(type_name.as_str())
+                .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
+            match self
+                .lookup_backend_id(type_name, &info, type_schema, &desired.key, resolved)
+                .await?
+            {
+                Some(id) => found.insert(*uid, id),
+                None if found.is_empty() => return Ok(found),
+                None => return Err(anyhow!("only some of the objects are there")),
+            };
+        }
+        // netbox ignores a filter it does not know, and then answers every key alike
+        let distinct: BTreeSet<_> = found.values().collect();
+        if distinct.len() != ops.len() {
+            return Err(anyhow!("{} keys match one object", ops.len()));
+        }
+        Ok(found)
     }
 
     /// update `ops`, all of one type and each with a known backend id, in one request,
@@ -2250,6 +2338,46 @@ fn is_404_error(err: &netbox::Error) -> bool {
     matches!(err, netbox::Error::ApiError { status: 404, .. })
 }
 
+/// a bulk create got no answer that says what became of it, so its objects may exist.
+#[derive(Debug)]
+struct Unanswered {
+    creates: usize,
+    type_name: TypeName,
+}
+
+impl fmt::Display for Unanswered {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "netbox did not say whether it created {} {} object(s), so they may exist; wait \
+             until it is through with the request, then run the same apply again",
+            self.creates, self.type_name
+        )
+    }
+}
+
+/// whether `err` says that netbox wrote nothing: it refused the request or never got it.
+fn is_refused(err: &netbox::Error) -> bool {
+    match err {
+        netbox::Error::Http(err) => err.is_connect() || err.is_builder(),
+        netbox::Error::ApiError { status, .. } => *status < 500,
+        netbox::Error::Json(_) => false,
+        netbox::Error::InvalidUrl(_)
+        | netbox::Error::Query(_)
+        | netbox::Error::Config(_)
+        | netbox::Error::Auth(_)
+        | netbox::Error::NotFound(_)
+        | netbox::Error::Pagination(_) => true,
+    }
+}
+
+fn is_internal_error(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<netbox::Error>(),
+        Some(netbox::Error::ApiError { status: 500, .. })
+    )
+}
+
 fn is_conflict_error(err: &netbox::Error) -> bool {
     match err {
         netbox::Error::ApiError {
@@ -2264,6 +2392,29 @@ fn is_conflict_error(err: &netbox::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// nothing listens at the first address; at the second somebody takes the request and
+    /// hangs up.
+    #[tokio::test]
+    async fn a_request_that_never_left_counts_as_refused_and_one_cut_off_does_not() {
+        use std::io::Read;
+
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let nobody = free.local_addr().unwrap();
+        drop(free);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hangs_up = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 1024]);
+        });
+        for (address, refused) in [(nobody, true), (hangs_up, false)] {
+            let adapter = NetBoxAdapter::new(&format!("http://{address}"), "token").unwrap();
+            let sites: Resource<Value> = adapter.client.resource("dcim/sites/");
+            let err = sites.bulk_create(&[json!({})]).await.unwrap_err();
+            assert_eq!(is_refused(&err), refused, "{err:?}");
+        }
+    }
 
     #[test]
     fn a_conflict_is_judged_by_status_message_and_body() {

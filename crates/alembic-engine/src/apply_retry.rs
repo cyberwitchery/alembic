@@ -63,10 +63,7 @@ where
     // so two instances of one backend applied from one directory cannot resume
     // into each other's runs.
     let scope = state.journal_scope(adapter_name);
-    let mut gate = AdoptionGate {
-        driver,
-        adopt_by_key: state.adopt_by_key(),
-    };
+    let mut gate = AdoptionGate { driver, state };
     let (result, previously_applied_count, journal) =
         apply_non_delete_with_journal(state.journal_storage(), &scope, &creates_updates, &mut gate)
             .await?;
@@ -136,12 +133,28 @@ async fn apply_deletes<D: ApplyDriver>(
 /// applies the next one, so nothing proceeds against a twin the plan did not adopt.
 struct AdoptionGate<'a, D> {
     driver: &'a mut D,
-    adopt_by_key: bool,
+    state: &'a crate::StateStore,
 }
 
 impl<D: ApplyDriver> AdoptionGate<'_, D> {
+    /// a create the stale check found on the backend already, bound to its object. that
+    /// is an adoption unless state binds the two, as it does once the plan has applied.
+    fn found(&self, op: &Op) -> Option<AppliedOp> {
+        let Op::Create { uid, type_name, .. } = op else {
+            return None;
+        };
+        let in_place = self.state.in_place().get(&(*uid, type_name.clone()))?;
+        let bound = self.state.backend_id(type_name.clone(), *uid);
+        Some(AppliedOp {
+            uid: *uid,
+            type_name: type_name.clone(),
+            adopted: bound.as_ref() != Some(in_place),
+            backend_id: Some(in_place.clone()),
+        })
+    }
+
     fn admit(&self, op: &Op, applied: AppliedOp) -> Result<AppliedOp, D::Error> {
-        if !applied.adopted || self.adopt_by_key {
+        if !applied.adopted || self.state.adopt_by_key() {
             return Ok(applied);
         }
         let key = match op {
@@ -164,6 +177,10 @@ impl<D: ApplyDriver> RetryApplyDriver for AdoptionGate<'_, D> {
     type Error = D::Error;
 
     async fn apply_non_delete(&mut self, op: &Op) -> Result<AppliedOp, D::Error> {
+        if let Some(found) = self.found(op) {
+            self.driver.record_applied(std::slice::from_ref(&found));
+            return Ok(found);
+        }
         let applied = self.driver.apply_non_delete(op).await?;
         self.admit(op, applied)
     }
@@ -177,13 +194,30 @@ impl<D: ApplyDriver> RetryApplyDriver for AdoptionGate<'_, D> {
     }
 
     async fn apply_non_delete_batch(&mut self, ops: &[Op]) -> Result<Vec<AppliedOp>, D::Error> {
+        let found: Vec<AppliedOp> = ops.iter().filter_map(|op| self.found(op)).collect();
+        self.driver.record_applied(&found);
+        let missing: Vec<Op> = ops
+            .iter()
+            .filter(|op| self.found(op).is_none())
+            .cloned()
+            .collect();
         // no writer's batch adopts: a conflict fails the whole batch, and each op then
         // goes on its own through `apply_non_delete`, where it is admitted or refused.
-        let applied = self.driver.apply_non_delete_batch(ops).await?;
+        let sent = match missing.as_slice() {
+            [] => Vec::new(),
+            missing => self.driver.apply_non_delete_batch(missing).await?,
+        };
+        let mut sent = sent.into_iter();
         ops.iter()
-            .zip(applied)
-            .map(|(op, applied)| self.admit(op, applied))
+            .filter_map(|op| match self.found(op) {
+                Some(found) => Some(Ok(found)),
+                None => sent.next().map(|applied| self.admit(op, applied)),
+            })
             .collect()
+    }
+
+    fn outcome_unknown(&self, err: &D::Error) -> bool {
+        self.driver.outcome_unknown(err)
     }
 
     fn resume(&mut self, resumed: &[AppliedOp]) {
@@ -258,6 +292,7 @@ mod tests {
         adopts: Option<Uid>,
         seen_refs: Vec<(Uid, BackendId)>,
         calls: Vec<String>,
+        batch_size: usize,
         delete_batch_size: usize,
         refuse_delete_batches: bool,
         // a delete batch answers for one op fewer than it was given
@@ -275,6 +310,7 @@ mod tests {
                 adopts: None,
                 seen_refs: Vec::new(),
                 calls: Vec::new(),
+                batch_size: 1,
                 delete_batch_size: 1,
                 refuse_delete_batches: false,
                 short_delete_batches: false,
@@ -325,6 +361,10 @@ mod tests {
                 backend_id: Some(backend_id),
                 adopted: self.adopts == Some(op.uid()),
             })
+        }
+
+        fn batch_size(&self) -> usize {
+            self.batch_size
         }
 
         fn is_retryable(&self, err: &anyhow::Error) -> bool {
@@ -457,6 +497,44 @@ mod tests {
             "the interrupted run's op comes back with the id it created"
         );
         assert_eq!(report.previously_applied_count, Some(1));
+    }
+
+    /// two sites landed, but no journal says so: only the stale check found them.
+    #[test]
+    fn creates_the_stale_check_found_are_not_sent_and_refs_to_them_resolve() {
+        let _guard = journal_guard();
+        let [site, other, device] = [1, 2, 3].map(Uid::from_u128);
+        let ops = vec![
+            create_op(site),
+            create_op(other),
+            create_op_referencing(device, site),
+        ];
+        let mut state = crate::StateStore::new(None, StateData::default());
+        let found = |uid, id| ((uid, TypeName::new("test.item")), BackendId::Int(id));
+        state.set_in_place(BTreeMap::from([found(site, 7), found(other, 8)]));
+
+        // each on its own, the two found ones in one batch, and all three in one
+        for batch_size in [1, 2, 3] {
+            let mut driver = RefDriver::new(None);
+            driver.batch_size = batch_size;
+            let report = block_on(run_journaled_apply(&state, &ops, &mut driver)).unwrap();
+
+            assert_eq!(driver.calls, [format!("apply {device}")]);
+            assert_eq!(driver.seen_refs, [(device, BackendId::Int(7))]);
+            let applied: Vec<_> = report
+                .applied
+                .into_iter()
+                .map(|op| (op.uid, op.backend_id, op.adopted))
+                .collect();
+            assert_eq!(
+                applied,
+                [
+                    (site, Some(BackendId::Int(7)), true),
+                    (other, Some(BackendId::Int(8)), true),
+                    (device, Some(BackendId::Int(100)), false)
+                ]
+            );
+        }
     }
 
     #[tokio::test]
