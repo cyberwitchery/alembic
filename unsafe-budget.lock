@@ -14,8 +14,8 @@ targets = []
 
 [totals]
 workspace_unsafe = 0
-deps_unsafe = 10021
-overall_unsafe = 10021
+deps_unsafe = 10016
+overall_unsafe = 10016
 
 [[units]]
 name = "aho-corasick"
@@ -44,6 +44,11 @@ unsafe_count = 0
 
 [[units]]
 name = "alembic-adapter-netbox"
+kind = "workspace"
+unsafe_count = 0
+
+[[units]]
+name = "alembic-adapter-netbox-common"
 kind = "workspace"
 unsafe_count = 0
 
@@ -116,11 +121,6 @@ unsafe_count = 3
 name = "anyhow"
 kind = "dep"
 unsafe_count = 87
-
-[[units]]
-name = "arraydeque"
-kind = "dep"
-unsafe_count = 63
 
 [[units]]
 name = "arrayvec"
@@ -475,7 +475,7 @@ unsafe_count = 2
 [[units]]
 name = "libc"
 kind = "dep"
-unsafe_count = 18
+unsafe_count = 50
 
 [[units]]
 name = "link-section"
@@ -785,7 +785,7 @@ unsafe_count = 18
 [[units]]
 name = "tokio"
 kind = "dep"
-unsafe_count = 771
+unsafe_count = 797
 
 [[units]]
 name = "tokio-native-tls"
