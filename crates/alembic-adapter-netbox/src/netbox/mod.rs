@@ -732,8 +732,8 @@ mod tests {
     #[tokio::test]
     async fn create_conflict_surfaces_lookup_failure() {
         // a create conflict whose recovery lookup itself fails (here the list
-        // returns 500) must surface the lookup failure, not mask it as the
-        // conflict, so the operator chases the real blocker.
+        // returns 500) must surface both: the lookup failure is the real blocker,
+        // and the conflict is why there was a lookup.
         let server = MockServer::start();
         let dir = tempdir().unwrap();
         let state = StateStore::load(dir.path().join("state.json")).unwrap();
@@ -826,8 +826,8 @@ mod tests {
             "expected the lookup (list) failure to surface, got: {chain}"
         );
         assert!(
-            !chain.contains("already exists"),
-            "the conflict must not mask the lookup failure, got: {chain}"
+            chain.contains("already exists"),
+            "the lookup failure must not mask the conflict, got: {chain}"
         );
         assert!(
             !chain.contains("did not say"),
@@ -949,10 +949,264 @@ mod tests {
         let err = adapter.write(&schema, &ops, &state).await.unwrap_err();
         let chain = format!("{err:#}");
         assert!(
-            chain.contains("2 backend objects match the dcim.site key"),
+            chain.contains("2 dcim.site objects share the key"),
             "{chain}"
         );
-        assert!(chain.contains("cannot pick one"), "{chain}");
+        assert!(chain.contains("backend ids 7, 9"), "{chain}");
+        assert!(chain.contains("already exists"), "{chain}");
+    }
+
+    /// device `n`, with the code `c`, on site `site`.
+    fn device_create(n: u128, site: u128, name: &str, key: &[&str]) -> Op {
+        let attrs = json!({ "site": uid(site).to_string(), "name": name, "code": "c" });
+        let of_key = key.iter().map(|field| (*field, attrs[*field].clone()));
+        let key = serde_json::from_value(of_key.collect()).unwrap();
+        Op::Create {
+            uid: uid(n),
+            type_name: TypeName::new("dcim.device"),
+            desired: obj(uid(n), "dcim.device", key, attrs),
+        }
+    }
+
+    /// a device on netbox: its id, site, name and the custom field `code`.
+    type Listed<'a> = (u64, u64, &'a str, &'a str);
+
+    /// applies `ops` to a netbox that refuses every create for its asset tag. it has the sites 7
+    /// and 8, of which state knows 7, and the devices in `there`. it lists them all whatever it is asked for, as it does for a filter
+    /// it does not know. returns the backend ids of the applied ops and how often the devices
+    /// were listed.
+    async fn write_refused(
+        server: &MockServer,
+        key: &[&str],
+        ops: &[Op],
+        there: &[Listed<'_>],
+    ) -> (anyhow::Result<Vec<Option<BackendId>>>, usize) {
+        let object_type = |model: &str| {
+            json!({
+                "app_label": "dcim",
+                "model": model,
+                "rest_api_endpoint": format!("/api/dcim/{model}s/"),
+                "features": ["custom-fields"]
+            })
+        };
+        let object_types = json!([object_type("site"), object_type("device")]);
+        mock_list(server, "/api/core/object-types/", object_types);
+        let code = json!([{
+            "id": 1,
+            "name": "code",
+            "object_types": ["dcim.device"],
+            "type": { "value": "text" }
+        }]);
+        mock_list(server, "/api/extras/custom-fields/", code);
+        server.mock(|when, then| {
+            when.method(POST);
+            then.status(400)
+                .json_body(json!({ "asset_tag": ["this asset tag already exists."] }));
+        });
+        let list = |path: &str, objects| {
+            server.mock(|when, then| {
+                when.method(GET).path(path);
+                then.status(200).json_body(page(objects));
+            })
+        };
+        let site = |id: u64| json!({ "id": id, "url": format!("/api/dcim/sites/{id}/"), "name": format!("s{id}") });
+        list("/api/dcim/sites/", json!([site(7), site(8)]));
+        let devices = there
+            .iter()
+            .map(|(id, on, name, code)| {
+                json!({ "id": id, "site": site(*on), "name": name, "custom_fields": { "code": code } })
+            })
+            .collect();
+        let listed = list("/api/dcim/devices/", devices);
+
+        let text = json!({ "type": "string" });
+        let of_device = json!({
+            "site": { "type": "ref", "target": "dcim.site" },
+            "name": text,
+            "code": text
+        });
+        let of_key = key.iter().map(|field| (*field, of_device[*field].clone()));
+        let schema = json!({ "types": {
+            "dcim.site": { "key": { "name": text }, "fields": { "name": text } },
+            "dcim.device": {
+                "key": of_key.collect::<serde_json::Value>(),
+                "fields": of_device
+            },
+        }});
+        let mut state = StateStore::new(None, StateData::default());
+        state.set_backend_id(TypeName::new("dcim.site"), uid(7), BackendId::Int(7));
+        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
+        let schema = serde_json::from_value(schema).unwrap();
+        let result = adapter.write(&schema, ops, &state).await;
+        let ids = |report: alembic_adapter_sdk::ApplyReport| {
+            let applied = report.applied.into_iter();
+            applied.map(|op| op.backend_id).collect()
+        };
+        (result.map(ids), listed.calls())
+    }
+
+    /// somebody else's device, which netbox's own filters take for the declared one: some match
+    /// a part of a text, `site` takes a slug and no id, and a custom field is no filter.
+    #[tokio::test]
+    async fn a_refused_create_adopts_the_object_with_its_key_and_no_other() {
+        let cases: [(&[&str], Listed); 3] = [
+            (&["name"], (1, 7, "d1-old", "c")),
+            (&["site", "name"], (1, 8, "d1", "c")),
+            (&["code"], (1, 7, "d1", "c-old")),
+        ];
+        for (key, other) in cases {
+            let create = [device_create(1, 7, "d1", key)];
+            let server = MockServer::start();
+            let (result, _) = write_refused(&server, key, &create, &[other]).await;
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "NetBox API error (status 400): asset_tag: this asset tag already exists.",
+                "{key:?}"
+            );
+            let server = MockServer::start();
+            let there = [other, (2, 7, "d1", "c")];
+            let (result, _) = write_refused(&server, key, &create, &there).await;
+            assert_eq!(result.unwrap(), [Some(BackendId::Int(2))], "{key:?}");
+        }
+    }
+
+    /// and so do a hundred updates that name no backend id.
+    #[tokio::test]
+    async fn a_hundred_refused_creates_cost_one_listing() {
+        let key = &["site", "name"];
+        let names: Vec<String> = (1..=100).map(|n| format!("d{n}")).collect();
+        let there: Vec<Listed> = (1..)
+            .zip(&names)
+            .map(|(n, name)| (n, 7, &**name, "c"))
+            .collect();
+        let creates = there
+            .iter()
+            .map(|(n, _, name, _)| device_create((*n).into(), 7, name, key));
+        let creates: Vec<Op> = creates.collect();
+        let updates = creates
+            .iter()
+            .map(|op| as_update(op.clone(), None))
+            .collect();
+        for ops in [creates, updates] {
+            let server = MockServer::start();
+            server.mock(|when, then| {
+                when.method(PATCH);
+                then.status(200).json_body(json!({}));
+            });
+            let (result, listings) = write_refused(&server, key, &ops, &there).await;
+            assert_eq!(result.unwrap().len(), 100);
+            assert_eq!(listings, 1);
+        }
+    }
+
+    /// site 8 is only bound after the devices were listed for the first one.
+    #[tokio::test]
+    async fn a_refused_create_finds_its_object_on_a_parent_adopted_since() {
+        let key = &["site", "name"];
+        let site = Op::Create {
+            uid: uid(8),
+            type_name: TypeName::new("dcim.site"),
+            desired: obj(
+                uid(8),
+                "dcim.site",
+                self::key("name", json!("s8")),
+                json!({ "name": "s8" }),
+            ),
+        };
+        let ops = [
+            device_create(1, 7, "d1", key),
+            site,
+            device_create(2, 8, "d2", key),
+        ];
+        let there = [(1, 7, "d1", "c"), (2, 8, "d2", "c")];
+        let (result, listings) = write_refused(&MockServer::start(), key, &ops, &there).await;
+        assert_eq!(
+            result.unwrap(),
+            [1, 8, 2].map(|id| Some(BackendId::Int(id)))
+        );
+        assert_eq!(listings, 2);
+    }
+
+    /// `op` as an update of the object it creates, by `backend_id`.
+    fn as_update(op: Op, backend_id: Option<u64>) -> Op {
+        let Op::Create {
+            uid,
+            type_name,
+            desired,
+        } = op
+        else {
+            unreachable!()
+        };
+        Op::Update {
+            uid,
+            type_name,
+            desired,
+            changes: vec![],
+            backend_id: backend_id.map(BackendId::Int),
+        }
+    }
+
+    /// an update may give an object another key.
+    #[tokio::test]
+    async fn after_an_update_the_objects_are_listed_again() {
+        let key = &["name"];
+        for updated in [1, 2] {
+            let server = MockServer::start();
+            server.mock(|when, then| {
+                when.method(PATCH);
+                then.status(200).json_body(json!([]));
+            });
+            let mut ops = vec![
+                device_create(1, 7, "d1", key),
+                device_create(2, 7, "d2", key),
+            ];
+            let updates = (3..).take(updated);
+            let updates =
+                updates.map(|n| as_update(device_create(n.into(), 7, "new", key), Some(n)));
+            ops.splice(1..1, updates);
+            let there = [(1, 7, "d1", "c"), (2, 7, "d2", "c")];
+            let (result, listings) = write_refused(&server, key, &ops, &there).await;
+            assert_eq!(result.unwrap().len(), 2 + updated);
+            assert_eq!(listings, 2, "{updated}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_op_without_a_backend_id_is_for_the_object_with_its_key() {
+        use httpmock::Method::DELETE;
+
+        let key = &["name"];
+        let update = as_update(device_create(1, 7, "d1", key), None);
+        let delete = Op::Delete {
+            uid: uid(1),
+            type_name: TypeName::new("dcim.device"),
+            key: self::key("name", json!("d1")),
+            backend_id: None,
+            refs: Default::default(),
+        };
+        for op in [update, delete] {
+            let server = MockServer::start();
+            let sent = server.mock(|when, then| {
+                when.path("/api/dcim/devices/2/").method(PATCH);
+                then.status(200).json_body(json!({}));
+            });
+            let deleted = server.mock(|when, then| {
+                when.method(DELETE).json_body(json!([{ "id": 2 }]));
+                then.status(204);
+            });
+            let there = [(1, 7, "d1-old", "c"), (2, 7, "d1", "c")];
+            let ops = [op];
+            let (result, _) = write_refused(&server, key, &ops, &there).await;
+            result.unwrap();
+            assert_eq!(sent.calls() + deleted.calls(), 1, "{ops:?}");
+
+            let (result, _) = write_refused(&MockServer::start(), key, &ops, &there[..1]).await;
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(
+                err.ends_with(r#"dcim.device not found for key {"name":"d1"}"#),
+                "{err}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2060,12 +2314,11 @@ mod tests {
         let requests = [
             single(POST, "", site(1), 201, json!({ "id": 11 })),
             single(POST, "", site(2), 409, json!("already exists")),
-            server.mock(|when, then| {
-                when.method(GET)
-                    .path("/api/dcim/sites/")
-                    .query_param("name", "s2");
-                then.status(200).json_body(page(json!([{ "id": 12 }])));
-            }),
+            mock_list(
+                &server,
+                "/api/dcim/sites/",
+                json!([{ "id": 12, "name": "s2" }]),
+            ),
             single(PATCH, "11/", site(1), 200, json!({ "id": 11 })),
             single(PATCH, "12/", site(2), 200, json!({ "id": 12 })),
             single(DELETE, "", json!([{ "id": 3 }]), 200, json!(null)),

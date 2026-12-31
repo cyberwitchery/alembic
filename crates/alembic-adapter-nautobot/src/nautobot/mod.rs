@@ -1033,8 +1033,8 @@ mod tests {
     #[tokio::test]
     async fn create_conflict_surfaces_lookup_failure() {
         // a create conflict whose recovery lookup itself fails (here the list
-        // returns 500) must surface the lookup failure, not mask it as the
-        // conflict, so the operator chases the real blocker.
+        // returns 500) must surface both: the lookup failure is the real blocker,
+        // and the conflict is why there was a lookup.
         let server = MockServer::start();
         let dir = tempdir().unwrap();
         mock_content_types(&server);
@@ -1072,8 +1072,8 @@ mod tests {
             "expected the lookup (list) failure to surface, got: {chain}"
         );
         assert!(
-            !chain.contains("already exists"),
-            "the conflict must not mask the lookup failure, got: {chain}"
+            chain.contains("already exists"),
+            "the lookup failure must not mask the conflict, got: {chain}"
         );
         assert!(
             !chain.contains("did not say"),
@@ -1172,10 +1172,14 @@ mod tests {
             .unwrap_err();
         let chain = format!("{err:#}");
         assert!(
-            chain.contains("2 backend objects match the dcim.site key"),
+            chain.contains("2 dcim.site objects share the key"),
             "{chain}"
         );
-        assert!(chain.contains("cannot pick one"), "{chain}");
+        for id in [1, 2] {
+            let id = format!("11111111-0000-0000-0000-00000000000{id}");
+            assert!(chain.contains(&id), "{chain}");
+        }
+        assert!(chain.contains("already exists"), "{chain}");
     }
 
     #[tokio::test]
@@ -1294,11 +1298,11 @@ mod tests {
         mock_empty_custom_fields(&server);
         let site_id = "33333333-3333-3333-3333-333333333333";
         let lookup = server.mock(|when, then| {
-            when.method(GET)
-                .path("/api/dcim/sites/")
-                .query_param("name", "FRA1");
-            then.status(200)
-                .json_body(page(json!([{ "id": site_id, "name": "FRA1" }])));
+            when.method(GET).path("/api/dcim/sites/");
+            then.status(200).json_body(page(json!([
+                { "id": "44444444-4444-4444-4444-444444444444", "name": "FRA10" },
+                { "id": site_id, "name": "FRA1" }
+            ])));
         });
         let delete = server.mock(|when, then| {
             when.method(DELETE)
@@ -1325,6 +1329,63 @@ mod tests {
         delete.assert_calls(1);
     }
 
+    /// both creates meet a site with their key. the sites are listed once for the two, and again
+    /// after an update, which may give a site another key unless it was found by its key.
+    #[tokio::test]
+    async fn refused_creates_share_a_listing_until_an_update() {
+        let site = |n: u128| {
+            let name = format!("FRA{n}");
+            Object::new(
+                uid(n),
+                TypeName::new("dcim.site"),
+                key("name", json!(name)),
+                attrs(json!({ "name": name })),
+            )
+            .unwrap()
+        };
+        for (updated, by_id, listings) in [(0, true, 1), (1, true, 2), (2, true, 2), (1, false, 1)]
+        {
+            let server = MockServer::start();
+            let dir = tempdir().unwrap();
+            mock_content_types(&server);
+            mock_empty_custom_fields(&server);
+            server.mock(|when, then| {
+                when.method(POST);
+                then.status(409).json_body(json!("already exists"));
+            });
+            server.mock(|when, then| {
+                when.method(PATCH);
+                then.status(200)
+                    .json_body(json!([{ "id": uid(23) }, { "id": uid(24) }]));
+            });
+            let there = [1, 2, 3].map(|n| json!({ "id": uid(20 + n), "name": format!("FRA{n}") }));
+            let listed = server.mock(|when, then| {
+                when.method(GET).path("/api/dcim/sites/");
+                then.status(200).json_body(page(json!(there)));
+            });
+            let mut ops = Vec::from([1, 2].map(|n| Op::Create {
+                uid: uid(n),
+                type_name: TypeName::new("dcim.site"),
+                desired: site(n),
+            }));
+            let updates = (3..).take(updated).map(|n| Op::Update {
+                uid: uid(n),
+                type_name: TypeName::new("dcim.site"),
+                desired: site(n),
+                changes: vec![],
+                backend_id: by_id.then(|| BackendId::String(uid(20 + n).to_string())),
+            });
+            ops.splice(1..1, updates);
+
+            let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
+            let result = adapter
+                .write(&site_schema(), &ops, &state(dir.path()))
+                .await;
+            assert_eq!(result.unwrap().applied.len(), 2 + updated);
+            listed.assert_calls(listings);
+        }
+    }
+
     /// an update after the create of the same object, and the delete of a site state
     /// holds: only the map knows their ids.
     #[tokio::test]
@@ -1343,7 +1404,7 @@ mod tests {
                     then.status(status).json_body(answer);
                 })
             };
-            let site = json!({ "id": site_id, "detail": "already exists" });
+            let site = json!({ "id": site_id, "name": "FRA1", "detail": "already exists" });
             request(POST, "", status, site.clone());
             let lookup = request(GET, "", 200, page(json!([site])));
             let patch = request(PATCH, &format!("{site_id}/"), 200, site);

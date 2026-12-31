@@ -83,24 +83,8 @@ where
     }
 }
 
-pub fn query_filters_from_key(
-    type_schema: &TypeSchema,
-    key: &Key,
-    resolved: &ResolvedIds,
-) -> Result<Vec<(String, String)>> {
-    let mut filters = Vec::new();
-    for (field, value) in key.iter() {
-        let field_schema = type_schema
-            .key
-            .get(field)
-            .ok_or_else(|| anyhow!("missing schema for key field {field}"))?;
-        add_query_filters(&mut filters, field, &field_schema.r#type, value, resolved)?;
-    }
-    Ok(filters)
-}
-
-/// resolve a ref value (a uuid string) to its backend id under `target`, shared
-/// by `resolve_ref_value` and `resolve_query_ref`; a missing mapping yields `MissingRef`.
+/// resolve a ref value (a uuid string) to its backend id under `target`; a missing
+/// mapping yields `MissingRef`.
 fn resolve_ref_id<'a>(
     target: &str,
     value: &Value,
@@ -187,73 +171,6 @@ where
         );
     }
     Ok(Value::Object(out))
-}
-
-fn add_query_filters(
-    filters: &mut Vec<(String, String)>,
-    field: &str,
-    field_type: &FieldType,
-    value: &Value,
-    resolved: &ResolvedIds,
-) -> Result<()> {
-    match field_type {
-        FieldType::Ref { target } => {
-            let id = resolve_query_ref(target, value, resolved)?;
-            filters.push((field.to_string(), id));
-            Ok(())
-        }
-        FieldType::ListRef { target } => {
-            let Value::Array(items) = value else {
-                return Err(anyhow!("key field {field} must be an array"));
-            };
-            for item in items {
-                let id = resolve_query_ref(target, item, resolved)?;
-                filters.push((field.to_string(), id));
-            }
-            Ok(())
-        }
-        // every non-ref field is filtered as a scalar. unlike the sibling
-        // walkers, List/Map are NOT recursed into here: this path only handles
-        // key fields, and validation forbids composite (list/map) key types, so
-        // those variants are unreachable. they are listed explicitly with the
-        // scalars so a new FieldType variant forces a compile error here too.
-        FieldType::String
-        | FieldType::Text
-        | FieldType::Int
-        | FieldType::Float
-        | FieldType::Bool
-        | FieldType::Uuid
-        | FieldType::Date
-        | FieldType::Datetime
-        | FieldType::Time
-        | FieldType::Json
-        | FieldType::IpAddress
-        | FieldType::Cidr
-        | FieldType::Prefix
-        | FieldType::Mac
-        | FieldType::Slug
-        | FieldType::Enum { .. }
-        | FieldType::List { .. }
-        | FieldType::Map { .. } => {
-            let scalar = value_to_query_value(value)?;
-            filters.push((field.to_string(), scalar));
-            Ok(())
-        }
-    }
-}
-
-fn resolve_query_ref(target: &str, value: &Value, resolved: &ResolvedIds) -> Result<String> {
-    Ok(resolve_ref_id(target, value, resolved)?.to_string())
-}
-
-fn value_to_query_value(value: &Value) -> Result<String> {
-    match value {
-        Value::String(raw) => Ok(raw.clone()),
-        Value::Number(num) => Ok(num.to_string()),
-        Value::Bool(value) => Ok(value.to_string()),
-        Value::Null => Err(anyhow!("key value is null")),
-        Value::Array(_) | Value::Object(_) => Err(anyhow!("key value must be scalar")),
-    }
 }
 
 /// the backend ids an apply writes refs with, per type and uid. state binds a
@@ -951,89 +868,6 @@ mod tests {
                 "{field_type:?}: {err:#}"
             );
         }
-    }
-
-    // --- query_filters_from_key ---
-
-    #[test]
-    fn query_filters_follow_the_key_field_type() {
-        let filter = |field: &str, value: &str| (field.to_string(), value.to_string());
-        let resolved = ids(&[
-            ("extras.tag", 1, 100),
-            ("extras.tag", 2, 200),
-            ("dcim.site", 10, 77),
-        ]);
-        let uid = |n| Uuid::from_u128(n).to_string();
-        type Filters = Result<Vec<(String, String)>, &'static str>;
-        let cases: Vec<(&str, FieldType, Value, Filters)> = vec![
-            (
-                "slug",
-                FieldType::Slug,
-                json!("fra1"),
-                Ok(vec![filter("slug", "fra1")]),
-            ),
-            (
-                "id",
-                FieldType::Int,
-                json!(42),
-                Ok(vec![filter("id", "42")]),
-            ),
-            (
-                "active",
-                FieldType::Bool,
-                json!(true),
-                Ok(vec![filter("active", "true")]),
-            ),
-            (
-                "site",
-                ref_type("dcim.site"),
-                json!(uid(10)),
-                Ok(vec![filter("site", "77")]),
-            ),
-            (
-                "tags",
-                list_ref_type("extras.tag"),
-                json!([uid(1), uid(2)]),
-                Ok(vec![filter("tags", "100"), filter("tags", "200")]),
-            ),
-            (
-                "slug",
-                FieldType::Slug,
-                Value::Null,
-                Err("key value is null"),
-            ),
-            (
-                "tags",
-                list_ref_type("t"),
-                json!("not-array"),
-                Err("key field tags must be an array"),
-            ),
-        ];
-        for (field, field_type, value, expected) in cases {
-            let schema = TypeSchema {
-                key: BTreeMap::from([(field.to_string(), field_schema(field_type))]),
-                fields: BTreeMap::new(),
-            };
-            let key = Key::from(BTreeMap::from([(field.to_string(), value.clone())]));
-            match expected {
-                Ok(filters) => assert_eq!(
-                    query_filters_from_key(&schema, &key, &resolved).unwrap(),
-                    filters,
-                    "{field} {value}"
-                ),
-                Err(message) => {
-                    let err = query_filters_from_key(&schema, &key, &resolved).unwrap_err();
-                    assert!(err.to_string().contains(message), "{field}: {err:#}");
-                }
-            }
-        }
-        // a key field the schema does not declare.
-        let key = Key::from(BTreeMap::from([("nonexistent".to_string(), json!("x"))]));
-        let err = query_filters_from_key(&simple_type_schema(), &key, &resolved).unwrap_err();
-        assert!(
-            err.to_string().contains("missing schema for key field"),
-            "{err:#}"
-        );
     }
 
     // --- state projection helpers ---

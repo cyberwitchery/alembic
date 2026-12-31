@@ -11,6 +11,7 @@ mod drift;
 mod extract;
 mod inflect;
 mod input_error;
+mod key_lookup;
 mod loader;
 mod pipeline;
 mod plan_view;
@@ -38,8 +39,8 @@ mod tests;
 
 pub use adapter_ops::{
     build_key_from_schema, build_request_body, describe_missing_refs, normalize_attrs_refs,
-    query_filters_from_key, resolve_nested_ref_uid, resolve_ref_keyed_identity,
-    resolve_value_for_type, resolved_ids_identity, state_mappings_from_state, RawNode, ResolvedIds,
+    resolve_nested_ref_uid, resolve_ref_keyed_identity, resolve_value_for_type,
+    resolved_ids_identity, state_mappings_from_state, RawNode, ResolvedIds,
 };
 pub use alembic_adapter_sdk::journal::Journal;
 pub use apply_retry::{apply_journaled, ApplyDriver, UnresolvedReferences};
@@ -49,6 +50,7 @@ pub use drift::{ChangedEntry, DriftConsequence, DriftEntry, DriftReport};
 pub use extract::{import_inventory, ImportReport};
 pub use inflect::{pluralize, slugify};
 pub use input_error::InputError;
+pub use key_lookup::KeyLookup;
 pub use loader::{load_inventory, load_inventory_unvalidated};
 pub use pipeline::{
     guard_drift_report, guard_observation, guard_schema_provisioning, guard_unprovisioned_schema,
