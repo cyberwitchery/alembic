@@ -1,1 +1,1 @@
-- netbox: a bulk create that gets no usable answer (a timeout, a `504` from a proxy) no longer creates its objects twice: apply adopts them by key if they are there, and otherwise stops
+- netbox, nautobot: a create that gets no usable answer (a timeout, a `504` from a proxy) no longer makes its object twice: apply adopts it by key if it is there, and otherwise stops. under a `--no-adopt` plan it stops either way, and exits `1`, since applying that plan again could make the object twice

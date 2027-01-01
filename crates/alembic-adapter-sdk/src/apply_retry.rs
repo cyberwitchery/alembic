@@ -30,6 +30,15 @@ pub enum RetryApplyError {
         #[source]
         source: Box<dyn StdError + Send + Sync>,
     },
+    /// an op may have been applied without an answer, and the plan does not adopt by key, so
+    /// running it again could make an object twice; the op's own error is the source.
+    #[error("{}", stopped_for_good(progress.as_ref()))]
+    Unrepeatable {
+        /// ops applied, ops planned and where the journal is, once an op was applied.
+        progress: Option<(usize, usize, String)>,
+        #[source]
+        source: Box<dyn StdError + Send + Sync>,
+    },
     #[error(transparent)]
     Journal(#[from] JournalError),
     #[error(
@@ -74,11 +83,16 @@ pub trait RetryApplyDriver: Send {
         }
         Ok(applied)
     }
-    /// whether `err`, which `apply_non_delete_batch` failed with, leaves open if the ops
-    /// were applied: the request went out and no usable answer came back. the loop then
-    /// stops, since a create sent again could be made twice. no by default.
+    /// whether `err`, which an op or a batch failed with, leaves open if it was applied: the
+    /// request went out and no usable answer came back. the loop then stops, since a create
+    /// sent again could be made twice. no by default.
     fn outcome_unknown(&self, _err: &Self::Error) -> bool {
         false
+    }
+    /// whether a re-run of the plan finds an object by its key and adopts it. if not, the loop
+    /// fails with `Unrepeatable` where the outcome is unknown. yes by default.
+    fn adopts_by_key(&self) -> bool {
+        true
     }
     /// handed the ops an earlier run applied, before this run's first op, so the
     /// driver can resolve references into objects it is not going to create again.
@@ -138,7 +152,7 @@ pub async fn apply_non_delete_with_retries<'a, D: RetryApplyDriver>(
                         continue;
                     }
                     Err(err) if driver.outcome_unknown(&err) => {
-                        return Err(stopped(journal.as_deref(), err));
+                        return Err(stopped(driver, journal.as_deref(), err));
                     }
                     // nothing in the batch was applied: each op goes on its own, which names
                     // the one that failed and lets a missing ref wait for the next pass
@@ -152,7 +166,7 @@ pub async fn apply_non_delete_with_retries<'a, D: RetryApplyDriver>(
                         applied.push(applied_op);
                     }
                     Err(err) if driver.is_retryable(&err) => pending.push(op),
-                    Err(err) => return Err(stopped(journal.as_deref(), err)),
+                    Err(err) => return Err(stopped(driver, journal.as_deref(), err)),
                 }
             }
         }
@@ -183,12 +197,14 @@ pub async fn apply_non_delete_with_retries<'a, D: RetryApplyDriver>(
 }
 
 /// what the loop fails with when `err` stops it: `err` itself, or `Interrupted` around it
-/// once the journal holds something to resume from.
-fn stopped<E>(journal: Option<&Journal>, err: E) -> E
-where
-    E: From<RetryApplyError> + Into<Box<dyn StdError + Send + Sync>>,
-{
-    match journal.and_then(resumable) {
+/// once the journal holds something to resume from. `Unrepeatable` if a re-run is no way on.
+fn stopped<D: RetryApplyDriver>(driver: &D, journal: Option<&Journal>, err: D::Error) -> D::Error {
+    let progress = journal.and_then(resumable);
+    if driver.outcome_unknown(&err) && !driver.adopts_by_key() {
+        let source = err.into();
+        return RetryApplyError::Unrepeatable { progress, source }.into();
+    }
+    match progress {
         Some((applied, total, journal)) => RetryApplyError::Interrupted {
             applied,
             total,
@@ -330,6 +346,16 @@ fn stopped_after(applied: usize, total: usize, journal: &str) -> String {
     format!(
         "apply stopped after {applied} of {total} create/update operations; the journal at {journal} records what was applied, and re-running the same plan resumes from there"
     )
+}
+
+fn stopped_for_good(progress: Option<&(usize, usize, String)>) -> String {
+    let twice = "running the same plan again could create objects twice";
+    match progress {
+        Some((applied, total, journal)) => format!(
+            "apply stopped after {applied} of {total} create/update operations, and {twice}; the journal at {journal} records what was applied"
+        ),
+        None => format!("apply stopped, and {twice}"),
+    }
 }
 
 /// the journal, handed back to the caller so it outlives the whole apply. deletes are
@@ -956,8 +982,9 @@ mod tests {
         refuse_batches: bool,
         // a batch answers for one op fewer than it was given
         short_batches: bool,
-        // the batch holding this op gets no answer
+        // the batch holding this op gets no answer, nor does the op on its own
         unanswered: Option<u128>,
+        adopts_by_key: bool,
         calls: Vec<String>,
     }
 
@@ -978,6 +1005,9 @@ mod tests {
 
         async fn apply_non_delete(&mut self, op: &Op) -> Result<AppliedOp> {
             self.calls.push(format!("op:{}", op.uid().as_u128()));
+            if Some(op.uid().as_u128()) == self.unanswered {
+                return Err(anyhow!("no answer"));
+            }
             Ok(Self::applied(op))
         }
 
@@ -1012,6 +1042,10 @@ mod tests {
             err.to_string() == "no answer"
         }
 
+        fn adopts_by_key(&self) -> bool {
+            self.adopts_by_key
+        }
+
         fn resume(&mut self, resumed: &[AppliedOp]) {
             self.calls.extend(
                 resumed
@@ -1040,6 +1074,7 @@ mod tests {
             refuse_batches: false,
             short_batches: false,
             unanswered: None,
+            adopts_by_key: true,
             calls: vec![],
         };
 
@@ -1072,6 +1107,7 @@ mod tests {
             refuse_batches: false,
             short_batches: false,
             unanswered: None,
+            adopts_by_key: true,
             calls: vec![],
         };
 
@@ -1090,6 +1126,7 @@ mod tests {
             refuse_batches: true,
             short_batches: false,
             unanswered: None,
+            adopts_by_key: true,
             calls: vec![],
         };
 
@@ -1113,6 +1150,7 @@ mod tests {
             refuse_batches: false,
             short_batches: false,
             unanswered: Some(3),
+            adopts_by_key: true,
             calls: vec![],
         };
 
@@ -1132,6 +1170,48 @@ mod tests {
         assert!(format!("{err:#}").contains("no answer"), "{err:#}");
     }
 
+    /// in a batch or alone, as the first op or after others.
+    #[tokio::test]
+    async fn without_adoption_an_unanswered_op_promises_no_resume() {
+        let ops: Vec<Op> = (1..=3).map(|uid| create_of(uid, "a")).collect();
+        for (size, unanswered, done) in [(2, 1, 0), (1, 1, 0), (2, 3, 2), (1, 2, 1)] {
+            let dir = tempdir().unwrap();
+            let path = Journal::stable_file_name(dir.path(), "twins", &ops);
+            let mut journal = Journal::load_or_create_with_file(dir.path(), "twins", &ops)
+                .await
+                .unwrap();
+            let mut driver = BatchDriver {
+                size,
+                refuse_batches: false,
+                short_batches: false,
+                unanswered: Some(unanswered),
+                adopts_by_key: false,
+                calls: vec![],
+            };
+
+            let err = apply_non_delete_with_retries(&ops, Some(&mut journal), &mut driver)
+                .await
+                .unwrap_err();
+
+            let expected = match done {
+                0 => "apply stopped, and running the same plan again could create objects twice: \
+                      no answer"
+                    .to_string(),
+                done => format!(
+                    "apply stopped after {done} of 3 create/update operations, and running the \
+                     same plan again could create objects twice; the journal at {} records what \
+                     was applied: no answer",
+                    path.display()
+                ),
+            };
+            assert_eq!(format!("{err:#}"), expected);
+            assert!(matches!(
+                err.downcast_ref::<RetryApplyError>(),
+                Some(RetryApplyError::Unrepeatable { .. })
+            ));
+        }
+    }
+
     #[tokio::test]
     async fn a_batch_answering_for_fewer_ops_applies_each_of_its_ops_on_its_own() {
         let ops = vec![create_of(1, "a"), create_of(2, "a")];
@@ -1140,6 +1220,7 @@ mod tests {
             refuse_batches: false,
             short_batches: true,
             unanswered: None,
+            adopts_by_key: true,
             calls: vec![],
         };
 
@@ -1173,6 +1254,7 @@ mod tests {
             refuse_batches: false,
             short_batches: false,
             unanswered: None,
+            adopts_by_key: true,
             calls: vec![],
         };
 

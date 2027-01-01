@@ -5,9 +5,13 @@ use alembic_adapter_netbox_common::custom_fields::{
     declared_choices, declared_refs, refuse_dropped_refs, CustomFieldBackend, CustomFieldPlanner,
     NativeFields, NewCustomField, PlannedFieldUpdate,
 };
-use alembic_adapter_netbox_common::{applied_op, is_conflict, known_id, listed_object};
+use alembic_adapter_netbox_common::{
+    applied_op, is_conflict, known_id, listed_object, Sent, Unanswered,
+};
 use alembic_adapter_sdk::apply_retry::{is_missing_ref_error, RetryApplyDriver};
-use alembic_adapter_sdk::{AppliedOp, ApplyReport, BackendId, Op, ProvisionReport, StateMappings};
+use alembic_adapter_sdk::{
+    AppliedOp, ApplyReport, BackendId, Op, ProvisionReport, StateData, StateMappings,
+};
 use alembic_core::{
     key_string, FieldSchema, FieldType, JsonMap, Key, Schema, TypeName, TypeSchema, Uid,
 };
@@ -15,7 +19,7 @@ use alembic_engine::{
     apply_journaled, build_key_from_schema, describe_missing_refs, query_filters_from_key,
     resolve_nested_ref_uid, resolve_ref_keyed_identity, resolved_ids_identity,
     state_mappings_from_state, Adapter, ApplyDriver, Emitter, ObservedState, Observer, RawNode,
-    ResolvedIds,
+    ResolvedIds, StateStore,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -212,9 +216,35 @@ impl Emitter for NautobotAdapter {
             registry: &'a ObjectTypeRegistry,
             schema: &'a Schema,
             custom_fields_by_type: &'a BTreeMap<String, BTreeSet<String>>,
+            // whether the plan adopts by key
+            adopt_by_key: bool,
         }
 
         impl Driver<'_> {
+            /// `create` got no usable answer, only `answer`: adopts its object if it is there.
+            async fn look_for(&mut self, create: &Op, answer: anyhow::Error) -> Result<AppliedOp> {
+                let found = self
+                    .adapter
+                    .find_created(create, self.schema, &self.resolved)
+                    .await;
+                let unanswered = Unanswered {
+                    host: "nautobot",
+                    creates: 1,
+                    type_name: create.type_name().clone(),
+                    adopt_by_key: self.adopt_by_key,
+                    // nautobot is through with a request it answers with a 500
+                    under_way: !is_internal_error(&answer),
+                };
+                let ids = unanswered.settle(answer, found)?;
+                let id = ids.into_iter().next().context("the create is not there")?;
+                self.resolved
+                    .insert(create.type_name().as_str(), create.uid(), id.clone());
+                Ok(AppliedOp {
+                    adopted: true,
+                    ..applied_op(create, Some(id))
+                })
+            }
+
             fn resource(&self, type_name: &TypeName) -> Result<Resource<Value>> {
                 let info = self
                     .registry
@@ -268,22 +298,25 @@ impl Emitter for NautobotAdapter {
 
             async fn apply_non_delete(&mut self, op: &Op) -> Result<AppliedOp> {
                 match op {
-                    Op::Create { .. } => self
-                        .adapter
-                        .apply_create(
-                            op,
-                            &mut self.resolved,
-                            self.registry,
-                            self.schema,
-                            self.custom_fields_by_type,
-                        )
-                        .await
-                        .map(|(backend_id, adopted)| AppliedOp {
-                            uid: op.uid(),
-                            type_name: op.type_name().clone(),
-                            backend_id: Some(BackendId::String(backend_id)),
-                            adopted,
-                        }),
+                    Op::Create { .. } => {
+                        let sent = self
+                            .adapter
+                            .apply_create(
+                                op,
+                                &mut self.resolved,
+                                self.registry,
+                                self.schema,
+                                self.custom_fields_by_type,
+                            )
+                            .await?;
+                        match sent {
+                            Sent::Made((backend_id, adopted)) => Ok(AppliedOp {
+                                adopted,
+                                ..applied_op(op, Some(BackendId::String(backend_id)))
+                            }),
+                            Sent::Unanswered(answer) => self.look_for(op, answer).await,
+                        }
+                    }
                     Op::Update { .. } => self
                         .adapter
                         .apply_update(
@@ -310,6 +343,10 @@ impl Emitter for NautobotAdapter {
 
             fn batch_size(&self) -> usize {
                 BULK_UPDATE_SIZE
+            }
+
+            fn outcome_unknown(&self, err: &anyhow::Error) -> bool {
+                err.is::<Unanswered>()
             }
 
             async fn apply_non_delete_batch(&mut self, ops: &[Op]) -> Result<Vec<AppliedOp>> {
@@ -416,6 +453,7 @@ impl Emitter for NautobotAdapter {
             registry: &registry,
             schema,
             custom_fields_by_type: &custom_fields_by_type,
+            adopt_by_key: state.adopt_by_key(),
         };
         let mut report = apply_journaled(state, "nautobot", ops, &mut driver).await?;
         report.provision.created_tags = created_tags;
@@ -561,7 +599,7 @@ impl NautobotAdapter {
         registry: &ObjectTypeRegistry,
         schema: &Schema,
         custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
-    ) -> Result<(String, bool)> {
+    ) -> Result<Sent<(String, bool)>> {
         let (uid, type_name, desired) = match op {
             Op::Create {
                 uid,
@@ -581,23 +619,50 @@ impl NautobotAdapter {
                     .await?
                 {
                     resolved.insert(type_name.as_str(), uid, BackendId::String(existing.clone()));
-                    return Ok((existing, true));
+                    return Ok(Sent::Made((existing, true)));
                 }
                 return Err(err.into());
             }
-            Err(err) => return Err(err.into()),
+            Err(err) if is_refused(&err) => return Err(err.into()),
+            Err(err) => return Ok(Sent::Unanswered(err.into())),
         };
-        let backend_id = response
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("create {} returned no id", type_name))?
-            .to_string();
+        let Some(backend_id) = response.get("id").and_then(Value::as_str) else {
+            let answer = anyhow!("create {} returned no id", type_name);
+            return Ok(Sent::Unanswered(answer));
+        };
+        let backend_id = backend_id.to_string();
         resolved.insert(
             type_name.as_str(),
             uid,
             BackendId::String(backend_id.clone()),
         );
-        Ok((backend_id, false))
+        Ok(Sent::Made((backend_id, false)))
+    }
+
+    /// the object of an unanswered create, if it is there. reads the whole type and matches it
+    /// by key as a plan does, since nautobot refuses a filter it does not know.
+    async fn find_created(
+        &self,
+        create: &Op,
+        schema: &Schema,
+        resolved: &ResolvedIds,
+    ) -> Result<Vec<BackendId>> {
+        let Op::Create {
+            type_name, desired, ..
+        } = create
+        else {
+            return Err(anyhow!("expected create operation"));
+        };
+        let mappings = resolved.mappings();
+        let bindings = StateStore::new(None, StateData { mappings });
+        let observed = self
+            .read(schema, std::slice::from_ref(type_name), &bindings)
+            .await?;
+        let object = observed.unique_by_key(type_name, &key_string(&desired.key))?;
+        Ok(object
+            .and_then(|object| object.backend_id.clone())
+            .into_iter()
+            .collect())
     }
 
     async fn apply_update(
@@ -1134,6 +1199,28 @@ async fn check_declared_refs(
 
 fn is_404_error(err: &nautobot::Error) -> bool {
     matches!(err, nautobot::Error::ApiError { status: 404, .. })
+}
+
+/// whether `err` says that nautobot wrote nothing: it refused the request or never got it.
+fn is_refused(err: &nautobot::Error) -> bool {
+    match err {
+        nautobot::Error::Http(err) => err.is_connect() || err.is_builder(),
+        nautobot::Error::ApiError { status, .. } => *status < 500,
+        nautobot::Error::Json(_) => false,
+        nautobot::Error::InvalidUrl(_)
+        | nautobot::Error::Query(_)
+        | nautobot::Error::Config(_)
+        | nautobot::Error::Auth(_)
+        | nautobot::Error::NotFound(_)
+        | nautobot::Error::Pagination(_) => true,
+    }
+}
+
+fn is_internal_error(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<nautobot::Error>(),
+        Some(nautobot::Error::ApiError { status: 500, .. })
+    )
 }
 
 fn is_conflict_error(err: &nautobot::Error) -> bool {

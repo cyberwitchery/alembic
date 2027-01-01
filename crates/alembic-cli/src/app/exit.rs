@@ -18,12 +18,15 @@ pub(crate) const UNAVAILABLE: u8 = 69;
 /// plan resumes.
 pub(crate) const RESUMABLE: u8 = 75;
 
-/// the code for a failed run. an interrupted apply wins over its cause: whatever
-/// stopped it, resuming is what the caller should offer. `downcast_ref` rather
-/// than a walk of `chain()`, which yields context layers as opaque wrappers.
+/// the code for a failed run. an apply that stopped wins over its cause: whatever
+/// stopped it, resuming is what the caller should offer, or must not do.
+/// `downcast_ref` rather than a walk of `chain()`, which yields context layers as
+/// opaque wrappers.
 pub(crate) fn code_for(err: &anyhow::Error) -> u8 {
-    if let Some(RetryApplyError::Interrupted { .. }) = err.downcast_ref::<RetryApplyError>() {
-        return RESUMABLE;
+    match err.downcast_ref::<RetryApplyError>() {
+        Some(RetryApplyError::Interrupted { .. }) => return RESUMABLE,
+        Some(RetryApplyError::Unrepeatable { .. }) => return 1,
+        _ => {}
     }
     if alembic_adapter_registry::backend_unavailable(err) {
         return UNAVAILABLE;

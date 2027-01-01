@@ -829,6 +829,10 @@ mod tests {
             !chain.contains("already exists"),
             "the conflict must not mask the lookup failure, got: {chain}"
         );
+        assert!(
+            !chain.contains("did not say"),
+            "the create was refused, so nothing was made, got: {chain}"
+        );
     }
 
     /// a site create that conflicts (409) with a same-key site, written with key
@@ -1663,13 +1667,8 @@ mod tests {
         ];
         for (status, there) in there {
             let (result, singles) = write_unanswered_creates(status, there, true).await;
-            let err = result.unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                "netbox did not say whether it created 2 dcim.site object(s), so they may exist; \
-                 wait until it is through with the request, then run the same apply again, \
-                 without --no-stale-check"
-            );
+            let err = result.unwrap_err().to_string();
+            assert!(err.starts_with("netbox did not say"), "{err}");
             assert_eq!(singles, 0, "{status} {there:?}");
         }
     }
@@ -1827,22 +1826,90 @@ mod tests {
     async fn a_no_adopt_plan_stops_at_creates_netbox_made_without_answering() {
         let (result, singles) =
             write_unanswered_creates(504, &[(11, "s1"), (12, "s2")], false).await;
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("(backend id 11)"), "{err}");
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.starts_with(NOT_AGAIN), "{err}");
+        assert!(
+            err.contains("under these keys now, such as backend id 11"),
+            "{err}"
+        );
         assert_eq!(singles, 0);
     }
 
     #[tokio::test]
     async fn a_no_adopt_plan_is_not_to_be_applied_again_unseen() {
         let (result, singles) = write_unanswered_creates(504, &[], false).await;
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "netbox did not say whether it created 2 dcim.site object(s), so they may exist; \
-             wait until it is through with the request, then look for them there: the plan was \
-             made with --no-adopt, so the same apply would create them again. if they exist, \
-             plan again without --no-adopt"
-        );
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.starts_with(NOT_AGAIN), "{err}");
         assert_eq!(singles, 0);
+    }
+
+    /// what a `--no-adopt` plan fails with once a create may have been made.
+    const NOT_AGAIN: &str = "apply stopped, and running the same plan again could create objects \
+                             twice: netbox did not say whether it created";
+
+    /// applies the create of site 1, which goes out alone. netbox answers it with `status` and
+    /// then lists the sites in `there`, by id and name.
+    async fn write_unanswered_create(
+        status: u16,
+        there: &[(u64, &str)],
+        adopt_by_key: bool,
+    ) -> anyhow::Result<alembic_adapter_sdk::ApplyReport> {
+        let server = MockServer::start();
+        let mut state = StateStore::new(None, StateData::default());
+        state.set_adopt_by_key(adopt_by_key);
+        mock_site_type(&server);
+        let post = server.mock(|when, then| {
+            when.method(POST).path("/api/dcim/sites/");
+            then.status(status).json_body(json!({ "detail": "no" }));
+        });
+        let sites = there
+            .iter()
+            .map(|(id, name)| json!({ "id": id, "name": name, "slug": name }))
+            .collect::<serde_json::Value>();
+        mock_list(&server, "/api/dcim/sites/", sites);
+        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
+        let result = adapter
+            .write(&site_name_schema(), &[site_create(1)], &state)
+            .await;
+        post.assert_calls(1);
+        result
+    }
+
+    #[tokio::test]
+    async fn a_create_sent_alone_that_netbox_made_without_answering_is_adopted() {
+        for status in [500, 504] {
+            let there = &[(10, "s10"), (11, "s1")];
+            let report = write_unanswered_create(status, there, true).await.unwrap();
+            let [site] = report.applied.as_slice() else {
+                panic!("{report:?}");
+            };
+            assert_eq!(site.backend_id, Some(BackendId::Int(11)), "{status}");
+            assert!(site.adopted, "{status}");
+        }
+    }
+
+    /// after a `500` a site that is not there was not made, so netbox's reason is the error.
+    #[tokio::test]
+    async fn a_create_sent_alone_that_may_have_been_made_stops_the_apply() {
+        let there: &[(u64, &str)] = &[(11, "s1")];
+        for (status, there, adopt_by_key, says) in [
+            (
+                504,
+                &[][..],
+                true,
+                "netbox did not say whether it created 1",
+            ),
+            (504, &[], false, NOT_AGAIN),
+            (504, there, false, NOT_AGAIN),
+            (500, there, false, NOT_AGAIN),
+            (500, &[], true, "NetBox API error (status 500)"),
+            (500, &[], false, "NetBox API error (status 500)"),
+            (400, there, false, "NetBox API error (status 400)"),
+        ] {
+            let result = write_unanswered_create(status, there, adopt_by_key).await;
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(err.starts_with(says), "{status} {there:?}: {err}");
+        }
     }
 
     /// others may hold a key of such a plan, even twice, so one site missing says that netbox

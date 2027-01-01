@@ -23,7 +23,8 @@ ci against the same image. use that pin when reporting a compatibility issue.
   of up to 10. a batch nautobot refuses, or updates only in part because an object is gone, is
   sent again one object at a time.
 - creates go one at a time: nautobot does not check the objects of a bulk create against each
-  other, so it would save two that conflict.
+  other, so it would save two that conflict. one without a usable answer is not sent again, as on
+  netbox (`docs/netbox.md`).
 
 ## credentials
 

@@ -201,8 +201,9 @@ impl<D: ApplyDriver> RetryApplyDriver for AdoptionGate<'_, D> {
             .filter(|op| self.found(op).is_none())
             .cloned()
             .collect();
-        // no writer's batch adopts: a conflict fails the whole batch, and each op then
-        // goes on its own through `apply_non_delete`, where it is admitted or refused.
+        // a writer's batch adopts only what it may have made itself, and only under a plan
+        // that adopts by key. a conflict fails the whole batch, and each op then goes on its
+        // own through `apply_non_delete`, where it is admitted or refused.
         let sent = match missing.as_slice() {
             [] => Vec::new(),
             missing => self.driver.apply_non_delete_batch(missing).await?,
@@ -218,6 +219,10 @@ impl<D: ApplyDriver> RetryApplyDriver for AdoptionGate<'_, D> {
 
     fn outcome_unknown(&self, err: &D::Error) -> bool {
         self.driver.outcome_unknown(err)
+    }
+
+    fn adopts_by_key(&self) -> bool {
+        self.state.adopt_by_key()
     }
 
     fn resume(&mut self, resumed: &[AppliedOp]) {
@@ -288,6 +293,8 @@ mod tests {
         fatal_on: Option<Uid>,
         // dies without unwinding to the apply's exits, the way a sigkill does
         kill_on: Option<Uid>,
+        // gets no answer to this op
+        unanswered: Option<Uid>,
         // reports this op as a create that met a same-key object
         adopts: Option<Uid>,
         seen_refs: Vec<(Uid, BackendId)>,
@@ -307,6 +314,7 @@ mod tests {
                 next_id: 100,
                 fatal_on,
                 kill_on: None,
+                unanswered: None,
                 adopts: None,
                 seen_refs: Vec::new(),
                 calls: Vec::new(),
@@ -326,6 +334,9 @@ mod tests {
             assert_ne!(self.kill_on, Some(op.uid()), "killed mid-apply");
             if self.fatal_on == Some(op.uid()) {
                 return Err(anyhow!("planned error"));
+            }
+            if self.unanswered == Some(op.uid()) {
+                return Err(anyhow!("no answer"));
             }
             if let Op::Create { desired, .. } = op {
                 if let Some(referenced) = desired
@@ -369,6 +380,10 @@ mod tests {
 
         fn is_retryable(&self, err: &anyhow::Error) -> bool {
             is_missing_ref_error(err.as_ref())
+        }
+
+        fn outcome_unknown(&self, err: &anyhow::Error) -> bool {
+            err.to_string() == "no answer"
         }
     }
 
@@ -893,6 +908,28 @@ mod tests {
             "{err:#}"
         );
         assert_eq!(driver.calls, [format!("apply {twin}")]);
+    }
+
+    #[test]
+    fn only_a_plan_with_key_adoption_is_to_be_run_again_after_an_unanswered_create() {
+        let (first, unanswered) = (Uid::from_u128(1), Uid::from_u128(2));
+        let ops = vec![create_op(first), create_op(unanswered)];
+        let _guard = journal_guard();
+        for adopts in [true, false] {
+            let dir = tempdir().unwrap();
+            let mut state = crate::StateStore::new(None, StateData::default())
+                .with_journal_dir(dir.path().to_path_buf());
+            state.set_adopt_by_key(adopts);
+            let mut driver = RefDriver::new(None);
+            driver.unanswered = Some(unanswered);
+            let err = block_on(run_journaled_apply(&state, &ops, &mut driver)).unwrap_err();
+            let resumes = match err.downcast_ref::<RetryApplyError>() {
+                Some(RetryApplyError::Interrupted { .. }) => true,
+                Some(RetryApplyError::Unrepeatable { .. }) => false,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(resumes, adopts, "{err:#}");
+        }
     }
 
     #[test]

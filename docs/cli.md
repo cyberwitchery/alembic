@@ -581,6 +581,9 @@ follow sysexits(3).
 infrahub, generic). peeringdb and external adapters report their failures as
 text, which exits `1`. `75` wins over the failure that stopped the apply: a
 backend that went away mid-apply still exits `75`, since resuming is the answer.
+a create on netbox or nautobot whose answer was lost exits `1` under a plan made
+with `--no-adopt`, after progress as well: applying that plan again could create
+the object twice, and the message says what to look for first.
 
 ## environment variables
 
