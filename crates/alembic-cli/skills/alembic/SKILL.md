@@ -145,7 +145,8 @@ into a silent answer. none of them belongs in a retry:
   populated backend, not a way to quiet an adoption you did not expect. an
   unexpected adoption means the keys are not what you thought.
 - `--no-stale-check` — asserts that whatever changed on the backend since the plan
-  was written may be overwritten (invariant 4). re-plan and review instead.
+  was written may be overwritten (invariant 4), and with `--provision` that schema
+  changes the plan does not list may be made. re-plan and review instead.
 
 if a run fails, report the failure and what it implies about the inventory. widening
 authority is the operator's decision, not a workaround.

@@ -150,7 +150,8 @@ enum Command {
         #[arg(long, conflicts_with = "interactive")]
         only_file: Option<PathBuf>,
         /// apply without first checking that the backend still holds what the
-        /// plan was diffed against.
+        /// plan was diffed against; with --provision, schema changes that the
+        /// plan does not list go through too.
         #[arg(long, default_value_t = false)]
         no_stale_check: bool,
     },
