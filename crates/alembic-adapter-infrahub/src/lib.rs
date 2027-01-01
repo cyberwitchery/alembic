@@ -86,6 +86,7 @@ pub fn is_unavailable(err: &(dyn std::error::Error + 'static)) -> bool {
             err.status().map(|status| status.as_u16()),
         ),
         Some(infrahub::Error::GraphQl { status, .. }) => http_unavailable(false, *status),
+        Some(infrahub::Error::HttpStatus { status, .. }) => http_unavailable(false, Some(*status)),
         _ => false,
     }
 }
@@ -2513,6 +2514,38 @@ schema { query: Query }
         fs::write(path, contents).unwrap();
         #[cfg(unix)]
         make_executable(path);
+    }
+
+    #[tokio::test]
+    async fn a_status_without_graphql_errors_decides_unavailable() -> Result<()> {
+        for (status, unavailable) in [
+            (401, true),
+            (403, true),
+            (429, true),
+            (502, true),
+            (503, true),
+            (504, true),
+            (400, false),
+            (500, false),
+        ] {
+            let server = MockServer::start_async().await;
+            server
+                .mock_async(|_when, then| {
+                    then.status(status).body("not graphql");
+                })
+                .await;
+
+            let adapter = InfrahubAdapter::new(&server.base_url(), "token", None)?;
+            let Err(err) = adapter.load_schema_info().await else {
+                anyhow::bail!("a {status} was read as a schema");
+            };
+            assert_eq!(
+                err.chain().any(is_unavailable),
+                unavailable,
+                "{status}: {err:#}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
