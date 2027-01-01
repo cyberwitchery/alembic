@@ -79,6 +79,26 @@ fn table_already_there(code: Option<&tokio_postgres::error::SqlState>) -> bool {
         || code == Some(&tokio_postgres::error::SqlState::DUPLICATE_TABLE)
 }
 
+/// give a table from before the `unanswered` column that column. postgres lets only the owner
+/// alter a table, also where `IF NOT EXISTS` finds nothing to do, and the statement waits for
+/// everyone who reads it, so a table that has the column is left alone.
+async fn add_unanswered_if_missing(client: &Client) -> Result<(), tokio_postgres::Error> {
+    let column = client
+        .query_opt(
+            "SELECT 1 FROM pg_attribute WHERE attrelid = 'alembic_journal'::regclass \
+             AND attname = 'unanswered' AND NOT attisdropped",
+            &[],
+        )
+        .await?;
+    if column.is_none() {
+        // another connection may have added it since
+        let ddl = "ALTER TABLE alembic_journal \
+                   ADD COLUMN IF NOT EXISTS unanswered BOOLEAN NOT NULL DEFAULT FALSE";
+        client.execute(ddl, &[]).await?;
+    }
+    Ok(())
+}
+
 /// opens a `PostgresJournalBackend` per journal; its keys are namespaced by `state_key`.
 pub struct PostgresJournalFactory {
     url: String,
@@ -223,13 +243,7 @@ impl PostgresJournalBackend {
         )
         .await
         .map_err(|err| self.backend_error(err))?;
-        // if the table already existed, CREATE TABLE IF NOT EXISTS won't add new columns.
-        client
-            .execute(
-                "ALTER TABLE alembic_journal \
-                 ADD COLUMN IF NOT EXISTS unanswered BOOLEAN NOT NULL DEFAULT FALSE",
-                &[],
-            )
+        add_unanswered_if_missing(&client)
             .await
             .map_err(|err| self.backend_error(err))?;
         let mark_done = client
@@ -620,6 +634,45 @@ mod tests {
             .execute(&format!("DROP SCHEMA {schema} CASCADE"), &[])
             .await
             .unwrap();
+    }
+
+    /// such a role may read and write the rows, and postgres refuses every `ALTER TABLE` of it.
+    #[tokio::test]
+    async fn a_role_that_does_not_own_the_table_can_keep_a_journal_when_configured() {
+        let Ok(url) = std::env::var("ALEMBIC_TEST_POSTGRES_URL") else {
+            return;
+        };
+        // the name of the role, and of the schema with the table
+        let other = format!("alembic_other_{}", Uuid::new_v4().simple());
+        let in_schema = format!("{url}?options=-csearch_path%3D{other}");
+        let owner = connect_postgres(&in_schema, PostgresTlsMode::Disable)
+            .await
+            .unwrap();
+        let as_owner = |sql: String| {
+            let owner = &owner;
+            async move { owner.batch_execute(&sql).await.unwrap() }
+        };
+        as_owner(format!("CREATE ROLE {other}; CREATE SCHEMA {other}")).await;
+        let factory = |url| PostgresJournalFactory::new(url, "k", PostgresTlsMode::Disable);
+        // opening a journal creates the table
+        factory(in_schema.clone()).open().load("k").await.unwrap();
+        as_owner(format!(
+            "GRANT USAGE, CREATE ON SCHEMA {other} TO {other}; \
+             GRANT SELECT, INSERT, UPDATE, DELETE ON alembic_journal TO {other}"
+        ))
+        .await;
+
+        let factory = factory(format!("{in_schema}%20-crole%3D{other}"));
+        let ops = vec![create_op(1), create_op(2)];
+        let load = || Journal::load_or_create_with_key(factory.open(), "k", &ops);
+        let mut journal = load().await.unwrap();
+        journal.mark_op_as_done(&ops[0], None).await.unwrap();
+        journal.mark_ops_as_unanswered(&ops[1..]).await.unwrap();
+        let journal = load().await.unwrap();
+        assert!(journal.has_unanswered_ops());
+        assert_eq!(journal.done_ops_count(), 1);
+
+        as_owner(format!("DROP SCHEMA {other} CASCADE; DROP ROLE {other}")).await;
     }
 
     #[tokio::test]
