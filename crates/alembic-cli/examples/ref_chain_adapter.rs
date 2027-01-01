@@ -68,12 +68,11 @@ impl ExternalAdapter for RefChainAdapter {
         state: &StateData,
     ) -> Result<Vec<ExternalObject>> {
         record("read");
-        let mut mappings = StateMappings::default();
-        for (type_name, mapping) in &state.mappings {
-            for (uid, backend_id) in mapping {
-                mappings.insert(type_name.as_str(), backend_id.clone(), *uid);
-            }
-        }
+        let by_type = state.mappings.iter().map(|(type_name, ids)| {
+            let uids = ids.iter().map(|(uid, id)| (id.clone(), *uid)).collect();
+            (type_name.to_string(), uids)
+        });
+        let mut mappings = StateMappings::from_by_type(by_type.collect());
 
         let raw: Vec<RawNode> = rows()
             .into_iter()

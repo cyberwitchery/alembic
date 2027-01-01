@@ -85,7 +85,9 @@ aggregates grouped by a bare value, and stateless import.
 import assigns identity state-first: a backend object state already binds
 keeps its uid, whatever its key says now, so backend-side renames round-trip
 as the same logical object. an object state has never met is minted from its
-first-sight `(type, key)`. refs resolve in the same uid space.
+first-sight `(type, key)`. if that uid is bound to another object, such as one
+that had the key before it was renamed, the backend id goes in as well. refs
+resolve in the same uid space.
 
 `import --stateless` drops the memory deliberately: every uid is minted from
 the observed `(type, key)`, so a rename reads as a new object. use it for
@@ -139,6 +141,11 @@ rewritten to it. a ref-keyed object (an interface keyed by its device) only
 matches its declared key once its parent's ref has moved, so adoption repeats
 until nothing more binds. first contact with a backend that already holds the
 whole inventory therefore plans nothing.
+
+two parents can have the same key, such as two tenants called `acme` in different
+groups. if one of them is bound to the uid that key derives, the other one reads as
+a uid derived from its key and its backend id. so a device on that one is not taken
+for the declared device on the bound one, and no plan or apply adopts it.
 
 ## key ambiguity
 

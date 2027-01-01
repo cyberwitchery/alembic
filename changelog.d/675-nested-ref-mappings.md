@@ -1,0 +1,1 @@
+- **breaking** `alembic-engine`: `resolve_nested_ref_uid` takes the `StateMappings` in place of a lookup; `alembic-adapter-sdk`: the new `StateMappings::derive_uid` derives an object's uid from its key, and from its backend id too if state binds that uid to another object, and the new `release_missing` frees the uids of objects that are gone (#675)

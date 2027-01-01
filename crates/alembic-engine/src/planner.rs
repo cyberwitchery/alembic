@@ -5,7 +5,7 @@ use crate::state::StateStore;
 use crate::types::{Adoption, BootstrapReport, MatchSummary, ObservedState, Plan, PlanSummary};
 use alembic_adapter_sdk::{FieldChange, Op};
 use alembic_core::{
-    key_string, uid_v5, FieldType, JsonMap, Key, Object, Schema, Scope, TypeName, TypeSchema, Uid,
+    key_string, FieldType, JsonMap, Key, Object, Schema, Scope, TypeName, TypeSchema, Uid,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -175,12 +175,12 @@ fn build(
     }
 
     if allow_delete {
-        let mut backend_to_uid = BTreeMap::new();
-        for (type_name, index) in state.backend_ids() {
-            for (backend_id, uid) in index {
-                backend_to_uid.insert((type_name.clone(), backend_id.clone()), *uid);
-            }
-        }
+        // what each object reads as, so that a delete goes before those of what it refers to
+        let read_uids: BTreeMap<_, _> = observed
+            .objects()
+            .map(|object| (&object.type_name, object.backend_id.as_ref()))
+            .zip(crate::refs::read_uids(observed, state))
+            .collect();
         for (type_name, backend_id, obs) in observed.backend_indexed() {
             if matched.contains(&(type_name.clone(), backend_id.clone())) {
                 continue;
@@ -190,10 +190,7 @@ fn build(
                     continue;
                 }
             }
-            let uid = backend_to_uid
-                .get(&(type_name.clone(), backend_id.clone()))
-                .copied()
-                .unwrap_or_else(|| uid_v5(type_name.as_str(), &key_string(&obs.key)));
+            let uid = read_uids[&(type_name, Some(backend_id))];
             let mut refs = schema
                 .types
                 .get(type_name.as_str())
@@ -874,7 +871,7 @@ mod tests {
     use crate::types::{ObservedObject, ObservedState};
     use alembic_adapter_sdk::{BackendId, StateData};
     use alembic_core::{
-        FieldSchema, FieldType, JsonMap, Key, Object, Schema, TypeName, TypeSchema, Uid,
+        uid_v5, FieldSchema, FieldType, JsonMap, Key, Object, Schema, TypeName, TypeSchema, Uid,
     };
     use serde_json::json;
     use std::collections::BTreeMap;

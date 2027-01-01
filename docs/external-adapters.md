@@ -89,7 +89,11 @@ than the backend's own id; `crates/alembic-cli/examples/ref_chain_adapter.rs`
 resolves a chain of them against the state the request carries. for a target `state`
 does not bind, answer the uid its key derives: a uuid v5 in the namespace
 `45931a5f-6c2b-496a-9b6f-8f777d4f3a1c` over `<type>:<key>`, the key as compact json
-with sorted fields (`alembic_core::uid_v5` and `key_string`).
+with sorted fields (`alembic_core::uid_v5` and `key_string`). if `state` binds that uid
+to another object that is still there, derive it over `<type>:<key>#<backend id>`
+instead, or the two read the same and a child of the one is taken for a child of the
+other. `StateMappings::derive_uid` does both, for mappings that
+`StateMappings::from_by_type` made from `state`.
 
 ### write
 

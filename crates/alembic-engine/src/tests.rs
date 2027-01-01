@@ -1245,6 +1245,212 @@ fn build_plan_bootstraps_a_chain_already_in_uid_space() {
     assert_eq!(adapter.reads(), 1);
 }
 
+/// a second site called fra1, which nobody declares, as row 4.
+fn second_site() -> (TypeName, BackendId, serde_json::Value) {
+    let attrs = json!({ "slug": "fra1", "name": "FRA1" });
+    (t("dcim.site"), BackendId::Int(4), attrs)
+}
+
+fn chain_state(bindings: &[(&str, Uid, u64)]) -> StateStore {
+    let mut state = StateStore::new(None, StateData::default());
+    for (type_name, uid, id) in bindings {
+        state.set_backend_id(t(type_name), *uid, BackendId::Int(*id));
+    }
+    state
+}
+
+#[test]
+fn build_plan_leaves_a_child_to_the_parent_of_the_same_key_it_is_on() {
+    // leaf01 and leaf02 are on the other site. leaf02 is bound all the same.
+    let site = chain_object_uid(0);
+    let mut inventory = ref_chain_inventory(1);
+    inventory.objects.push(obj(
+        uid(60),
+        "dcim.device",
+        &format!("name=leaf02;site={site}"),
+        json!({ "site": site.to_string(), "name": "leaf02" }),
+    ));
+    let mut rows = ref_chain_rows(1);
+    rows[1].2["site"] = json!(4);
+    rows.push(second_site());
+    let leaf02 = json!({ "site": 4, "name": "leaf02" });
+    rows.push((t("dcim.device"), BackendId::Int(5), leaf02));
+    let adapter = RefChainAdapter::new(rows);
+    let mut state = chain_state(&[("dcim.site", site, 1), ("dcim.device", uid(60), 5)]);
+
+    let build = build_plan(&adapter, &inventory, &mut state, false);
+    let plan = futures::executor::block_on(build).unwrap();
+    let [Op::Create { uid: created, .. }, Op::Update { changes, .. }] = &plan.ops[..] else {
+        panic!("{:?}", plan.ops)
+    };
+    assert_eq!(*created, chain_object_uid(1));
+    let [change] = &changes[..] else {
+        panic!("{changes:?}")
+    };
+    assert_eq!(
+        (&*change.field, &change.to),
+        ("site", &json!(site.to_string()))
+    );
+}
+
+/// the sites ber1 and fra1 under these uids, with leaf01 on the one and leaf02 on the other.
+fn two_site_inventory(ber1: Uid, fra1: Uid) -> Inventory {
+    let site = |uid, slug: &str| {
+        let attrs = json!({ "slug": slug, "name": "FRA1" });
+        obj(uid, "dcim.site", &format!("slug={slug}"), attrs)
+    };
+    let device = |n, site: Uid, name: &str| {
+        let attrs = json!({ "site": site.to_string(), "name": name });
+        obj(
+            uid(n),
+            "dcim.device",
+            &format!("name={name};site={site}"),
+            attrs,
+        )
+    };
+    let mut inventory = ref_chain_inventory(1);
+    inventory.objects = vec![
+        site(ber1, "ber1"),
+        site(fra1, "fra1"),
+        device(62, ber1, "leaf01"),
+        device(63, fra1, "leaf02"),
+    ];
+    inventory
+}
+
+/// ber1 as site 1 and fra1 as site 4, with the two devices on these sites.
+fn two_site_rows(leaf01: u64, leaf02: u64) -> Vec<(TypeName, BackendId, serde_json::Value)> {
+    let mut rows = ref_chain_rows(0);
+    rows[0].2["slug"] = json!("ber1");
+    rows.push(second_site());
+    for (id, site, name) in [(2, leaf01, "leaf01"), (5, leaf02, "leaf02")] {
+        let attrs = json!({ "site": site, "name": name });
+        rows.push((t("dcim.device"), BackendId::Int(id), attrs));
+    }
+    rows
+}
+
+#[test]
+fn build_plan_adopts_no_child_through_a_uid_that_adoption_gave_to_another_parent() {
+    // ber1 was called fra1 and kept its uid, so fra1 reads as that one until it is adopted.
+    // the leaf02 that is there is on ber1, and the declared one on fra1.
+    let inventory = two_site_inventory(chain_object_uid(0), uid(61));
+    let adapter = RefChainAdapter::new(two_site_rows(1, 1));
+    let mut state = chain_state(&[]);
+
+    let build = build_plan(&adapter, &inventory, &mut state, false);
+    let plan = futures::executor::block_on(build).unwrap();
+    let [Op::Create { uid: created, .. }] = &plan.ops[..] else {
+        panic!("{:?}", plan.ops)
+    };
+    assert_eq!(*created, uid(63));
+    assert_eq!(state.backend_id(t("dcim.device"), uid(63)), None);
+}
+
+#[test]
+fn build_plan_moves_every_child_when_two_parents_change_places() {
+    // site 1 was fra1 and is ber1 now, and site 4 is a new fra1. so the devices have to move to
+    // the site that has the name of theirs, and each ref to a site is read as the other one's.
+    let (ber1, fra1) = (uid(61), chain_object_uid(0));
+    let inventory = two_site_inventory(ber1, fra1);
+    let adapter = RefChainAdapter::new(two_site_rows(4, 1));
+    let mut state = chain_state(&[
+        ("dcim.site", fra1, 1),
+        ("dcim.site", ber1, 9),
+        ("dcim.device", uid(62), 2),
+        ("dcim.device", uid(63), 5),
+    ]);
+
+    let build = build_plan(&adapter, &inventory, &mut state, false);
+    let plan = futures::executor::block_on(build).unwrap();
+    let updated = plan.ops.iter().map(|op| match op {
+        Op::Update { uid, changes, .. } => (*uid, changes.iter().map(|c| &*c.field).collect()),
+        other => panic!("{other:?}"),
+    });
+    let updated: Vec<(Uid, Vec<&str>)> = updated.collect();
+    assert_eq!(updated, [(uid(62), vec!["site"]), (uid(63), vec!["site"])]);
+}
+
+#[test]
+fn build_plan_deletes_a_child_before_a_parent_whose_key_derives_a_bound_uid() {
+    let bound = chain_object_uid(0);
+    // the bound site is declared and there, or it is neither
+    for kept in [true, false] {
+        let mut inventory = ref_chain_inventory(0);
+        inventory.schema = ref_chain_inventory(1).schema;
+        let mut rows = ref_chain_rows(1);
+        rows[1].2["site"] = json!(4);
+        rows.push(second_site());
+        if !kept {
+            inventory.objects.clear();
+            rows.remove(0);
+        }
+        let adapter = RefChainAdapter::new(rows);
+        let mut state = chain_state(&[("dcim.site", bound, 1)]);
+
+        let build = build_plan(&adapter, &inventory, &mut state, true);
+        let plan = futures::executor::block_on(build).unwrap();
+        let deletes = plan.ops.iter().map(|op| match op {
+            Op::Delete { uid, refs, .. } => (op.type_name().as_str(), (*uid, refs)),
+            other => panic!("{other:?}"),
+        });
+        let deletes: BTreeMap<_, _> = deletes.collect();
+        let (site, _) = deletes["dcim.site"];
+        let (_, device_refs) = deletes["dcim.device"];
+        assert_eq!(site == bound, !kept);
+        assert!(device_refs.contains(&site), "{device_refs:?}");
+    }
+}
+
+#[test]
+fn build_plan_adopts_an_object_that_took_the_name_of_a_bound_one() {
+    // site 1 was fra1 when it got its uid and is fra0 now. a new fra1 is declared by hand.
+    let site = |uid: Uid, slug: &str| {
+        let attrs = json!({ "slug": slug, "name": "FRA1" });
+        obj(uid, "dcim.site", &format!("slug={slug}"), attrs)
+    };
+    let device = |n: u128, site: Uid, name: &str| {
+        let attrs = json!({ "site": site.to_string(), "name": name });
+        obj(
+            uid(n),
+            "dcim.device",
+            &format!("name={name};site={site}"),
+            attrs,
+        )
+    };
+    let (renamed, new) = (chain_object_uid(0), uid(40));
+    let inventory = Inventory {
+        objects: vec![
+            site(renamed, "fra0"),
+            site(new, "fra1"),
+            device(50, renamed, "leaf01"),
+            device(51, new, "leaf02"),
+        ],
+        ..ref_chain_inventory(1)
+    };
+    let mut rows = ref_chain_rows(1);
+    rows[0].2["slug"] = json!("fra0");
+    rows.push(second_site());
+    let leaf02 = json!({ "site": 4, "name": "leaf02" });
+    rows.push((t("dcim.device"), BackendId::Int(5), leaf02));
+    let adapter = RefChainAdapter::new(rows);
+    let mut state = chain_state(&[("dcim.site", renamed, 1)]);
+    let plan =
+        futures::executor::block_on(build_plan(&adapter, &inventory, &mut state, false)).unwrap();
+    assert!(plan.ops.is_empty(), "{:?}", plan.ops);
+    for (type_name, uid, id) in [
+        ("dcim.site", renamed, 1),
+        ("dcim.site", new, 4),
+        ("dcim.device", uid(50), 2),
+        ("dcim.device", uid(51), 5),
+    ] {
+        assert_eq!(
+            state.backend_id(t(type_name), uid),
+            Some(BackendId::Int(id))
+        );
+    }
+}
+
 #[test]
 fn build_plan_refuses_a_key_ref_left_in_backend_id_space() {
     // the device row is absent from the read, so the interface keeps `device: 2`
