@@ -1266,6 +1266,130 @@ async fn run_apply_adopts_a_create_that_landed_unrecorded() {
     assert_eq!((created, bound), (1, Some(BackendId::Int(99))));
 }
 
+/// applies creates of two vlans to a netbox whose answer to them is a `504`, after that of a
+/// site if there is to be `progress`. afterwards netbox lists the vlans if it `made` them.
+async fn apply_vlans_without_an_answer(
+    adopt_by_key: bool,
+    progress: bool,
+    made: bool,
+) -> anyhow::Error {
+    use httpmock::Method::{GET, OPTIONS, POST};
+    use serde_json::json;
+
+    let dir = tempdir().unwrap();
+    let state_path = dir.path().join(".alembic").join("state.json");
+    let server = httpmock::MockServer::start();
+    let list = |path: &str, items: serde_json::Value| {
+        let count = items.as_array().unwrap().len();
+        let page = json!({ "count": count, "next": null, "previous": null, "results": items });
+        server.mock(|when, then| {
+            when.method(GET).path(path);
+            then.status(200).json_body(page);
+        });
+    };
+    let object_type = |app: &str, model: &str| {
+        let endpoint = format!("/api/{app}/{model}s/");
+        json!({ "app_label": app, "model": model, "rest_api_endpoint": endpoint, "features": [] })
+    };
+    let types = json!([object_type("dcim", "site"), object_type("ipam", "vlan")]);
+    list("/api/core/object-types/", types);
+    list("/api/extras/custom-fields/", json!([]));
+    list("/api/dcim/sites/", json!([]));
+    let vlans = [1, 2].map(|n| json!({ "id": n, "name": format!("v{n}") }));
+    list(
+        "/api/ipam/vlans/",
+        if made { json!(vlans) } else { json!([]) },
+    );
+    for path in ["/api/dcim/sites/", "/api/ipam/vlans/"] {
+        server.mock(|when, then| {
+            when.method(OPTIONS).path(path);
+            then.status(200)
+                .json_body(json!({ "actions": { "POST": { "name": {} } } }));
+        });
+    }
+    server.mock(|when, then| {
+        when.method(POST).path("/api/dcim/sites/");
+        then.status(201).json_body(json!({ "id": 7 }));
+    });
+    server.mock(|when, then| {
+        when.method(POST).path("/api/ipam/vlans/");
+        then.status(504);
+    });
+
+    let create = |n: u128, type_name: &str, name: &str| {
+        let uid = uuid::Uuid::from_u128(n);
+        let type_name = alembic_core::TypeName::new(type_name);
+        Op::Create {
+            uid,
+            type_name: type_name.clone(),
+            desired: alembic_core::Object {
+                uid,
+                type_name,
+                key: key_str(&format!("name={name}")),
+                attrs: BTreeMap::from([("name".to_string(), json!(name))]).into(),
+                source: None,
+            },
+        }
+    };
+    let mut ops = vec![create(2, "ipam.vlan", "v1"), create(3, "ipam.vlan", "v2")];
+    if progress {
+        ops.insert(0, create(1, "dcim.site", "fra1"));
+    }
+    let named = json!({ "name": { "type": "string" } });
+    let of_type = json!({ "key": named, "fields": named });
+    let schema = json!({ "types": { "dcim.site": of_type, "ipam.vlan": of_type } });
+    let plan = Plan {
+        schema: serde_json::from_value(schema).unwrap(),
+        ops,
+        summary: None,
+        schema_preview: None,
+        effects: None,
+        adopt_by_key: Some(adopt_by_key),
+    };
+    let plan_path = dir.path().join("plan.json");
+    write_plan(&plan_path, &plan).unwrap();
+    let config = dir.path().join("backend.yaml");
+    let url = server.base_url();
+    std::fs::write(&config, format!("backend: netbox\nurl: {url}\ntoken: x\n")).unwrap();
+    let cli = argv(&[
+        &"apply",
+        &"-p",
+        &plan_path,
+        &"--backend-config",
+        &config,
+        &"--no-stale-check",
+    ]);
+    let settings = local_state(&state_path);
+    let result = run(cli, config_in(dir.path()), &settings, dir.path()).await;
+    result.unwrap_err()
+}
+
+/// run again, a plan that does not adopt by key would make the vlans twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_an_adopting_plan_exits_for_a_re_run_after_a_lost_answer() {
+    for (adopt_by_key, progress, made, code) in [
+        (true, false, false, exit::UNAVAILABLE),
+        (true, true, false, exit::RESUMABLE),
+        (false, false, false, 1),
+        (false, true, false, 1),
+        (false, false, true, 1),
+        (false, true, true, 1),
+    ] {
+        let err = apply_vlans_without_an_answer(adopt_by_key, progress, made).await;
+        assert_eq!(exit::code_for(&err), code, "{progress} {made}: {err:#}");
+        let chain = format!("{err:#}");
+        assert!(
+            chain.contains("did not say whether it created 2"),
+            "{chain}"
+        );
+        assert_eq!(
+            chain.contains("resumes"),
+            code == exit::RESUMABLE,
+            "{chain}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn run_apply_writes_no_report_when_the_apply_fails() {
     use httpmock::Method::POST;

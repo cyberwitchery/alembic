@@ -377,6 +377,25 @@ what it resumed with `applied N operations (after resuming, had previously appli
 operations)`. the journal is deleted once the plan applies in full, so its presence
 means an apply is unfinished.
 
+- where a proxy cuts off every bulk request of some size and nothing is saved, each re-run
+  sends the same one and stops again. apply the creates of that type in smaller pieces
+  then, and the whole plan at the end, which resumes from its own journal:
+
+  ```sh
+  uids() { jq -r --arg type "$1" '.ops[] | select(.op == "create" and .type_name == $type) | .uid' plan.json; }
+  uids ipam.vlan | split -l 25 - piece.
+  for piece in piece.??; do
+    { uids dcim.site; cat "$piece"; } >only
+    alembic apply -p plan.json --backend netbox --only-file only || break
+  done
+  alembic apply -p plan.json --backend netbox
+  ```
+
+  the vlans here reference sites that the plan creates as well, so every piece names those
+  too: `--only` refuses a piece without them, and the stale check finds them once they are
+  made. leave them out if the plan creates nothing the pieces need. do not do this with a
+  `--no-adopt` plan that stopped after some operations: the pieces do not read its journal,
+  and would create again what it holds
 - the journal is keyed to the plan. editing the plan and re-running starts a fresh
   journal rather than resuming into a changed set of operations, and the old one is
   left behind
