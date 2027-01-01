@@ -1,1 +1,1 @@
-- netbox, nautobot: a create the backend refuses adopts only an object with exactly the declared key, and if there is none, `apply` fails with the backend's reason
+- **breaking** netbox, nautobot: a create the backend refuses adopts only an object with exactly the declared key, and if there is none, or the plan was made with `--no-adopt`, `apply` fails with the backend's reason

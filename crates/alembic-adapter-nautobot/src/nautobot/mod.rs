@@ -1120,6 +1120,36 @@ mod tests {
         );
     }
 
+    /// nobody looks for a site to adopt then, so the sites are not listed.
+    #[tokio::test]
+    async fn a_refused_create_of_a_no_adopt_plan_fails_without_a_listing() {
+        let server = MockServer::start();
+        let dir = tempdir().unwrap();
+        mock_content_types(&server);
+        mock_empty_custom_fields(&server);
+        let refused = json!({ "name": ["site with this name already exists."] });
+        mock_bulk(&server, POST, json!({ "name": "s1" }), 400, refused);
+        let listed = server.mock(|when, then| {
+            when.method(GET).path("/api/dcim/sites/");
+            then.status(200)
+                .json_body(page(json!([{ "id": site_id(1), "name": "s1" }])));
+        });
+        let mut state = state(dir.path());
+        state.set_adopt_by_key(false);
+
+        let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
+        let create = site_create(1, json!({ "name": "s1" }));
+        let result = adapter.write(&site_schema(), &[create], &state).await;
+
+        assert_eq!(
+            format!("{:#}", result.unwrap_err()),
+            "create dcim.site {\"name\":\"s1\"} was refused; the plan was made with --no-adopt, so \
+             apply did not look for an object to adopt: Nautobot API error (status 400): name: \
+             site with this name already exists."
+        );
+        listed.assert_calls(0);
+    }
+
     /// a site create that conflicts (409) with a same-key site, written with key
     /// adoption on.
     async fn write_site_create_conflict() -> anyhow::Result<alembic_adapter_sdk::ApplyReport> {

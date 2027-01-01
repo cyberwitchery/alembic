@@ -117,9 +117,9 @@ attrs, so under `--no-stale-check` a difference is left to the next plan. a
 create whose answer was lost is looked up by its key too (`docs/netbox.md`), so
 under `--no-stale-check`, if it was not made and others have taken the key since
 the plan, apply adopts their object and exits `0`. under
-a `--no-adopt` plan the create fails instead, naming the object, and nothing is
-bound. a built-in writer is refused at that create, before any operation that
-references it runs. an external adapter runs its whole write before apply sees
+a `--no-adopt` plan the create fails instead, and nothing is bound. a built-in
+writer is refused at that create, before any operation that references it runs.
+an external adapter runs its whole write before apply sees
 the report, so the operations after the conflict have run by the time apply
 refuses, and nothing the adapter wrote is bound. the objects its creates made
 stay on the backend unbound, so a re-run of the same plan sends those creates
@@ -128,7 +128,9 @@ re-run is refused too. to go on, remove the objects that refusal names, or plan
 again without `--no-adopt`. the built-in writers each detect the conflict their
 own way (netbox and nautobot a 400 or 409 naming a unique or existing object,
 generic a 409, infrahub any failed create) and then look up the one object with
-the declared key; the engine makes the decision.
+the declared key; the engine makes the decision. netbox and nautobot list the
+whole type for that lookup, so under a `--no-adopt` plan they leave it out, and
+their error has the backend's reason but does not name an object.
 
 adoption also settles the refs that point at what it binds. a ref to an object
 state did not know reads as the uid its key derives; once adoption binds the

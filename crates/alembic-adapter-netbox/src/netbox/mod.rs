@@ -956,6 +956,38 @@ mod tests {
         assert!(chain.contains("already exists"), "{chain}");
     }
 
+    /// nobody looks for a site to adopt then, so the sites are not listed.
+    #[tokio::test]
+    async fn a_refused_create_of_a_no_adopt_plan_fails_without_a_listing() {
+        let server = MockServer::start();
+        let mut state = StateStore::new(None, StateData::default());
+        state.set_adopt_by_key(false);
+        mock_site_type(&server);
+        server.mock(|when, then| {
+            when.method(POST).path("/api/dcim/sites/");
+            then.status(400)
+                .json_body(json!({ "name": ["site with this name already exists."] }));
+        });
+        let listed = server.mock(|when, then| {
+            when.method(GET).path("/api/dcim/sites/");
+            then.status(200)
+                .json_body(page(json!([{ "id": 11, "name": "s1", "slug": "s1" }])));
+        });
+
+        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
+        let result = adapter
+            .write(&site_name_schema(), &[site_create(1)], &state)
+            .await;
+
+        assert_eq!(
+            format!("{:#}", result.unwrap_err()),
+            "create dcim.site {\"name\":\"s1\"} was refused; the plan was made with --no-adopt, so \
+             apply did not look for an object to adopt: NetBox API error (status 400): name: site \
+             with this name already exists."
+        );
+        listed.assert_calls(0);
+    }
+
     /// device `n`, with the code `c`, on site `site`.
     fn device_create(n: u128, site: u128, name: &str, key: &[&str]) -> Op {
         let attrs = json!({ "site": uid(site).to_string(), "name": name, "code": "c" });

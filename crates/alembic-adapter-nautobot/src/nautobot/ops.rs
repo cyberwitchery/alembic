@@ -6,7 +6,7 @@ use alembic_adapter_netbox_common::custom_fields::{
     NativeFields, NewCustomField, PlannedFieldUpdate,
 };
 use alembic_adapter_netbox_common::{
-    applied_op, is_conflict, known_id, listed_object, Sent, Unanswered,
+    applied_op, conflict_not_looked_up, is_conflict, known_id, listed_object, Sent, Unanswered,
 };
 use alembic_adapter_sdk::apply_retry::{is_missing_ref_error, RetryApplyDriver};
 use alembic_adapter_sdk::{AppliedOp, ApplyReport, BackendId, Op, ProvisionReport, StateMappings};
@@ -322,7 +322,7 @@ impl Emitter for NautobotAdapter {
                                 self.registry,
                                 self.schema,
                                 self.custom_fields_by_type,
-                                &mut self.lookup,
+                                self.adopt_by_key.then_some(&mut self.lookup),
                             )
                             .await?;
                         match sent {
@@ -621,7 +621,8 @@ impl NautobotAdapter {
         registry: &ObjectTypeRegistry,
         schema: &Schema,
         custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
-        lookup: &mut KeyLookup,
+        // `None` if the plan does not adopt by key
+        lookup: Option<&mut KeyLookup>,
     ) -> Result<Sent<(String, bool)>> {
         let (uid, type_name, desired) = match op {
             Op::Create {
@@ -636,6 +637,9 @@ impl NautobotAdapter {
         let response: Value = match resource.create(&body).await {
             Ok(response) => response,
             Err(err) if is_conflict_error(&err) => {
+                let Some(lookup) = lookup else {
+                    return Err(conflict_not_looked_up(type_name, &desired.key, err));
+                };
                 let existing = self
                     .find_by_key(schema, type_name, &desired.key, resolved, lookup)
                     .await
