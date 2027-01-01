@@ -1081,6 +1081,45 @@ mod tests {
         );
     }
 
+    /// only another site is there, so nautobot's reason is the error and nothing is bound.
+    #[tokio::test]
+    async fn a_refused_create_without_an_object_under_its_key_keeps_the_reason() {
+        let server = MockServer::start();
+        let dir = tempdir().unwrap();
+        mock_content_types(&server);
+        mock_empty_custom_fields(&server);
+        server.mock(|when, then| {
+            when.method(POST).path("/api/dcim/sites/");
+            then.status(400)
+                .json_body(json!({ "facility": ["site with this facility already exists."] }));
+        });
+        server.mock(|when, then| {
+            when.method(GET).path("/api/dcim/sites/");
+            then.status(200)
+                .json_body(page(json!([{ "id": uid(21), "name": "FRA10" }])));
+        });
+        let ops = [Op::Create {
+            uid: uid(1),
+            type_name: TypeName::new("dcim.site"),
+            desired: Object::new(
+                uid(1),
+                TypeName::new("dcim.site"),
+                key("name", json!("FRA1")),
+                attrs(json!({ "name": "FRA1" })),
+            )
+            .unwrap(),
+        }];
+        let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
+        let err = adapter
+            .write(&site_schema(), &ops, &state(dir.path()))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("site with this facility already exists"),
+            "{err:#}"
+        );
+    }
+
     /// a site create that conflicts (409) with a same-key site, written with key
     /// adoption on.
     async fn write_site_create_conflict() -> anyhow::Result<alembic_adapter_sdk::ApplyReport> {
