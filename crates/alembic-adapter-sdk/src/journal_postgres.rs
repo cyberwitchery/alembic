@@ -659,16 +659,18 @@ mod tests {
         let (Some((_, first)), Some((_, second))) = (test_factory(), test_factory()) else {
             return;
         };
-        let ops = vec![create_op(1)];
+        let ops = vec![create_op(1), create_op(2)];
         let mut journal = Journal::load_or_create_with_key(first.open(), "k", &ops)
             .await
             .unwrap();
+        let load_other = || Journal::load_or_create_with_key(second.open(), "k", &ops);
+        load_other().await.unwrap();
         journal.mark_op_as_done(&ops[0], None).await.unwrap();
+        journal.mark_ops_as_unanswered(&ops[1..]).await.unwrap();
 
-        let other = Journal::load_or_create_with_key(second.open(), "k", &ops)
-            .await
-            .unwrap();
+        let other = load_other().await.unwrap();
         assert_eq!(other.done_ops_count(), 0);
+        assert!(!other.has_unanswered_ops());
     }
 
     #[tokio::test]
