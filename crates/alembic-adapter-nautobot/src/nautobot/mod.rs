@@ -1746,6 +1746,45 @@ mod tests {
         }
     }
 
+    /// listing the sites for the refused `s1` showed one `s2`. nautobot then makes another, and
+    /// the answer to that create is lost.
+    #[tokio::test]
+    async fn a_create_without_an_answer_is_looked_up_in_a_new_listing() {
+        let server = MockServer::start();
+        let refused = json!({ "detail": "already exists" });
+        mock_bulk(&server, POST, json!({ "name": "s1" }), 409, refused);
+        let sites = Arc::new(Mutex::new(vec![(1, "s1"), (2, "s2")]));
+        let made = Arc::clone(&sites);
+        server.mock(|when, then| {
+            when.method(POST)
+                .path("/api/dcim/sites/")
+                .json_body(json!({ "name": "s2" }));
+            then.respond_with(move |_: &HttpMockRequest| {
+                made.lock().unwrap().push((5, "s2"));
+                HttpMockResponse::builder().status(504).build()
+            });
+        });
+        server.mock(|when, then| {
+            when.method(GET).path("/api/dcim/sites/");
+            then.respond_with(move |_: &HttpMockRequest| {
+                let sites = sites.lock().unwrap();
+                let site = |(n, name): &(u128, &str)| json!({ "id": site_id(*n), "name": name });
+                let sites = page(sites.iter().map(site).collect());
+                HttpMockResponse::builder()
+                    .status(200)
+                    .body(sites.to_string())
+                    .build()
+            });
+        });
+
+        let creates = [1, 2].map(|n| site_create(n, json!({ "name": format!("s{n}") })));
+        let result = write_sites(&server, &creates).await;
+
+        let err = format!("{:#}", result.unwrap_err());
+        let says = "nautobot did not say whether it created 1 dcim.site object(s)";
+        assert!(err.contains(says), "{err}");
+    }
+
     /// nautobot checks a whole bulk create before it saves any of it, so it would save two
     /// objects of which it refuses the second when they are sent in turn.
     #[tokio::test]

@@ -229,6 +229,8 @@ impl Emitter for NautobotAdapter {
                 else {
                     return Err(anyhow!("expected create operation"));
                 };
+                // an earlier listing does not have what this create may have made
+                self.lookup.forget(type_name);
                 let found = self
                     .adapter
                     .find_by_key(

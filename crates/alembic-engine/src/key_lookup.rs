@@ -51,7 +51,7 @@ impl KeyLookup {
         id_in(self.read(backend, schema, type_name, resolved).await?)
     }
 
-    /// drop what was read of `type_name`, for after an update, which may change a key.
+    /// drop what was read of `type_name`, for when a write since may have changed what has a key.
     pub fn forget(&mut self, type_name: &TypeName) {
         self.observed.remove(type_name);
     }
