@@ -1239,6 +1239,29 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// nothing listens at the first address; at the second somebody takes the request and
+    /// hangs up.
+    #[tokio::test]
+    async fn a_request_that_never_left_counts_as_refused_and_one_cut_off_does_not() {
+        use std::io::Read;
+
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let nobody = free.local_addr().unwrap();
+        drop(free);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hangs_up = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 1024]);
+        });
+        for (address, refused) in [(nobody, true), (hangs_up, false)] {
+            let adapter = NautobotAdapter::new(&format!("http://{address}"), "token").unwrap();
+            let sites: Resource<Value> = adapter.client.resource("dcim/sites/".to_string());
+            let err = sites.create(&json!({})).await.unwrap_err();
+            assert_eq!(is_refused(&err), refused, "{err:?}");
+        }
+    }
+
     #[test]
     fn test_normalize_value_nautobot() {
         let registry = ObjectTypeRegistry::default();

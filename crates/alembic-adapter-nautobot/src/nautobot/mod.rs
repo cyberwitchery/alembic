@@ -1520,6 +1520,41 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_ref_to_a_create_adopted_that_way_goes_out_with_its_id() {
+        let server = MockServer::start();
+        let dir = tempdir().unwrap();
+        mock_content_types(&server);
+        mock_empty_custom_fields(&server);
+        let create = |body, status| {
+            server.mock(|when, then| {
+                when.method(POST).path("/api/dcim/sites/").json_body(body);
+                then.status(status).json_body(json!({ "id": site_id(2) }));
+            })
+        };
+        let requests = [
+            create(json!({ "name": "s1" }), 504),
+            create(json!({ "name": "s2", "parent": site_id(1) }), 201),
+        ];
+        server.mock(|when, then| {
+            when.method(GET).path("/api/dcim/sites/");
+            let sites = json!([{ "id": site_id(1), "name": "s1" }]);
+            then.status(200).json_body(page(sites));
+        });
+
+        let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
+        let ops = [
+            site_create(1, json!({ "name": "s1" })),
+            site_create(2, json!({ "name": "s2", "parent": uid(1) })),
+        ];
+        adapter
+            .write(&site_parent_schema(), &ops, &state(dir.path()))
+            .await
+            .unwrap();
+
+        requests.iter().for_each(|request| request.assert_calls(1));
+    }
+
     /// after a `500` a site that is not there was not made, so nautobot's reason is the error.
     #[tokio::test]
     async fn a_create_nautobot_may_have_made_stops_the_apply() {
@@ -1534,6 +1569,7 @@ mod tests {
             ),
             (504, false, false, not_again),
             (504, true, false, not_again),
+            (201, true, false, not_again),
             (500, true, false, not_again),
             (500, false, true, "Nautobot API error (status 500)"),
             (500, false, false, "Nautobot API error (status 500)"),

@@ -1901,6 +1901,7 @@ mod tests {
             ),
             (504, &[], false, NOT_AGAIN),
             (504, there, false, NOT_AGAIN),
+            (201, there, false, NOT_AGAIN),
             (500, there, false, NOT_AGAIN),
             (500, &[], true, "NetBox API error (status 500)"),
             (500, &[], false, "NetBox API error (status 500)"),

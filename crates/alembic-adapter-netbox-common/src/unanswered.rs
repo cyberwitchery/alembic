@@ -129,6 +129,7 @@ mod tests {
             let err = settled(true, under_way, Err(anyhow!("down"))).unwrap_err();
             assert!(err.is::<Unanswered>(), "{err:#}");
             let chain = format!("{err:#}");
+            assert_eq!(chain.contains("until it is through"), under_way);
             assert!(
                 chain.ends_with(&format!("stale-check: {causes}")),
                 "{chain}"
