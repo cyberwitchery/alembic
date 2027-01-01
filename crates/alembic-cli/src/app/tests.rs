@@ -1370,10 +1370,10 @@ async fn only_an_adopting_plan_exits_for_a_re_run_after_a_lost_answer() {
     for (adopt_by_key, progress, made, code) in [
         (true, false, false, exit::UNAVAILABLE),
         (true, true, false, exit::RESUMABLE),
-        (false, false, false, 1),
-        (false, true, false, 1),
-        (false, false, true, 1),
-        (false, true, true, 1),
+        (false, false, false, exit::UNREPEATABLE),
+        (false, true, false, exit::UNREPEATABLE),
+        (false, false, true, exit::UNREPEATABLE),
+        (false, true, true, exit::UNREPEATABLE),
     ] {
         let err = apply_vlans_without_an_answer(adopt_by_key, progress, made).await;
         assert_eq!(exit::code_for(&err), code, "{progress} {made}: {err:#}");

@@ -595,12 +595,13 @@ follow sysexits(3).
 | `65` | invalid input: a file that does not parse as its kind of document, an inventory that does not validate, or a plan the backend changed since it was made | fix the input or re-plan; re-running will not help |
 | `69` | a backend that could not be reached, refused the credentials (`401`, `403`), throttled (`429`) or answered as unavailable (`502`, `503`, `504`) | retry, or check the configuration |
 | `75` | `apply` stopped partway, with its journal kept | re-run the same apply to resume, not a re-plan |
+| `76` | `apply` stopped without knowing whether a create was made, under a plan that could make it twice | do not re-run: read the message and look for the object first |
 
 `69` comes from the built-in adapters that talk http (netbox, nautobot,
 infrahub, generic). peeringdb and external adapters report their failures as
 text, which exits `1`. `75` wins over the failure that stopped the apply: a
 backend that went away mid-apply still exits `75`, since resuming is the answer.
-a create on netbox or nautobot whose answer was lost exits `1` under a plan made
+a create on netbox or nautobot whose answer was lost exits `76` under a plan made
 with `--no-adopt`, after progress as well: applying that plan again could create
 the object twice, and the message says what to look for first.
 
