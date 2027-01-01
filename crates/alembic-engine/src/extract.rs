@@ -421,7 +421,7 @@ mod tests {
     use crate::Observer;
     use alembic_adapter_sdk::StateData;
     use alembic_core::{
-        key_string, FieldSchema, FieldType, JsonMap, Key, Schema, TypeName, TypeSchema,
+        key_string, uid_v5, FieldSchema, FieldType, JsonMap, Key, Schema, TypeName, TypeSchema,
     };
     use async_trait::async_trait;
     use futures::executor::block_on;
@@ -639,6 +639,33 @@ mod tests {
         // repeated stateful import converges: same state, same answer.
         let again = run_import_with_state(&adapter, &schema, &state).unwrap();
         assert_eq!(report.inventory.objects, again.inventory.objects);
+    }
+
+    #[test]
+    fn import_gives_an_object_that_took_the_name_of_a_bound_one_a_uid_of_its_own() {
+        // site 1 was `old` when it was imported first. it was renamed, and 2 got its name.
+        let site = |name: &str, id| {
+            let key = format!("site={name}");
+            observed_object("dcim.site", &key, json!({ "name": name }), id)
+        };
+        let mut observed = ObservedState::default();
+        observed.insert(site("new", 1)).unwrap();
+        observed.insert(site("old", 2)).unwrap();
+        let schema = schema_for_observed(&observed);
+        let first = uid_v5("dcim.site", &key_string(&site("old", 1).key));
+        let mut state = StateStore::new(None, StateData::default());
+        state.set_backend_id(TypeName::new("dcim.site"), first, BackendId::Int(1));
+
+        let report = run_import_with_state(&MockAdapter { observed }, &schema, &state).unwrap();
+        let [renamed, newer] = &report.inventory.objects[..] else {
+            panic!("{:?}", report.inventory.objects)
+        };
+        assert_eq!(
+            (renamed.attrs["name"].as_str(), renamed.uid),
+            (Some("new"), first)
+        );
+        assert_eq!(newer.attrs["name"], "old");
+        assert_ne!(newer.uid, first);
     }
 
     fn field_schema(required: bool, nullable: bool) -> FieldSchema {

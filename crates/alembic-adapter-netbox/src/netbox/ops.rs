@@ -1627,13 +1627,9 @@ fn resolve_ref_uid(
     registry: &ObjectTypeRegistry,
     mappings: &StateMappings,
 ) -> Option<Uid> {
-    resolve_nested_ref_uid(
-        map,
-        target_hint,
-        schema,
-        |type_name, backend_id| mappings.uid_for(type_name, backend_id),
-        |url| registry.type_name_for_endpoint(url).map(str::to_string),
-    )
+    resolve_nested_ref_uid(map, target_hint, schema, mappings, |url| {
+        registry.type_name_for_endpoint(url).map(str::to_string)
+    })
 }
 
 /// the type's registry entry and schema, and the request body for a create or update.

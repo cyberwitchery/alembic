@@ -1,9 +1,7 @@
 use crate::types::ObservedObject;
 use crate::StateStore;
 use alembic_adapter_sdk::{AdapterApplyError, BackendId, Op, StateMappings};
-use alembic_core::{
-    key_string, uid_v5, FieldType, JsonMap, Key, Schema, TypeName, TypeSchema, Uid,
-};
+use alembic_core::{FieldType, JsonMap, Key, Schema, TypeName, TypeSchema, Uid};
 use anyhow::{anyhow, Result};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -409,7 +407,8 @@ impl ReadNode for ObservedObject {
 /// a reference cycle never settles and keeps its backend ids. a node `mappings`
 /// already holds keeps its uid, and one with no backend id, or of a type the
 /// schema does not declare, learns nothing. both callers refuse an undeclared
-/// type afterwards.
+/// type afterwards. a uid state binds to another node of the read stays with that
+/// one (`StateMappings::derive_uid`).
 pub(crate) fn settle_ref_keyed_uids<T, N, K>(
     nodes: &[T],
     schema: &Schema,
@@ -422,6 +421,7 @@ where
     N: Fn(&T, &TypeSchema, &StateMappings) -> JsonMap,
     K: Fn(&T, &TypeSchema, &JsonMap) -> Result<Key>,
 {
+    release_missing_owners(mappings, nodes);
     let mut pending: Vec<_> = nodes
         .iter()
         .filter_map(|node| {
@@ -451,16 +451,31 @@ where
                 continue;
             }
             let type_name = node.type_name().as_str();
-            mappings.insert(
-                type_name,
-                backend_id.clone(),
-                uid_v5(type_name, &key_string(&key)),
-            );
+            let uid = mappings.derive_uid(type_name, &key, Some(backend_id));
+            mappings.insert(type_name, backend_id.clone(), uid);
         }
         if waiting.len() == before {
             return Ok(());
         }
         pending = waiting;
+    }
+}
+
+/// free the uids of the bound objects that are gone (`StateMappings::release_missing`), for
+/// each type that `nodes` lists. a type it has no object of may not have been read.
+pub(crate) fn release_missing_owners<'a, T: ReadNode + 'a>(
+    mappings: &mut StateMappings,
+    nodes: impl IntoIterator<Item = &'a T>,
+) {
+    let mut listed: BTreeMap<&str, BTreeSet<&BackendId>> = BTreeMap::new();
+    for node in nodes {
+        if let Some(backend_id) = node.backend_id() {
+            let ids = listed.entry(node.type_name().as_str()).or_default();
+            ids.insert(backend_id);
+        }
+    }
+    for (type_name, ids) in &listed {
+        mappings.release_missing(type_name, ids);
     }
 }
 
@@ -591,28 +606,28 @@ pub(crate) fn backend_id_from_value(value: &Value) -> Option<BackendId> {
 /// key fields -- recursing into ref-typed key fields, which arrive as nested
 /// briefs themselves.
 ///
-/// `lookup` resolves a `(type_name, backend_id)` to a recorded uid and
 /// `type_for_endpoint` maps a brief's `url` to its type name.
-pub fn resolve_nested_ref_uid<L, E>(
+pub fn resolve_nested_ref_uid<E>(
     map: &Map<String, Value>,
     target_hint: Option<&str>,
     schema: &Schema,
-    lookup: L,
+    mappings: &StateMappings,
     type_for_endpoint: E,
 ) -> Option<Uid>
 where
-    L: Fn(&str, &BackendId) -> Option<Uid> + Copy,
     E: Fn(&str) -> Option<String> + Copy,
 {
+    let backend_id = map.get("id").and_then(backend_id_from_value);
     if let Some(endpoint) = map
         .get("url")
         .and_then(Value::as_str)
         .and_then(type_for_endpoint)
     {
-        if let Some(backend_id) = map.get("id").and_then(backend_id_from_value) {
-            if let Some(uid) = lookup(&endpoint, &backend_id) {
-                return Some(uid);
-            }
+        if let Some(uid) = backend_id
+            .as_ref()
+            .and_then(|id| mappings.uid_for(&endpoint, id))
+        {
+            return Some(uid);
         }
     }
 
@@ -628,7 +643,7 @@ where
                         brief,
                         Some(ref_target),
                         schema,
-                        lookup,
+                        mappings,
                         type_for_endpoint,
                     )
                     .map(|uid| Value::String(uid.to_string()))
@@ -641,14 +656,16 @@ where
         key_map.insert(key_field.clone(), resolved);
     }
     let key = Key::from(key_map);
-    Some(uid_v5(target, &key_string(&key)))
+    Some(mappings.derive_uid(target, &key, backend_id.as_ref()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use alembic_adapter_sdk::StateData;
-    use alembic_core::{FieldSchema, FieldType, JsonMap, Key, Object, TypeSchema};
+    use alembic_core::{
+        key_string, uid_v5, FieldSchema, FieldType, JsonMap, Key, Object, TypeSchema,
+    };
     use serde_json::json;
     use uuid::Uuid;
 
@@ -1090,10 +1107,6 @@ mod tests {
         None
     }
 
-    fn no_lookup(_: &str, _: &BackendId) -> Option<Uid> {
-        None
-    }
-
     fn expected_uid(target: &str, pairs: Vec<(&str, Value)>) -> Uid {
         let key = Key::from(
             pairs
@@ -1119,12 +1132,11 @@ mod tests {
             let uid = Uuid::from_u128(n);
             let url = format!("/api/dcim/sites/{}/", id.to_string().trim_matches('"'));
             let map = brief(json!({ "id": id, "url": url }));
-            let lookup = |type_name: &str, found: &BackendId| {
-                (type_name == "dcim.site" && *found == backend_id).then_some(uid)
-            };
+            let mut mappings = StateMappings::default();
+            mappings.insert("dcim.site", backend_id, uid);
             let endpoint = |candidate: &str| (candidate == url).then(|| "dcim.site".to_string());
             assert_eq!(
-                resolve_nested_ref_uid(&map, None, &schema, lookup, endpoint),
+                resolve_nested_ref_uid(&map, None, &schema, &mappings, endpoint),
                 Some(uid),
                 "{id}"
             );
@@ -1143,14 +1155,14 @@ mod tests {
             &int_brief,
             Some("dcim.site"),
             &schema,
-            no_lookup,
+            &StateMappings::default(),
             no_endpoint,
         );
         let from_str = resolve_nested_ref_uid(
             &str_brief,
             Some("dcim.site"),
             &schema,
-            no_lookup,
+            &StateMappings::default(),
             no_endpoint,
         );
         assert_eq!(from_int, Some(expected));
@@ -1194,7 +1206,7 @@ mod tests {
                 &iface,
                 Some("dcim.interface"),
                 &schema,
-                no_lookup,
+                &StateMappings::default(),
                 no_endpoint
             ),
             Some(expected)
@@ -1207,13 +1219,19 @@ mod tests {
         // no url match, no target hint -> nothing to resolve.
         let map = brief(json!({ "id": 5, "slug": "fra1" }));
         assert_eq!(
-            resolve_nested_ref_uid(&map, None, &schema, no_lookup, no_endpoint),
+            resolve_nested_ref_uid(&map, None, &schema, &StateMappings::default(), no_endpoint),
             None
         );
         // target hint whose key field is absent from the brief -> None.
         let partial = brief(json!({ "id": 5 }));
         assert_eq!(
-            resolve_nested_ref_uid(&partial, Some("dcim.site"), &schema, no_lookup, no_endpoint),
+            resolve_nested_ref_uid(
+                &partial,
+                Some("dcim.site"),
+                &schema,
+                &StateMappings::default(),
+                no_endpoint
+            ),
             None
         );
     }
@@ -1266,13 +1284,8 @@ mod tests {
             else {
                 continue;
             };
-            let uid = resolve_nested_ref_uid(
-                brief,
-                Some(target),
-                schema,
-                |type_name, backend_id| mappings.uid_for(type_name, backend_id),
-                type_for_endpoint,
-            );
+            let uid =
+                resolve_nested_ref_uid(brief, Some(target), schema, mappings, type_for_endpoint);
             let value = uid.map_or_else(|| brief["id"].clone(), |uid| json!(uid.to_string()));
             attrs.insert(field.clone(), value);
         }
@@ -1365,6 +1378,65 @@ mod tests {
                 "{type_name} {backend_id} learns the uid its final key derives"
             );
         }
+    }
+
+    /// devices on two sites called fra1, of which state binds site 1 to the uid the name derives.
+    /// `listed` are the sites in the read. returns the site each device refers to, by device id.
+    fn sites_of_devices(bound: bool, listed: &[u64]) -> (StateMappings, [Uid; 2]) {
+        let schema = brief_schema();
+        let fra1 = expected_uid("dcim.site", vec![("slug", json!("fra1"))]);
+        let bindings = BTreeMap::from([(BackendId::Int(1), fra1)]);
+        let by_type = BTreeMap::from([("dcim.site".to_string(), bindings)]);
+        let mut mappings = match bound {
+            true => StateMappings::from_by_type(by_type),
+            false => StateMappings::default(),
+        };
+        let device = |id: u64, site: u64| {
+            let url = format!("/api/dcim/sites/{site}/");
+            let site = json!({ "id": site, "url": url, "slug": "fra1" });
+            ("dcim.device", id, json!({ "site": site, "name": "leaf01" }))
+        };
+        let sites = listed
+            .iter()
+            .map(|id| ("dcim.site", *id, json!({ "slug": "fra1" })));
+        let rows = [device(11, 1), device(12, 2)].into_iter().chain(sites);
+        let read = resolve_ref_keyed_identity(
+            &raw_nodes(rows.collect()),
+            &schema,
+            &mut mappings,
+            |node, type_schema, mappings| normalize_briefs(node, type_schema, &schema, mappings),
+            |_, type_schema, attrs| build_key_from_schema(type_schema, attrs),
+        )
+        .unwrap();
+        let site_of = |device: usize| {
+            assert_eq!(read[device].key["site"], read[device].attrs["site"]);
+            serde_json::from_value(read[device].key["site"].clone()).unwrap()
+        };
+        (mappings, [site_of(0), site_of(1)])
+    }
+
+    #[test]
+    fn a_uid_bound_to_another_object_is_not_derived_for_a_second_one() {
+        let fra1 = expected_uid("dcim.site", vec![("slug", json!("fra1"))]);
+        // a lookup during an apply reads the devices alone
+        for listed in [&[][..], &[1, 2], &[2, 1]] {
+            let (mappings, [first, second]) = sites_of_devices(true, listed);
+            assert_eq!(first, fra1, "{listed:?}");
+            assert_ne!(second, fra1, "{listed:?}");
+            if !listed.is_empty() {
+                let settled = mappings.uid_for("dcim.site", &BackendId::Int(2));
+                assert_eq!(settled, Some(second), "the brief and the site agree");
+            }
+        }
+    }
+
+    #[test]
+    fn a_uid_bound_to_nothing_that_is_there_is_derived_again() {
+        let fra1 = expected_uid("dcim.site", vec![("slug", json!("fra1"))]);
+        // site 1 is gone, and 2 was made in its place
+        assert_eq!(sites_of_devices(true, &[2]).1[1], fra1);
+        // state knows neither: nothing says which of them is the declared one
+        assert_eq!(sites_of_devices(false, &[1, 2]).1, [fra1, fra1]);
     }
 
     #[test]

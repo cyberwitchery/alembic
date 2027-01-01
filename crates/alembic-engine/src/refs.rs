@@ -1,14 +1,14 @@
 //! the ref contract import and the plan path share: a ref-typed field names the
 //! target's uid, never the backend's own id.
 
-use crate::adapter_ops::backend_id_from_value;
+use crate::adapter_ops::{
+    backend_id_from_value, release_missing_owners, state_mappings_from_state,
+};
 use crate::pretty_printing::bullet_list;
 use crate::types::{ObservedObject, ObservedState};
 use crate::StateStore;
 use alembic_adapter_sdk::BackendId;
-use alembic_core::{
-    key_string, uid_v5, FieldType, JsonMap, Key, Schema, TypeName, TypeSchema, Uid,
-};
+use alembic_core::{FieldType, JsonMap, Key, Schema, TypeName, TypeSchema, Uid};
 use anyhow::{anyhow, Result};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -45,7 +45,7 @@ pub(crate) fn visit_ref_leaves(
 
 /// the key half of [`visit_ref_leaves`], for the question an object's own uid
 /// derives from its key alone.
-fn visit_key_ref_leaves(
+pub(crate) fn visit_key_ref_leaves(
     type_schema: &TypeSchema,
     key: &Key,
     visit: &mut impl FnMut(String, &str, &Value),
@@ -216,14 +216,14 @@ fn classify(
 /// bound it to, or else the one its key derives, which is how an adapter writes
 /// a ref to a target state does not know. index-aligned with the observation.
 pub(crate) fn read_uids(observed: &ObservedState, state: &StateStore) -> Vec<Uid> {
+    let mut mappings = state_mappings_from_state(state);
+    release_missing_owners(&mut mappings, observed.objects());
     observed
         .objects()
         .map(|object| {
-            object
-                .backend_id
-                .as_ref()
-                .and_then(|id| state.uid_for_backend_id(&object.type_name, id))
-                .unwrap_or_else(|| uid_v5(object.type_name.as_str(), &key_string(&object.key)))
+            let (type_name, id) = (object.type_name.as_str(), object.backend_id.as_ref());
+            id.and_then(|id| mappings.uid_for(type_name, id))
+                .unwrap_or_else(|| mappings.derive_uid(type_name, &object.key, id))
         })
         .collect()
 }

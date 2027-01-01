@@ -30,7 +30,7 @@ impl NetBoxAdapter {
 mod tests {
     use super::*;
     use alembic_adapter_sdk::{BackendId, FieldChange, Op, StateData};
-    use alembic_core::{key_string, JsonMap, Key, TypeName, Uid};
+    use alembic_core::{key_string, uid_v5, JsonMap, Key, TypeName, Uid};
     use httpmock::Method::{GET, PATCH, POST};
     use httpmock::{Mock, MockServer};
     use serde_json::json;
@@ -990,7 +990,11 @@ mod tests {
 
     /// device `n`, with the code `c`, on site `site`.
     fn device_create(n: u128, site: u128, name: &str, key: &[&str]) -> Op {
-        let attrs = json!({ "site": uid(site).to_string(), "name": name, "code": "c" });
+        device_create_on(n, uid(site), name, key)
+    }
+
+    fn device_create_on(n: u128, site: Uid, name: &str, key: &[&str]) -> Op {
+        let attrs = json!({ "site": site.to_string(), "name": name, "code": "c" });
         let of_key = key.iter().map(|field| (*field, attrs[*field].clone()));
         let key = serde_json::from_value(of_key.collect()).unwrap();
         Op::Create {
@@ -1009,6 +1013,17 @@ mod tests {
     /// were listed.
     async fn write_refused(
         server: &MockServer,
+        key: &[&str],
+        ops: &[Op],
+        there: &[Listed<'_>],
+    ) -> (anyhow::Result<Vec<Option<BackendId>>>, usize) {
+        write_refused_on(server, (uid(7), ["s7", "s8"]), key, ops, there).await
+    }
+
+    /// the same, with the uid that state binds to site 7, and the names of the sites 7 and 8.
+    async fn write_refused_on(
+        server: &MockServer,
+        (bound, names): (Uid, [&str; 2]),
         key: &[&str],
         ops: &[Op],
         there: &[Listed<'_>],
@@ -1041,7 +1056,7 @@ mod tests {
                 then.status(200).json_body(page(objects));
             })
         };
-        let site = |id: u64| json!({ "id": id, "url": format!("/api/dcim/sites/{id}/"), "name": format!("s{id}") });
+        let site = |id: u64| json!({ "id": id, "url": format!("/api/dcim/sites/{id}/"), "name": names[id as usize - 7] });
         list("/api/dcim/sites/", json!([site(7), site(8)]));
         let devices = there
             .iter()
@@ -1066,7 +1081,7 @@ mod tests {
             },
         }});
         let mut state = StateStore::new(None, StateData::default());
-        state.set_backend_id(TypeName::new("dcim.site"), uid(7), BackendId::Int(7));
+        state.set_backend_id(TypeName::new("dcim.site"), bound, BackendId::Int(7));
         let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
         let schema = serde_json::from_value(schema).unwrap();
         let result = adapter.write(&schema, ops, &state).await;
@@ -1099,6 +1114,25 @@ mod tests {
             let there = [other, (2, 7, "d1", "c")];
             let (result, _) = write_refused(&server, key, &create, &there).await;
             assert_eq!(result.unwrap(), [Some(BackendId::Int(2))], "{key:?}");
+        }
+    }
+
+    /// netbox's names are not unique for every type. the uid of the declared site is the one its
+    /// name derives, as `import` writes it.
+    #[tokio::test]
+    async fn a_refused_create_adopts_no_device_of_another_site_with_the_same_name() {
+        let site = uid_v5("dcim.site", &key_string(&key("name", json!("s7"))));
+        let keyed_on = &["site", "name"];
+        let sites = (site, ["s7", "s7"]);
+        for (there, adopted) in [
+            (vec![(1, 8, "d1", "c")], None),
+            (vec![(1, 8, "d1", "c"), (2, 7, "d1", "c")], Some(2)),
+        ] {
+            let ops = [device_create_on(1, site, "d1", keyed_on)];
+            let server = MockServer::start();
+            let (result, _) = write_refused_on(&server, sites, keyed_on, &ops, &there).await;
+            let ids = result.ok().map(|ids| ids[0].clone());
+            assert_eq!(ids, adopted.map(|id| Some(BackendId::Int(id))), "{there:?}");
         }
     }
 
@@ -1135,19 +1169,9 @@ mod tests {
     #[tokio::test]
     async fn a_refused_create_finds_its_object_on_a_parent_adopted_since() {
         let key = &["site", "name"];
-        let site = Op::Create {
-            uid: uid(8),
-            type_name: TypeName::new("dcim.site"),
-            desired: obj(
-                uid(8),
-                "dcim.site",
-                self::key("name", json!("s8")),
-                json!({ "name": "s8" }),
-            ),
-        };
         let ops = [
             device_create(1, 7, "d1", key),
-            site,
+            create_of_s8(uid(8)),
             device_create(2, 8, "d2", key),
         ];
         let there = [(1, 7, "d1", "c"), (2, 8, "d2", "c")];
@@ -1157,6 +1181,37 @@ mod tests {
             [1, 8, 2].map(|id| Some(BackendId::Int(id)))
         );
         assert_eq!(listings, 2);
+    }
+
+    /// the devices were listed for the first create, when no site was bound to the uid that the
+    /// name s8 derives. site 8 is somebody else's, and the declared one is made as site 9.
+    #[tokio::test]
+    async fn a_refused_create_adopts_no_device_listed_before_its_site_was_made() {
+        let key = &["site", "name"];
+        let site = uid_v5("dcim.site", &key_string(&self::key("name", json!("s8"))));
+        let ops = [
+            device_create(1, 7, "d1", key),
+            create_of_s8(site),
+            device_create_on(2, site, "d2", key),
+        ];
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(POST).path("/api/dcim/sites/");
+            then.status(201).json_body(json!({ "id": 9 }));
+        });
+        let there = [(1, 7, "d1", "c"), (2, 8, "d2", "c")];
+        let (result, listings) = write_refused(&server, key, &ops, &there).await;
+        assert_eq!(result.ok(), None);
+        assert_eq!(listings, 2);
+    }
+
+    fn create_of_s8(uid: Uid) -> Op {
+        let attrs = json!({ "name": "s8" });
+        Op::Create {
+            uid,
+            type_name: TypeName::new("dcim.site"),
+            desired: obj(uid, "dcim.site", key("name", json!("s8")), attrs),
+        }
     }
 
     /// `op` as an update of the object it creates, by `backend_id`.
