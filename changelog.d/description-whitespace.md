@@ -1,0 +1,1 @@
+- netbox, nautobot: whitespace around a field's `description`, such as the newline that ends a yaml block, no longer shows as a schema update in every plan

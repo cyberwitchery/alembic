@@ -9,9 +9,9 @@ mod version;
 
 use alembic_adapter_registry::{create_backend, Plugin};
 use alembic_engine::{
-    guard_drift_report, guard_unprovisioned_schema, load_inventory, load_inventory_unvalidated,
-    render_plan, run_apply, run_plan, select_ops, DriftReport, InputError, Plan, SchemaPreview,
-    StateLock, StateSettings, StateStore,
+    guard_drift_report, guard_unlisted_schema, guard_unprovisioned_schema, load_inventory,
+    load_inventory_unvalidated, render_plan, run_apply, run_plan, select_ops, DriftReport,
+    InputError, Plan, SchemaPreview, StateLock, StateSettings, StateStore,
 };
 use anyhow::{anyhow, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
@@ -150,7 +150,8 @@ enum Command {
         #[arg(long, conflicts_with = "interactive")]
         only_file: Option<PathBuf>,
         /// apply without first checking that the backend still holds what the
-        /// plan was diffed against.
+        /// plan was diffed against; with --provision, schema changes that the
+        /// plan does not list go through too.
         #[arg(long, default_value_t = false)]
         no_stale_check: bool,
     },
@@ -493,6 +494,9 @@ pub(crate) async fn run(
                     return Err(anyhow!(
                         "plan contains delete operations; re-run with --allow-delete"
                     ));
+                }
+                if !no_stale_check {
+                    guard_unlisted_schema(&backend, &plan).await?;
                 }
                 if !provision {
                     guard_unprovisioned_schema(

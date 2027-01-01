@@ -2545,7 +2545,8 @@ async fn run_apply_provision_fails_closed_on_preview_error() {
     );
 }
 
-// unprovisioned schema refuses an interactive apply before the first prompt.
+// unprovisioned schema, and with --provision a schema change the plan does not list,
+// refuse an interactive apply before the first prompt.
 #[tokio::test(flavor = "multi_thread")]
 async fn run_apply_interactive_refuses_unprovisioned_schema_before_prompting() {
     let dir = tempdir().unwrap();
@@ -2583,21 +2584,32 @@ async fn run_apply_interactive_refuses_unprovisioned_schema_before_prompting() {
         ExitCode::SUCCESS
     );
 
-    let apply = argv(&[
-        &"apply",
-        &"-p",
-        &plan_path,
-        &"--backend",
-        &"external",
-        &"--backend-config",
-        &config_path,
-        &"--interactive",
-    ]);
-    let err = run(apply, config_in(dir.path()), &settings, dir.path())
-        .await
-        .unwrap_err();
+    let apply = |flags: &[&dyn AsRef<OsStr>]| {
+        let mut args: Vec<&dyn AsRef<OsStr>> = vec![
+            &"apply",
+            &"-p",
+            &plan_path,
+            &"--backend",
+            &"external",
+            &"--backend-config",
+            &config_path,
+            &"--interactive",
+        ];
+        args.extend(flags);
+        run(argv(&args), config_in(dir.path()), &settings, dir.path())
+    };
+    let err = apply(&[]).await.unwrap_err();
     assert!(
         err.to_string().contains("plan needs schema provisioning"),
+        "{err:#}"
+    );
+
+    let mut plan: Plan = serde_json::from_slice(&std::fs::read(&plan_path).unwrap()).unwrap();
+    plan.schema_preview = Some(Default::default());
+    std::fs::write(&plan_path, serde_json::to_vec(&plan).unwrap()).unwrap();
+    let err = apply(&[&"--provision"]).await.unwrap_err();
+    assert!(
+        err.to_string().contains("which the plan does not list"),
         "{err:#}"
     );
 }

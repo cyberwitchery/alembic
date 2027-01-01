@@ -3946,11 +3946,31 @@ mod tests {
         });
 
         adapter
-            .ensure_schema(&custom_asset_schema(None, Some("who owns it"), false))
+            .ensure_schema(&custom_asset_schema(None, Some("who owns it\n"), false))
             .await
             .unwrap();
 
         field_create.assert_calls(1);
+    }
+
+    /// netbox drops the whitespace around a description, such as the newline that ends a yaml
+    /// block, so the field holds what is declared.
+    #[tokio::test]
+    async fn a_custom_object_field_needs_no_update_for_the_whitespace_around_its_description() {
+        let server = MockServer::start();
+        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
+        mock_existing_custom_object_field(
+            &server,
+            json!({"required": false, "description": "who owns it", "validation_regex": ""}),
+        );
+
+        let preview = adapter
+            .preview_schema(&custom_asset_schema(None, Some(" who owns it\n"), false))
+            .await
+            .unwrap()
+            .expect("netbox previews");
+
+        assert!(preview.updated_object_fields.is_empty(), "{preview:?}");
     }
 
     #[tokio::test]

@@ -3,8 +3,8 @@ use super::client::{
 };
 use super::mapping::{
     build_tag_inputs, custom_field_type_for_schema, custom_field_update_payload,
-    describe_custom_field_update, slugify, supports_feature, tags_from_value,
-    validation_regex_for_schema,
+    describe_custom_field_update, description_for_schema, slugify, supports_feature,
+    tags_from_value, validation_regex_for_schema,
 };
 use super::registry::{ObjectTypeInfo, ObjectTypeRegistry};
 use super::NetBoxAdapter;
@@ -2272,10 +2272,10 @@ fn custom_object_field_payload(
     if is_key || field_schema.required {
         payload.insert("required".to_string(), Value::Bool(true));
     }
-    if let Some(description) = &field_schema.description {
+    if let Some(description) = description_for_schema(field_schema) {
         payload.insert(
             "description".to_string(),
-            Value::String(description.clone()),
+            Value::String(description.to_string()),
         );
     }
     if let Some(pattern) = validation_regex_for_schema(field_schema, field_type) {

@@ -9,7 +9,7 @@ the engine is responsible for loading, validating, planning, and applying change
 3) observe backend state via adapter (default scope: desired + schema types). the observation is raw: backend ids must be unique, key ambiguity is data (see `docs/identity.md`, key ambiguity). with no deletes to detect, and every declared object bound or `--no-adopt` given, only bound objects are read
 4) bootstrap state mappings by key when missing, or when the backend id they name is gone (not under `--no-adopt`)
 5) plan deterministic operations
-6) provision schema primitives on `apply --provision` (custom fields/custom objects where supported); without it, refuse when the backend's schema preview lists changes
+6) provision schema primitives on `apply --provision` (custom fields/custom objects where supported), refusing any the plan's schema preview does not list; without the flag, refuse when the backend's schema preview lists changes
 7) apply operations in dependency order
 
 `import` is a command of its own, not a step after apply (see import below).

@@ -75,7 +75,8 @@ these hold whatever the task is.
    update means approving that whole write.
 5. **only `apply --provision` writes schema.** `plan` only previews it. a plain
    `apply` of a plan whose preview lists schema changes is refused before it
-   writes anything.
+   writes anything, and so is any `apply` when the backend by then needs a schema
+   change the preview does not list: plan again and have that reviewed.
 6. **planning can persist identity.** when no state mapping answers for a
    declared object, or the backend id it names is gone, `plan` adopts the backend
    object sharing its key and saves that binding, which later authorizes updates
@@ -144,7 +145,8 @@ into a silent answer. none of them belongs in a retry:
   populated backend, not a way to quiet an adoption you did not expect. an
   unexpected adoption means the keys are not what you thought.
 - `--no-stale-check` — asserts that whatever changed on the backend since the plan
-  was written may be overwritten (invariant 4). re-plan and review instead.
+  was written may be overwritten (invariant 4), and with `--provision` that schema
+  changes the plan does not list may be made. re-plan and review instead.
 
 if a run fails, report the failure and what it implies about the inventory. widening
 authority is the operator's decision, not a workaround.

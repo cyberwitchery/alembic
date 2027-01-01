@@ -1,0 +1,1 @@
+- apply: a schema change that the plan's schema preview does not list is refused like an object that changed since the plan, with `--provision` or without, and exits `65`; `--no-stale-check` skips the check; `alembic-engine`: the new `guard_unlisted_schema` runs it alone
