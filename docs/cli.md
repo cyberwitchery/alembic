@@ -384,6 +384,10 @@ means an apply is unfinished.
   `--no-stale-check`, or under a plan made with `--no-adopt`, nothing looks for the objects by
   key, and the same batch goes out again. to get past such a proxy then, leave out the flag, or
   plan again without `--no-adopt`. of the built-in adapters, only netbox sends creates in batches
+- once a batch got no answer, all creates that are left go one at a time, of every type and for
+  as long as the journal exists. that takes longer: 3,000 sites at 20 ms a request took 71 s,
+  and 2 s in batches. to go back to batches, plan again once something has been applied: the new
+  plan holds other operations, so it starts a journal of its own
 - the journal is keyed to the plan. editing the plan and re-running starts a fresh
   journal rather than resuming into a changed set of operations, and the old one is
   left behind
