@@ -2,7 +2,7 @@
 
 plans are json files, or yaml when the path ends in `.yaml` or `.yml`: `plan -o` writes and `apply -p` reads the format the extension names. the plan is deterministic for a given desired state and observed backend snapshot.
 
-apply a plan again only to resume an apply that did not finish (`docs/cli.md`, resuming an interrupted apply). a finished plan sends its creates again, and a backend that does not enforce uniqueness then holds each object twice; re-plan instead.
+apply a plan again only to resume an apply that did not finish (`docs/cli.md`, resuming an interrupted apply). under `--no-stale-check` or through an external adapter, a finished plan sends its creates again, and a backend that does not enforce uniqueness then holds each object twice; re-plan instead.
 
 ## schema
 

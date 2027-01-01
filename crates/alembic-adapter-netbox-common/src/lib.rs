@@ -8,6 +8,7 @@ pub mod mapping;
 mod object;
 mod registry;
 mod tags;
+mod unanswered;
 
 pub use bulk::{applied_op, known_id};
 pub use conflict::is_conflict;
@@ -15,3 +16,4 @@ pub use endpoint::normalize_endpoint;
 pub use object::listed_object;
 pub use registry::ObjectTypeRegistry;
 pub use tags::collect_tag_names;
+pub use unanswered::{Sent, Unanswered};

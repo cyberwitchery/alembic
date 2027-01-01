@@ -1075,6 +1075,10 @@ mod tests {
             !chain.contains("already exists"),
             "the conflict must not mask the lookup failure, got: {chain}"
         );
+        assert!(
+            !chain.contains("did not say"),
+            "the create was refused, so nothing was made, got: {chain}"
+        );
     }
 
     /// a site create that conflicts (409) with a same-key site, written with key
@@ -1533,6 +1537,113 @@ mod tests {
         let site = |n: u128| json!({ "id": site_id(n), "name": format!("s{n}") });
         let answer: Vec<_> = answer.iter().map(|n| site(*n)).collect();
         mock_bulk(server, PATCH, json!([site(1), site(2)]), 200, json!(answer))
+    }
+
+    /// applies the create of site 1. nautobot answers it with `status` and then lists site 2,
+    /// and site 1 if it `made` it.
+    async fn write_unanswered_create(
+        status: u16,
+        made: bool,
+        adopt_by_key: bool,
+    ) -> anyhow::Result<alembic_adapter_sdk::ApplyReport> {
+        let server = MockServer::start();
+        let dir = tempdir().unwrap();
+        mock_content_types(&server);
+        mock_empty_custom_fields(&server);
+        let site = |n: u128| json!({ "id": site_id(n), "name": format!("s{n}") });
+        let post = server.mock(|when, then| {
+            when.method(POST).path("/api/dcim/sites/");
+            then.status(status).json_body(json!({ "detail": "no" }));
+        });
+        let sites = if made {
+            json!([site(2), site(1)])
+        } else {
+            json!([site(2)])
+        };
+        server.mock(|when, then| {
+            when.method(GET).path("/api/dcim/sites/");
+            then.status(200).json_body(page(sites));
+        });
+        let mut state = state(dir.path());
+        state.set_adopt_by_key(adopt_by_key);
+        let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
+        let create = site_create(1, json!({ "name": "s1" }));
+        let result = adapter.write(&site_schema(), &[create], &state).await;
+        post.assert_calls(1);
+        result
+    }
+
+    #[tokio::test]
+    async fn a_create_nautobot_made_without_answering_is_adopted() {
+        for status in [500, 504] {
+            let report = write_unanswered_create(status, true, true).await.unwrap();
+            let [site] = report.applied.as_slice() else {
+                panic!("{report:?}");
+            };
+            assert_eq!(site.backend_id, Some(site_id(1).into()), "{status}");
+            assert!(site.adopted, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ref_to_a_create_adopted_that_way_goes_out_with_its_id() {
+        let server = MockServer::start();
+        let dir = tempdir().unwrap();
+        mock_content_types(&server);
+        mock_empty_custom_fields(&server);
+        let create = |body, status| {
+            server.mock(|when, then| {
+                when.method(POST).path("/api/dcim/sites/").json_body(body);
+                then.status(status).json_body(json!({ "id": site_id(2) }));
+            })
+        };
+        let requests = [
+            create(json!({ "name": "s1" }), 504),
+            create(json!({ "name": "s2", "parent": site_id(1) }), 201),
+        ];
+        server.mock(|when, then| {
+            when.method(GET).path("/api/dcim/sites/");
+            let sites = json!([{ "id": site_id(1), "name": "s1" }]);
+            then.status(200).json_body(page(sites));
+        });
+
+        let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
+        let ops = [
+            site_create(1, json!({ "name": "s1" })),
+            site_create(2, json!({ "name": "s2", "parent": uid(1) })),
+        ];
+        adapter
+            .write(&site_parent_schema(), &ops, &state(dir.path()))
+            .await
+            .unwrap();
+
+        requests.iter().for_each(|request| request.assert_calls(1));
+    }
+
+    /// after a `500` a site that is not there was not made, so nautobot's reason is the error.
+    #[tokio::test]
+    async fn a_create_nautobot_may_have_made_stops_the_apply() {
+        let not_again = "apply stopped, and running the same plan again could create objects \
+                         twice: nautobot did not say whether it created 1";
+        for (status, made, adopt_by_key, says) in [
+            (
+                504,
+                false,
+                true,
+                "nautobot did not say whether it created 1",
+            ),
+            (504, false, false, not_again),
+            (504, true, false, not_again),
+            (201, true, false, not_again),
+            (500, true, false, not_again),
+            (500, false, true, "Nautobot API error (status 500)"),
+            (500, false, false, "Nautobot API error (status 500)"),
+            (400, true, false, "Nautobot API error (status 400)"),
+        ] {
+            let result = write_unanswered_create(status, made, adopt_by_key).await;
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(err.starts_with(says), "{status} {made}: {err}");
+        }
     }
 
     /// nautobot checks a whole bulk create before it saves any of it, so it would save two

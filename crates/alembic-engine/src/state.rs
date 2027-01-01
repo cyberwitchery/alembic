@@ -96,6 +96,8 @@ pub struct StateStore {
     journal_storage: JournalStorageLocation,
     // whether apply keeps a create that met a same-key object; set from the plan.
     adopt_by_key: bool,
+    // the plan's creates whose objects the stale check found, by uid and type.
+    in_place: BTreeMap<(Uid, TypeName), BackendId>,
     // advisory lock held for a local-file store's whole lifetime, so two concurrent
     // runs against the same state file cannot both load-modify-save it and clobber
     // each other's mappings (the save is atomic but last-writer-wins). shared for a
@@ -128,6 +130,7 @@ impl StateStore {
             by_backend_id: BTreeMap::new(),
             journal_storage: JournalStorageLocation::None,
             adopt_by_key: true,
+            in_place: BTreeMap::new(),
             lock: None,
         };
         store.reindex();
@@ -167,6 +170,16 @@ impl StateStore {
     /// see `set_adopt_by_key`.
     pub fn adopt_by_key(&self) -> bool {
         self.adopt_by_key
+    }
+
+    /// the creates apply must not send, since their objects are on the backend already.
+    pub(crate) fn set_in_place(&mut self, in_place: BTreeMap<(Uid, TypeName), BackendId>) {
+        self.in_place = in_place;
+    }
+
+    /// see `set_in_place`.
+    pub(crate) fn in_place(&self) -> &BTreeMap<(Uid, TypeName), BackendId> {
+        &self.in_place
     }
 
     /// load state from a file path under an exclusive lock.

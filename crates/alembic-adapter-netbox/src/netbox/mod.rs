@@ -829,6 +829,10 @@ mod tests {
             !chain.contains("already exists"),
             "the conflict must not mask the lookup failure, got: {chain}"
         );
+        assert!(
+            !chain.contains("did not say"),
+            "the create was refused, so nothing was made, got: {chain}"
+        );
     }
 
     /// a site create that conflicts (409) with a same-key site, written with key
@@ -1549,6 +1553,376 @@ mod tests {
                 (uid(2), Some(BackendId::Int(12)))
             ]
         );
+    }
+
+    /// applies the creates of sites 1 and 2. netbox answers their bulk request with
+    /// `status` and then lists the sites in `there`, by id and name. returns how many creates
+    /// went out one at a time as well.
+    async fn write_unanswered_creates(
+        status: u16,
+        there: &[(u64, &str)],
+        adopt_by_key: bool,
+    ) -> (anyhow::Result<alembic_adapter_sdk::ApplyReport>, usize) {
+        let server = MockServer::start();
+        let mut state = StateStore::new(None, StateData::default());
+        state.set_adopt_by_key(adopt_by_key);
+        mock_site_type(&server);
+        let site = |n: usize| json!({ "slug": format!("s{n}"), "name": format!("s{n}") });
+        let bulk = server.mock(|when, then| {
+            when.method(POST)
+                .path("/api/dcim/sites/")
+                .json_body(json!([site(1), site(2)]));
+            then.status(status).json_body(json!({ "detail": "no" }));
+        });
+        let singles = [1, 2].map(|n| {
+            server.mock(|when, then| {
+                when.method(POST)
+                    .path("/api/dcim/sites/")
+                    .json_body(site(n));
+                then.status(201).json_body(json!({ "id": 20 + n }));
+            })
+        });
+        let sites = there
+            .iter()
+            .map(|(id, name)| json!({ "id": id, "name": name, "slug": name }))
+            .collect::<serde_json::Value>();
+        mock_list(&server, "/api/dcim/sites/", sites);
+        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
+        let result = adapter
+            .write(
+                &site_name_schema(),
+                &[site_create(1), site_create(2)],
+                &state,
+            )
+            .await;
+        bulk.assert_calls(1);
+        (result, singles.iter().map(|single| single.calls()).sum())
+    }
+
+    #[tokio::test]
+    async fn creates_netbox_made_without_answering_are_adopted_and_not_sent_again() {
+        for status in [500, 502, 504] {
+            let (result, singles) =
+                write_unanswered_creates(status, &[(11, "s1"), (12, "s2")], true).await;
+            let applied: Vec<_> = result
+                .unwrap()
+                .applied
+                .into_iter()
+                .map(|op| (op.uid, op.backend_id, op.adopted))
+                .collect();
+            assert_eq!(
+                applied,
+                [
+                    (uid(1), Some(BackendId::Int(11)), true),
+                    (uid(2), Some(BackendId::Int(12)), true)
+                ]
+            );
+            assert_eq!(singles, 0, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ref_to_a_create_adopted_that_way_goes_out_with_its_id() {
+        let server = MockServer::start();
+        let mut state = StateStore::new(None, StateData::default());
+        state.set_backend_id(TypeName::new("dcim.site"), uid(3), BackendId::Int(3));
+        mock_site_type(&server);
+        server.mock(|when, then| {
+            when.method(POST).path("/api/dcim/sites/");
+            then.status(504);
+        });
+        let site = |id: u64, name: &str| json!({ "id": id, "name": name, "slug": name });
+        let sites = json!([site(3, "s3"), site(11, "s1"), site(12, "s2")]);
+        mock_list(&server, "/api/dcim/sites/", sites);
+        let patch = server.mock(|when, then| {
+            when.method(PATCH)
+                .path("/api/dcim/sites/3/")
+                .json_body_includes(r#"{ "parent": 11 }"#);
+            then.status(200).json_body(json!({ "id": 3 }));
+        });
+        let mut under_first = site_update(3);
+        if let Op::Update { desired, .. } = &mut under_first {
+            let parent = json!(uid(1).to_string());
+            desired.attrs.insert("parent".to_string(), parent);
+        }
+        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
+        let ops = [site_create(1), site_create(2), under_first];
+        adapter
+            .write(&site_parent_schema(), &ops, &state)
+            .await
+            .unwrap();
+        patch.assert_calls(1);
+    }
+
+    /// netbox may still be at work on them, or what is there does not settle it: only one of
+    /// the two, or two sites under each name.
+    #[tokio::test]
+    async fn unanswered_creates_that_are_not_found_stop_the_apply() {
+        let there: [(u16, &[(u64, &str)]); 5] = [
+            (504, &[]),
+            (504, &[(11, "s10"), (12, "s20")]),
+            (504, &[(11, "s1")]),
+            (500, &[(11, "s1")]),
+            (500, &[(11, "s1"), (12, "s1"), (13, "s2"), (14, "s2")]),
+        ];
+        for (status, there) in there {
+            let (result, singles) = write_unanswered_creates(status, there, true).await;
+            let err = result.unwrap_err().to_string();
+            assert!(err.starts_with("netbox did not say"), "{err}");
+            assert_eq!(singles, 0, "{status} {there:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unanswered_creates_that_cannot_be_looked_up_stop_the_apply() {
+        let server = MockServer::start();
+        let state = StateStore::new(None, StateData::default());
+        mock_site_type(&server);
+        let post = server.mock(|when, then| {
+            when.method(POST).path("/api/dcim/sites/");
+            then.status(500);
+        });
+        server.mock(|when, then| {
+            when.method(GET).path("/api/dcim/sites/");
+            then.status(503);
+        });
+        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
+        let ops = [site_create(1), site_create(2)];
+        let result = adapter.write(&site_name_schema(), &ops, &state).await;
+        let err = result.unwrap_err();
+        assert!(err.to_string().starts_with("netbox did not say"), "{err:#}");
+        assert!(err.chain().any(crate::is_unavailable), "{err:#}");
+        post.assert_calls(1);
+    }
+
+    #[tokio::test]
+    async fn creates_netbox_refused_or_failed_on_go_again_one_by_one() {
+        for status in [400, 500] {
+            let others = &[(11, "s10"), (12, "s20")];
+            let (result, singles) = write_unanswered_creates(status, others, true).await;
+            assert_eq!(result.unwrap().applied.len(), 2);
+            assert_eq!(singles, 2, "{status}");
+        }
+    }
+
+    /// creates a site, then the vlans v1 and v2 on it, keyed by site, name and the custom
+    /// field `code`. netbox answers the bulk request for the vlans with `status` and then lists
+    /// the vlans in `there`, by id, site, name and code. sent alone, v1 is made and v2 fails.
+    /// returns how often v1 went out alone as well.
+    async fn write_unanswered_vlans(
+        status: u16,
+        there: &[(u64, u64, &str, &str)],
+    ) -> (anyhow::Result<alembic_adapter_sdk::ApplyReport>, usize) {
+        let server = MockServer::start();
+        let object_type = |app: &str, model: &str| {
+            json!({
+                "app_label": app,
+                "model": model,
+                "rest_api_endpoint": format!("/api/{app}/{model}s/"),
+                "features": ["custom-fields"]
+            })
+        };
+        let object_types = json!([object_type("dcim", "site"), object_type("ipam", "vlan")]);
+        mock_list(&server, "/api/core/object-types/", object_types);
+        let code = json!([{
+            "id": 1,
+            "name": "code",
+            "object_types": ["ipam.vlan"],
+            "type": { "value": "text" }
+        }]);
+        mock_list(&server, "/api/extras/custom-fields/", code);
+        let vlans = there
+            .iter()
+            .map(|(id, site, name, code)| {
+                let site = json!({ "id": site, "url": format!("/api/dcim/sites/{site}/") });
+                json!({ "id": id, "site": site, "name": name, "custom_fields": { "code": code } })
+            })
+            .collect::<serde_json::Value>();
+        mock_list(&server, "/api/ipam/vlans/", vlans);
+        let post = |path: &str, body: serde_json::Value, status: u16, answer| {
+            server.mock(|when, then| {
+                when.method(POST).path(path).json_body(body);
+                then.status(status).json_body(answer);
+            })
+        };
+        let vlan = |name| json!({ "site": 7, "name": name, "custom_fields": { "code": "c" } });
+        let no = json!({ "detail": "no" });
+        post(
+            "/api/dcim/sites/",
+            json!({ "name": "fra1" }),
+            201,
+            json!({ "id": 7 }),
+        );
+        let both = json!([vlan("v1"), vlan("v2")]);
+        let bulk = post("/api/ipam/vlans/", both, status, no.clone());
+        let first = post("/api/ipam/vlans/", vlan("v1"), 201, json!({ "id": 21 }));
+        post("/api/ipam/vlans/", vlan("v2"), 500, no);
+
+        let text = json!({ "type": "string" });
+        let site = json!({ "type": "ref", "target": "dcim.site" });
+        let of_vlan = json!({ "site": site, "name": text, "code": text });
+        let schema = json!({ "types": {
+            "dcim.site": { "key": { "name": text }, "fields": { "name": text } },
+            "ipam.vlan": { "key": of_vlan, "fields": of_vlan },
+        }});
+        let create = |n: u128, type_name: &str, attrs: serde_json::Value| Op::Create {
+            uid: uid(n),
+            type_name: TypeName::new(type_name),
+            desired: obj(
+                uid(n),
+                type_name,
+                serde_json::from_value(attrs.clone()).unwrap(),
+                attrs,
+            ),
+        };
+        let on_site = |name| json!({ "site": uid(1).to_string(), "name": name, "code": "c" });
+        let ops = [
+            create(1, "dcim.site", json!({ "name": "fra1" })),
+            create(2, "ipam.vlan", on_site("v1")),
+            create(3, "ipam.vlan", on_site("v2")),
+        ];
+        let state = StateStore::new(None, StateData::default());
+        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
+        let schema = serde_json::from_value(schema).unwrap();
+        let result = adapter.write(&schema, &ops, &state).await;
+        bulk.assert_calls(1);
+        (result, first.calls())
+    }
+
+    /// somebody else's vlans, which netbox's own filters take for v1 and v2: a custom object
+    /// type's text matches a part of the name, `site` takes a slug and no id, and the name of
+    /// a custom field is no filter at all.
+    #[tokio::test]
+    async fn unanswered_creates_are_matched_by_their_whole_key() {
+        for others in [
+            [(1, 7, "v1-old", "c"), (2, 7, "v2-old", "c")],
+            [(1, 8, "v1", "c"), (2, 8, "v2", "c")],
+            [(1, 7, "v1", "d"), (2, 7, "v2", "d")],
+        ] {
+            let (result, alone) = write_unanswered_vlans(500, &others).await;
+            let err = result.unwrap_err().to_string();
+            assert!(!err.starts_with("netbox did not say"), "{others:?}: {err}");
+            assert_eq!(alone, 1, "{others:?}");
+
+            let ours = [(31, 7, "v1", "c"), (32, 7, "v2", "c")];
+            let there = [others, ours].concat();
+            let (result, alone) = write_unanswered_vlans(504, &there).await;
+            let applied: Vec<_> = result
+                .unwrap()
+                .applied
+                .into_iter()
+                .map(|op| (op.backend_id, op.adopted))
+                .collect();
+            let expected = [(7, false), (31, true), (32, true)];
+            assert_eq!(
+                applied,
+                expected.map(|(id, adopted)| (Some(BackendId::Int(id)), adopted))
+            );
+            assert_eq!(alone, 0, "{others:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_no_adopt_plan_stops_at_creates_netbox_made_without_answering() {
+        let (result, singles) =
+            write_unanswered_creates(504, &[(11, "s1"), (12, "s2")], false).await;
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.starts_with(NOT_AGAIN), "{err}");
+        assert!(
+            err.contains("under these keys now, such as backend id 11"),
+            "{err}"
+        );
+        assert_eq!(singles, 0);
+    }
+
+    #[tokio::test]
+    async fn a_no_adopt_plan_is_not_to_be_applied_again_unseen() {
+        let (result, singles) = write_unanswered_creates(504, &[], false).await;
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.starts_with(NOT_AGAIN), "{err}");
+        assert_eq!(singles, 0);
+    }
+
+    /// what a `--no-adopt` plan fails with once a create may have been made.
+    const NOT_AGAIN: &str = "apply stopped, and running the same plan again could create objects \
+                             twice: netbox did not say whether it created";
+
+    /// applies the create of site 1, which goes out alone. netbox answers it with `status` and
+    /// then lists the sites in `there`, by id and name.
+    async fn write_unanswered_create(
+        status: u16,
+        there: &[(u64, &str)],
+        adopt_by_key: bool,
+    ) -> anyhow::Result<alembic_adapter_sdk::ApplyReport> {
+        let server = MockServer::start();
+        let mut state = StateStore::new(None, StateData::default());
+        state.set_adopt_by_key(adopt_by_key);
+        mock_site_type(&server);
+        let post = server.mock(|when, then| {
+            when.method(POST).path("/api/dcim/sites/");
+            then.status(status).json_body(json!({ "detail": "no" }));
+        });
+        let sites = there
+            .iter()
+            .map(|(id, name)| json!({ "id": id, "name": name, "slug": name }))
+            .collect::<serde_json::Value>();
+        mock_list(&server, "/api/dcim/sites/", sites);
+        let adapter = NetBoxAdapter::new(&server.base_url(), "token").unwrap();
+        let result = adapter
+            .write(&site_name_schema(), &[site_create(1)], &state)
+            .await;
+        post.assert_calls(1);
+        result
+    }
+
+    #[tokio::test]
+    async fn a_create_sent_alone_that_netbox_made_without_answering_is_adopted() {
+        for status in [500, 504] {
+            let there = &[(10, "s10"), (11, "s1")];
+            let report = write_unanswered_create(status, there, true).await.unwrap();
+            let [site] = report.applied.as_slice() else {
+                panic!("{report:?}");
+            };
+            assert_eq!(site.backend_id, Some(BackendId::Int(11)), "{status}");
+            assert!(site.adopted, "{status}");
+        }
+    }
+
+    /// after a `500` a site that is not there was not made, so netbox's reason is the error.
+    #[tokio::test]
+    async fn a_create_sent_alone_that_may_have_been_made_stops_the_apply() {
+        let there: &[(u64, &str)] = &[(11, "s1")];
+        for (status, there, adopt_by_key, says) in [
+            (
+                504,
+                &[][..],
+                true,
+                "netbox did not say whether it created 1",
+            ),
+            (504, &[], false, NOT_AGAIN),
+            (504, there, false, NOT_AGAIN),
+            (201, there, false, NOT_AGAIN),
+            (500, there, false, NOT_AGAIN),
+            (500, &[], true, "NetBox API error (status 500)"),
+            (500, &[], false, "NetBox API error (status 500)"),
+            (400, there, false, "NetBox API error (status 400)"),
+        ] {
+            let result = write_unanswered_create(status, there, adopt_by_key).await;
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(err.starts_with(says), "{status} {there:?}: {err}");
+        }
+    }
+
+    /// others may hold a key of such a plan, even twice, so one site missing says that netbox
+    /// made none of them.
+    #[tokio::test]
+    async fn a_no_adopt_plan_goes_on_past_others_objects_under_its_keys() {
+        let there: [&[(u64, &str)]; 2] = [&[(11, "s1")], &[(11, "s1"), (12, "s1")]];
+        for there in there {
+            let (result, singles) = write_unanswered_creates(500, there, false).await;
+            assert_eq!(result.unwrap().applied.len(), 2);
+            assert_eq!(singles, 2, "{there:?}");
+        }
     }
 
     #[tokio::test]

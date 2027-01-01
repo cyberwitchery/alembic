@@ -2,10 +2,10 @@ use crate::pretty_printing::bullet_list;
 use crate::sort_ops_for_apply;
 use crate::types::{Backend, Effects, ObservedState, Observer, Plan, CANNOT_OBSERVE};
 use crate::StateStore;
-use alembic_adapter_sdk::{ApplyReport, Op, ProvisionReport, Tense};
+use alembic_adapter_sdk::{ApplyReport, BackendId, Op, ProvisionReport, Tense};
 use alembic_core::{Inventory, TypeName, Uid};
 use anyhow::{anyhow, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// whether state has a backend binding for every declared object.
 fn every_declared_object_is_bound(inventory: &Inventory, state: &StateStore) -> bool {
@@ -308,6 +308,7 @@ pub(crate) async fn apply(
     state: &mut StateStore,
     allow_delete: bool,
     provision: bool,
+    in_place: BTreeMap<(Uid, TypeName), BackendId>,
 ) -> Result<ApplyReport> {
     guard_effects(backend, plan)?;
     if !allow_delete {
@@ -348,7 +349,10 @@ pub(crate) async fn apply(
     // a plan without the field predates it and adopted.
     let adopt_by_key = plan.adopt_by_key.unwrap_or(true);
     state.set_adopt_by_key(adopt_by_key);
-    let mut apply_report = emitter.write(&plan.schema, &ordered, state).await?;
+    state.set_in_place(in_place);
+    let written = emitter.write(&plan.schema, &ordered, state).await;
+    state.set_in_place(BTreeMap::new());
+    let mut apply_report = written?;
     guard_report_ops(&apply_report, &ordered)?;
     guard_key_adoption(&apply_report, &ordered, adopt_by_key)?;
 

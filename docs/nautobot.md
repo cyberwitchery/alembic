@@ -22,6 +22,7 @@ ci against the same image. use that pin when reporting a compatibility issue.
 - apply sends updates of one type in bulk requests of up to 25 objects, and deletes in requests
   of up to 10. a batch nautobot refuses, or updates only in part because an object is gone, is
   sent again one object at a time.
+- a create without a usable answer is not sent again, as on netbox (`docs/netbox.md`).
 - creates go one at a time: nautobot does not check the objects of a bulk create against each
   other, so it would save two that conflict.
 - plan and apply read objects bound in state by id, up to 25 in a request, so a request stays

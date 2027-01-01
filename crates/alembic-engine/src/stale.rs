@@ -2,7 +2,7 @@
 
 use crate::state::StateStore;
 use crate::types::{Backend, Plan};
-use alembic_adapter_sdk::{FieldChange, Op, StateData};
+use alembic_adapter_sdk::{BackendId, FieldChange, Op, StateData};
 use alembic_core::{key_string, Inventory, Key, Object, TypeName, Uid};
 use anyhow::Result;
 use serde_json::Value;
@@ -37,12 +37,22 @@ impl fmt::Display for StalePlan {
 /// object since recreated under another backend id (`recreated`). deletes and write-only
 /// backends are not checked.
 pub async fn guard_stale_plan(backend: &Backend, plan: &Plan, state: &StateStore) -> Result<()> {
+    creates_in_place(backend, plan, state).await.map(drop)
+}
+
+/// `guard_stale_plan`, handing back what it found out on the way: the plan's creates
+/// whose objects are on the backend already, with their backend ids.
+pub(crate) async fn creates_in_place(
+    backend: &Backend,
+    plan: &Plan,
+    state: &StateStore,
+) -> Result<BTreeMap<(Uid, TypeName), BackendId>> {
     let Ok(observer) = backend.observer() else {
-        return Ok(());
+        return Ok(BTreeMap::new());
     };
     let planned = planned_objects(&plan.ops);
     if planned.is_empty() {
-        return Ok(());
+        return Ok(BTreeMap::new());
     }
     let objects: Vec<Object> = planned.values().map(|&object| object.clone()).collect();
     let inventory = Inventory {
@@ -88,11 +98,24 @@ pub async fn guard_stale_plan(backend: &Backend, plan: &Plan, state: &StateStore
         .filter_map(|op| moved(op, &plan.ops))
         .chain(unneeded.filter_map(|op| recreated(op, &scratch)))
         .collect();
-    if changed.is_empty() {
-        Ok(())
-    } else {
-        Err(StalePlan { changed }.into())
+    if !changed.is_empty() {
+        return Err(StalePlan { changed }.into());
     }
+    let missing: BTreeSet<_> = creates(&now.ops).collect();
+    Ok(creates(&plan.ops)
+        .filter(|create| !missing.contains(create))
+        .filter_map(|(uid, type_name)| {
+            let backend_id = scratch.backend_id(type_name.clone(), uid)?;
+            Some(((uid, type_name.clone()), backend_id))
+        })
+        .collect())
+}
+
+/// the uid and type of each create in `ops`.
+fn creates(ops: &[Op]) -> impl Iterator<Item = (Uid, &TypeName)> {
+    ops.iter()
+        .filter(|op| matches!(op, Op::Create { .. }))
+        .map(|op| (op.uid(), op.type_name()))
 }
 
 /// the object each create or update writes, by uid and type. a uid created and

@@ -1,0 +1,1 @@
+- `alembic-adapter-sdk`: `RetryApplyDriver` has the new `outcome_unknown`, for an error that leaves open whether an op or a batch was applied, and `adopts_by_key`: the loop stops at such an error, and fails with the new `RetryApplyError::Unrepeatable` if the plan does not adopt by key

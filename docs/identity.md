@@ -111,8 +111,12 @@ appeared after the plan was made or an earlier run created it, binds that
 object only if the plan adopted by key: apply then reports it like `plan` does,
 `adopted N existing object(s) by key at apply` on stderr and `"adopted": true`
 on its entry in the apply report. the stale check (`docs/cli.md`, apply) comes
-first, and refuses when that object's declared attrs differ; binding writes no
-attrs, so under `--no-stale-check` a difference is left to the next plan. under
+first: it refuses when that object's declared attrs differ, and where they match
+a built-in writer binds the object without sending the create. binding writes no
+attrs, so under `--no-stale-check` a difference is left to the next plan. a
+create whose answer was lost is looked up by its key too (`docs/netbox.md`), so
+under `--no-stale-check`, if it was not made and others have taken the key since
+the plan, apply adopts their object and exits `0`. under
 a `--no-adopt` plan the create fails instead, naming the object, and nothing is
 bound. a built-in writer is refused at that create, before any operation that
 references it runs. an external adapter runs its whole write before apply sees

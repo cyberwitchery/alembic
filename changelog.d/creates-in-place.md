@@ -1,0 +1,1 @@
+- apply: a built-in adapter no longer sends a create whose object the stale check finds on the backend with the plan's values, and binds that object instead, so applying the same plan again, after an interrupted apply or a finished one, no longer makes objects twice
