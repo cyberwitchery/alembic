@@ -73,9 +73,10 @@ pub trait RetryApplyDriver: Send {
         1
     }
     /// how many creates to send at once if the journal says that a batch got no answer
-    /// before, as the same batch may get none again. `batch_size` by default: a driver
-    /// that lowers it has to know that the creates still to send were not made by then.
-    fn batch_size_after_unanswered(&self) -> usize {
+    /// before, as the same batch may get none again. `pending` is what this run has left to
+    /// apply. `batch_size` by default: a driver that lowers it has to know that it is going
+    /// to send creates from `pending`, and that none of those was made by then.
+    fn batch_size_after_unanswered(&self, _pending: &[Op]) -> usize {
         self.batch_size()
     }
     /// apply `ops`, of one type and kind, all or nothing: on an error none of them is
@@ -145,11 +146,12 @@ pub async fn apply_non_delete_with_retries<'a, D: RetryApplyDriver>(
 
     let batch_size = driver.batch_size();
     let create_batch_size = match journal.as_deref() {
-        Some(journal) if journal.has_unanswered_ops() => driver.batch_size_after_unanswered(),
+        Some(journal) if journal.has_unanswered_ops() => {
+            driver.batch_size_after_unanswered(&pending)
+        }
         _ => batch_size,
     };
-    let creates_left = pending.iter().any(|op| matches!(op, Op::Create { .. }));
-    if creates_left && create_batch_size < batch_size {
+    if create_batch_size < batch_size {
         tracing::warn!(
             "an earlier run got no answer to a batch of creates, so creates now go {create_batch_size} at a time instead of {batch_size}"
         );
@@ -161,7 +163,7 @@ pub async fn apply_non_delete_with_retries<'a, D: RetryApplyDriver>(
 
         let size = |op: &Op| match op {
             Op::Create { .. } => create_batch_size,
-            _ => batch_size,
+            Op::Update { .. } | Op::Delete { .. } => batch_size,
         };
         for batch in batches(current, size) {
             if batch.len() > 1 {
@@ -1060,7 +1062,7 @@ mod tests {
             self.size
         }
 
-        fn batch_size_after_unanswered(&self) -> usize {
+        fn batch_size_after_unanswered(&self, _pending: &[Op]) -> usize {
             self.after_unanswered
         }
 
