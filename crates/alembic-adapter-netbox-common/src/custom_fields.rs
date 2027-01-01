@@ -2,8 +2,8 @@
 //! and which it converges.
 
 use crate::mapping::{
-    custom_field_update_payload, describe_custom_field_update, merge_shared_field_properties,
-    validation_regex_for_schema, ExistingCustomField,
+    custom_field_update_payload, describe_custom_field_update, description_for_schema,
+    merge_shared_field_properties, validation_regex_for_schema, ExistingCustomField,
 };
 use alembic_core::{FieldSchema, FieldType, TypeName};
 use anyhow::{anyhow, Result};
@@ -41,7 +41,7 @@ impl CustomFieldBackend {
         if field_schema.required {
             payload.insert("required".to_string(), json!(true));
         }
-        if let Some(description) = &field_schema.description {
+        if let Some(description) = description_for_schema(field_schema) {
             payload.insert("description".to_string(), json!(description));
         }
         if let Some(pattern) = validation_regex_for_schema(field_schema, &field_type) {
@@ -550,6 +550,28 @@ mod tests {
         let field = serde_json::from_value(json!({ "type": "int", "pattern": "^1" }))?;
         let payload = BACKEND.create_payload("dcim.site", "tier", &field);
         assert_eq!(payload.get("validation_regex"), None);
+        Ok(())
+    }
+
+    /// `description: |` in yaml ends in a newline, which the backend does not keep. a space at
+    /// the end of a pattern has a meaning.
+    #[test]
+    fn a_description_goes_out_and_compares_without_the_whitespace_around_it() -> Result<()> {
+        let tier = json!({ "type": "string", "description": " the tier\n", "pattern": "^T " });
+        let field = serde_json::from_value(tier.clone())?;
+        let payload = BACKEND.create_payload("dcim.site", "tier", &field);
+        assert_eq!(payload["description"], "the tier");
+        assert_eq!(payload["validation_regex"], "^T ");
+
+        let held = CustomFieldDef {
+            current: ExistingCustomField {
+                required: false,
+                description: "the tier".to_string(),
+                validation_regex: "^T ".to_string(),
+            },
+            ..select()
+        };
+        assert!(share(held, tier.clone(), tier)?.is_none());
         Ok(())
     }
 

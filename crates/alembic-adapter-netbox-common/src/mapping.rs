@@ -58,6 +58,12 @@ pub fn validation_regex_for_schema<'a>(
         .map(|format| format_regex(&format))
 }
 
+/// the description a backend keeps for `field`: both drop the whitespace around a text, such as
+/// the newline that ends a yaml block.
+pub fn description_for_schema(field: &FieldSchema) -> Option<&str> {
+    field.description.as_deref().map(str::trim)
+}
+
 /// what a backend custom field currently holds for the properties a provision
 /// converges. an unset one reads as the backends' own empty value, so a property
 /// neither side sets compares equal and produces no patch.
