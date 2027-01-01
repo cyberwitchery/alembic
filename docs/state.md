@@ -141,7 +141,17 @@ CREATE TABLE IF NOT EXISTS alembic_journal (
   op_hash BIGINT NOT NULL,
   done BOOLEAN NOT NULL DEFAULT FALSE,
   backend_id JSONB,
+  unanswered BOOLEAN NOT NULL DEFAULT FALSE,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (journal_key, idx)
 );
+```
+
+a table made by alembic 0.14 or older has no `unanswered` yet. alembic adds it when it opens the
+journal, which postgres allows only the owner of the table. if the runtime role is not the owner,
+the owner has to add the column before the next apply, which otherwise stops before its first
+operation with `must be owner of table alembic_journal`. alembic 0.14 works with the column too:
+
+```sql
+ALTER TABLE alembic_journal ADD COLUMN IF NOT EXISTS unanswered BOOLEAN NOT NULL DEFAULT FALSE;
 ```

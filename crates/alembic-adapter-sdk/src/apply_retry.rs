@@ -72,6 +72,13 @@ pub trait RetryApplyDriver: Send {
     fn batch_size(&self) -> usize {
         1
     }
+    /// how many creates to send at once if the journal says that a batch got no answer
+    /// before, as the same batch may get none again. `pending` is what this run has left to
+    /// apply. `batch_size` by default: a driver that lowers it has to know that it is going
+    /// to send creates from `pending`, and that none of those was made by then.
+    fn batch_size_after_unanswered(&self, _pending: &[Op]) -> usize {
+        self.batch_size()
+    }
     /// apply `ops`, of one type and kind, all or nothing: on an error none of them is
     /// applied, and the loop applies each on its own instead, unless `outcome_unknown`.
     /// the default applies them in turn, so a driver raising `batch_size` overrides this
@@ -137,11 +144,28 @@ pub async fn apply_non_delete_with_retries<'a, D: RetryApplyDriver>(
         driver.resume(&resumed);
     }
 
+    let batch_size = driver.batch_size();
+    let create_batch_size = match journal.as_deref() {
+        Some(journal) if journal.has_unanswered_ops() => {
+            driver.batch_size_after_unanswered(&pending)
+        }
+        _ => batch_size,
+    };
+    if create_batch_size < batch_size {
+        tracing::warn!(
+            "an earlier run got no answer to a batch of creates, so creates now go {create_batch_size} at a time instead of {batch_size}"
+        );
+    }
+
     while !pending.is_empty() {
         let current = std::mem::take(&mut pending);
         let applied_before = applied.len();
 
-        for batch in batches(current, driver.batch_size()) {
+        let size = |op: &Op| match op {
+            Op::Create { .. } => create_batch_size,
+            Op::Update { .. } | Op::Delete { .. } => batch_size,
+        };
+        for batch in batches(current, size) {
             if batch.len() > 1 {
                 match driver.apply_non_delete_batch(&batch).await {
                     Ok(applied_ops) if applied_ops.len() == batch.len() => {
@@ -152,6 +176,7 @@ pub async fn apply_non_delete_with_retries<'a, D: RetryApplyDriver>(
                         continue;
                     }
                     Err(err) if driver.outcome_unknown(&err) => {
+                        mark_unanswered(journal.as_deref_mut(), &batch).await;
                         return Err(stopped(driver, journal.as_deref(), err));
                     }
                     // nothing in the batch was applied: each op goes on its own, which names
@@ -231,13 +256,28 @@ async fn mark_done(
     Ok(())
 }
 
+/// a journal that cannot take the record does not hide what the run failed with.
+async fn mark_unanswered(journal: Option<&mut Journal>, batch: &[Op]) {
+    let Some(journal) = journal else {
+        return;
+    };
+    if let Err(err) = journal.mark_ops_as_unanswered(batch).await {
+        let causes: String = std::iter::successors(err.source(), |&cause| cause.source())
+            .map(|cause| format!(": {cause}"))
+            .collect();
+        tracing::warn!(
+            "the journal does not record that a batch got no answer, so a re-run sends it the same way again: {err}{causes}"
+        );
+    }
+}
+
 /// `ops` in order, cut into runs of one type and kind of at most `size` ops each.
-fn batches(ops: Vec<Op>, size: usize) -> Vec<Vec<Op>> {
+fn batches(ops: Vec<Op>, size: impl Fn(&Op) -> usize) -> Vec<Vec<Op>> {
     let mut batches: Vec<Vec<Op>> = Vec::new();
     for op in ops {
         match batches.last_mut() {
             Some(batch)
-                if batch.len() < size.max(1)
+                if batch.len() < size(&op).max(1)
                     && batch[0].type_name() == op.type_name()
                     && std::mem::discriminant(&batch[0]) == std::mem::discriminant(&op) =>
             {
@@ -507,6 +547,7 @@ fn collect_missing_refs<V>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::journal::{JournalBackend, OpWithMeta};
     use alembic_core::{JsonMap, Key, Object};
     use anyhow::anyhow;
     use anyhow::Result;
@@ -979,6 +1020,8 @@ mod tests {
     /// records each call: `batch:<uids>`, `op:<uid>`, or `resume:<uid>` per op handed back.
     struct BatchDriver {
         size: usize,
+        // the size for creates once a batch got no answer
+        after_unanswered: usize,
         refuse_batches: bool,
         // a batch answers for one op fewer than it was given
         short_batches: bool,
@@ -1017,6 +1060,10 @@ mod tests {
 
         fn batch_size(&self) -> usize {
             self.size
+        }
+
+        fn batch_size_after_unanswered(&self, _pending: &[Op]) -> usize {
+            self.after_unanswered
         }
 
         async fn apply_non_delete_batch(&mut self, ops: &[Op]) -> Result<Vec<AppliedOp>> {
@@ -1071,6 +1118,7 @@ mod tests {
             .unwrap();
         let mut driver = BatchDriver {
             size: 2,
+            after_unanswered: 2,
             refuse_batches: false,
             short_batches: false,
             unanswered: None,
@@ -1104,6 +1152,7 @@ mod tests {
             .unwrap();
         let mut driver = BatchDriver {
             size: 1,
+            after_unanswered: 1,
             refuse_batches: false,
             short_batches: false,
             unanswered: None,
@@ -1123,6 +1172,7 @@ mod tests {
         let ops = vec![create_of(1, "a"), create_of(2, "a")];
         let mut driver = BatchDriver {
             size: 10,
+            after_unanswered: 10,
             refuse_batches: true,
             short_batches: false,
             unanswered: None,
@@ -1147,6 +1197,7 @@ mod tests {
             .unwrap();
         let mut driver = BatchDriver {
             size: 2,
+            after_unanswered: 2,
             refuse_batches: false,
             short_batches: false,
             unanswered: Some(3),
@@ -1170,6 +1221,140 @@ mod tests {
         assert!(format!("{err:#}").contains("no answer"), "{err:#}");
     }
 
+    /// the run that stopped at a batch, then one of a driver that lowers the size for it,
+    /// and one of a driver that does not.
+    #[tokio::test]
+    async fn creates_go_in_smaller_batches_once_one_got_no_answer() {
+        let update = |uid| match create_of(uid, "a") {
+            Op::Create {
+                uid,
+                type_name,
+                desired,
+            } => Op::Update {
+                uid,
+                type_name,
+                desired,
+                changes: vec![],
+                backend_id: None,
+            },
+            _ => unreachable!(),
+        };
+        let mut ops: Vec<Op> = (1..=6).map(|uid| create_of(uid, "a")).collect();
+        ops.extend([update(7), update(8)]);
+        for (after_unanswered, expected) in [
+            (
+                1,
+                vec![
+                    "resume:1",
+                    "resume:2",
+                    "op:3",
+                    "op:4",
+                    "op:5",
+                    "op:6",
+                    "batch:7,8",
+                ],
+            ),
+            (
+                2,
+                vec![
+                    "resume:1",
+                    "resume:2",
+                    "batch:3,4",
+                    "batch:5,6",
+                    "batch:7,8",
+                ],
+            ),
+        ] {
+            let dir = tempdir().unwrap();
+            let run = |unanswered| {
+                let (dir, ops) = (dir.path().to_owned(), ops.clone());
+                async move {
+                    let mut journal = Journal::load_or_create_with_file(&dir, "smaller", &ops)
+                        .await
+                        .unwrap();
+                    let mut driver = BatchDriver {
+                        size: 2,
+                        after_unanswered,
+                        refuse_batches: false,
+                        short_batches: false,
+                        unanswered,
+                        adopts_by_key: true,
+                        calls: vec![],
+                    };
+                    let applied =
+                        apply_non_delete_with_retries(&ops, Some(&mut journal), &mut driver)
+                            .await
+                            .is_ok();
+                    (applied, driver.calls)
+                }
+            };
+
+            let (applied, calls) = run(Some(3)).await;
+            assert!(!applied);
+            assert_eq!(calls, ["batch:1,2", "batch:3,4"]);
+            let (applied, calls) = run(None).await;
+            assert!(applied);
+            assert_eq!(calls, expected);
+        }
+    }
+
+    /// keeps nothing, and refuses a record of an unanswered batch.
+    #[derive(Debug)]
+    struct RefusingBackend;
+
+    #[async_trait]
+    impl JournalBackend for RefusingBackend {
+        async fn load(&mut self, _key: &str) -> Result<Option<Vec<OpWithMeta>>, JournalError> {
+            Ok(None)
+        }
+
+        async fn write_all(&mut self, _key: &str, _ops: &[OpWithMeta]) -> Result<(), JournalError> {
+            Ok(())
+        }
+
+        async fn append_done(
+            &mut self,
+            _index: usize,
+            _backend_id: Option<&BackendId>,
+        ) -> Result<(), JournalError> {
+            Ok(())
+        }
+
+        async fn append_unanswered(&mut self, _indexes: &[usize]) -> Result<(), JournalError> {
+            Err(JournalError::NotOpen)
+        }
+
+        async fn delete(self: Box<Self>) -> Result<(), JournalError> {
+            Ok(())
+        }
+
+        fn description(&self) -> String {
+            "nowhere".to_owned()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_journal_that_refuses_the_record_does_not_hide_why_the_run_stopped() {
+        let ops = vec![create_of(1, "a"), create_of(2, "a")];
+        let mut journal =
+            Journal::load_or_create_with_key(Box::new(RefusingBackend), "refusing", &ops)
+                .await
+                .unwrap();
+        let mut driver = BatchDriver {
+            size: 2,
+            after_unanswered: 2,
+            refuse_batches: false,
+            short_batches: false,
+            unanswered: Some(1),
+            adopts_by_key: true,
+            calls: vec![],
+        };
+        let err = apply_non_delete_with_retries(&ops, Some(&mut journal), &mut driver)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "no answer");
+    }
+
     /// in a batch or alone, as the first op or after others.
     #[tokio::test]
     async fn without_adoption_an_unanswered_op_promises_no_resume() {
@@ -1182,6 +1367,7 @@ mod tests {
                 .unwrap();
             let mut driver = BatchDriver {
                 size,
+                after_unanswered: size,
                 refuse_batches: false,
                 short_batches: false,
                 unanswered: Some(unanswered),
@@ -1217,6 +1403,7 @@ mod tests {
         let ops = vec![create_of(1, "a"), create_of(2, "a")];
         let mut driver = BatchDriver {
             size: 10,
+            after_unanswered: 10,
             refuse_batches: false,
             short_batches: true,
             unanswered: None,
@@ -1251,6 +1438,7 @@ mod tests {
         let ops = vec![create_of(1, "a"), update];
         let mut driver = BatchDriver {
             size: 10,
+            after_unanswered: 10,
             refuse_batches: false,
             short_batches: false,
             unanswered: None,

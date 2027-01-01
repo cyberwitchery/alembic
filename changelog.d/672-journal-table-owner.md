@@ -1,0 +1,1 @@
+- **breaking** apply: where the runtime role does not own `alembic_journal` in postgres, the owner has to add the new column `unanswered` before the next apply (`docs/state.md`) (#672)

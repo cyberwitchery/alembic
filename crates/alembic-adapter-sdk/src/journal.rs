@@ -3,10 +3,10 @@
 //! when resuming, the journal must match the previous run's non-delete op sequence (including op hashes).
 //!
 //! the file is append-only: a version line, one line per planned op, then one line
-//! per op as it completes. each line is a yaml document in flow style, so a record
-//! is a single `write` an interrupted process cannot leave half-applied to what came
-//! before it. a run killed without unwinding therefore still leaves every op it
-//! applied on disk.
+//! per op as it completes, or per batch that got no answer. each line is a yaml document
+//! in flow style, so a record is a single `write` an interrupted process cannot leave
+//! half-applied to what came before it. a run killed without unwinding therefore still
+//! leaves every op it applied on disk.
 
 use crate::types::{AppliedOp, BackendId, Op};
 use alembic_core::{TypeName, Uid};
@@ -69,7 +69,7 @@ pub enum JournalError {
         #[source]
         source: serde_json::Error,
     },
-    #[error("the journal file `{}` records op {op} as done, but only declares {declared}", path.display())]
+    #[error("the journal file `{}` has a record of op {op}, but only declares {declared}", path.display())]
     DoneOutOfRange {
         path: PathBuf,
         op: usize,
@@ -124,6 +124,11 @@ pub trait JournalBackend: Send + Sync + Debug {
     async fn write_all(&mut self, key: &str, ops: &[OpWithMeta]) -> Result<()>;
     /// durably record op `index` as done before returning.
     async fn append_done(&mut self, index: usize, backend_id: Option<&BackendId>) -> Result<()>;
+    /// durably record, before returning, that the ops at `indexes` were sent as one batch
+    /// that got no answer. the default records nothing, so a re-run sends the batch again.
+    async fn append_unanswered(&mut self, _indexes: &[usize]) -> Result<()> {
+        Ok(())
+    }
     async fn delete(self: Box<Self>) -> Result<()>;
     /// shown in the resume / unfinished-delete warnings.
     fn description(&self) -> String;
@@ -147,6 +152,7 @@ struct Version {
 enum Record {
     Op(OpKey),
     Done(Done),
+    Unanswered(Unanswered),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -163,6 +169,13 @@ struct Done {
     // position in the op lines above, which is what makes a record one short line
     op: usize,
     backend_id: Option<BackendId>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Unanswered {
+    // positions of the batch's ops, as in `Done`
+    ops: Vec<usize>,
 }
 
 /// TLS configuration for postgres state backend connections.
@@ -414,6 +427,34 @@ impl Journal {
         }
     }
 
+    /// records that `ops` were sent as one batch that got no answer, so that a re-run can
+    /// send them in another way. errors if one of them is not planned or is done already.
+    pub async fn mark_ops_as_unanswered(&mut self, ops: &[Op]) -> Result<()> {
+        let indexes = ops
+            .iter()
+            .map(|op| {
+                self.pending_index
+                    .get(&(op.uid(), op.type_name().clone(), op.hashed()))
+                    .and_then(|indexes| indexes.front().copied())
+                    .ok_or(JournalError::NotPlanned)
+            })
+            .collect::<Result<Vec<usize>>>()?;
+        for &index in &indexes {
+            self.ops[index].unanswered = true;
+        }
+
+        match &mut self.backend {
+            Some(storage) => storage.append_unanswered(&indexes).await,
+            None => Ok(()),
+        }
+    }
+
+    /// whether a batch got no answer, in an earlier run of these ops or in this one. it
+    /// stays so once its ops are done.
+    pub fn has_unanswered_ops(&self) -> bool {
+        self.ops.iter().any(|op| op.unanswered)
+    }
+
     pub async fn delete_backing_storage(&mut self) -> Result<()> {
         if let Some(storage) = self.backend.take() {
             storage.delete().await
@@ -441,6 +482,20 @@ impl JournalFileBackend {
 
     fn file_path(directory: &Path, key: &str) -> PathBuf {
         directory.join(format!("{key}.yaml"))
+    }
+
+    fn append(&mut self, record: &Record) -> Result<()> {
+        let (file, path) = self.open.as_mut().ok_or(JournalError::NotOpen)?;
+        let line = record_line(record)?;
+        // one fsync per applied op. measured on an apfs ssd at ~5ms against ~12ms for
+        // the whole-file rewrite this replaces, and it is what makes the record
+        // survive a power cut rather than only a killed process.
+        file.write_all(line.as_bytes())
+            .and_then(|()| file.sync_data())
+            .map_err(|source| JournalError::Append {
+                path: path.clone(),
+                source,
+            })
     }
 }
 
@@ -477,21 +532,16 @@ impl JournalBackend for JournalFileBackend {
     }
 
     async fn append_done(&mut self, op_index: usize, backend_id: Option<&BackendId>) -> Result<()> {
-        let (file, path) = self.open.as_mut().ok_or(JournalError::NotOpen)?;
-        let record = Record::Done(Done {
+        self.append(&Record::Done(Done {
             op: op_index,
             backend_id: backend_id.cloned(),
-        });
-        let line = record_line(&record)?;
-        // one fsync per applied op. measured on an apfs ssd at ~5ms against ~12ms for
-        // the whole-file rewrite this replaces, and it is what makes the record
-        // survive a power cut rather than only a killed process.
-        file.write_all(line.as_bytes())
-            .and_then(|()| file.sync_data())
-            .map_err(|source| JournalError::Append {
-                path: path.clone(),
-                source,
-            })
+        }))
+    }
+
+    async fn append_unanswered(&mut self, indexes: &[usize]) -> Result<()> {
+        self.append(&Record::Unanswered(Unanswered {
+            ops: indexes.to_vec(),
+        }))
     }
 
     async fn delete(self: Box<Self>) -> Result<()> {
@@ -529,6 +579,12 @@ fn write_whole_file(path: &Path, ops: &[OpWithMeta]) -> Result<File> {
         body.push_str(&record_line(&Record::Done(Done {
             op: index,
             backend_id: op.backend_id.clone(),
+        }))?);
+    }
+    let unanswered: Vec<usize> = (0..ops.len()).filter(|&op| ops[op].unanswered).collect();
+    if !unanswered.is_empty() {
+        body.push_str(&record_line(&Record::Unanswered(Unanswered {
+            ops: unanswered,
         }))?);
     }
 
@@ -624,18 +680,17 @@ fn parse_records(contents: &str, path: &Path) -> Result<(Vec<OpWithMeta>, bool)>
                 op_hash: key.op_hash,
                 done: false,
                 backend_id: None,
+                unanswered: false,
             }),
             Record::Done(done) => {
-                let declared = ops.len();
-                let op = ops
-                    .get_mut(done.op)
-                    .ok_or_else(|| JournalError::DoneOutOfRange {
-                        path: path.to_owned(),
-                        op: done.op,
-                        declared,
-                    })?;
+                let op = declared_op(&mut ops, done.op, path)?;
                 op.done = true;
                 op.backend_id = done.backend_id;
+            }
+            Record::Unanswered(unanswered) => {
+                for index in unanswered.ops {
+                    declared_op(&mut ops, index, path)?.unanswered = true;
+                }
             }
         }
     }
@@ -643,8 +698,22 @@ fn parse_records(contents: &str, path: &Path) -> Result<(Vec<OpWithMeta>, bool)>
     Ok((ops, truncated))
 }
 
+fn declared_op<'a>(
+    ops: &'a mut [OpWithMeta],
+    op: usize,
+    path: &Path,
+) -> Result<&'a mut OpWithMeta> {
+    let declared = ops.len();
+    ops.get_mut(op).ok_or_else(|| JournalError::DoneOutOfRange {
+        path: path.to_owned(),
+        op,
+        declared,
+    })
+}
+
 // the op itself is not stored, only its identity (uid, typename, hash). on disk it
-// is split in two: an `op` line at plan time, a `done` line when it completes.
+// is split up: an `op` line at plan time, a `done` line when it completes, and a place
+// in an `unanswered` line for each batch it was sent in that got no answer.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct OpWithMeta {
     pub op_uid: Uid,
@@ -655,6 +724,9 @@ pub struct OpWithMeta {
     // into what an earlier run created or updated. the journaling adapters return one
     // for both; `null` in a journal written before ids were recorded.
     pub backend_id: Option<BackendId>,
+    // sent in a batch that got no answer, whether or not it is done by now
+    #[serde(default)]
+    pub unanswered: bool,
 }
 
 impl OpWithMeta {
@@ -665,6 +737,7 @@ impl OpWithMeta {
             op_hash: op.hashed(),
             done: false,
             backend_id: None,
+            unanswered: false,
         }
     }
 }
@@ -1142,6 +1215,84 @@ mod tests {
                 "torn with {tail:?}"
             );
             assert!(journal.is_completed());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_batch_is_remembered_with_what_is_done_around_it() {
+        let dir = tempdir().unwrap();
+        let ops = test_ops();
+        let path = Journal::stable_file_name(dir.path(), "unanswered", &ops);
+        let load = || Journal::load_or_create_with_file(dir.path(), "unanswered", &ops);
+
+        let mut journal = load().await.unwrap();
+        assert!(!journal.has_unanswered_ops());
+        journal.mark_op_as_done(&ops[0], None).await.unwrap();
+        journal.mark_ops_as_unanswered(&ops[1..]).await.unwrap();
+        assert!(journal.has_unanswered_ops());
+        killed(journal);
+        let written = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            written.lines().last(),
+            Some(r#"--- {"unanswered":{"ops":[1,2]}}"#)
+        );
+
+        let mut journal = load().await.unwrap();
+        assert!(journal.has_unanswered_ops());
+        journal.mark_op_as_done(&ops[1], None).await.unwrap();
+        killed(journal);
+
+        // a torn tail has the file written anew, from what was read
+        let mut torn = fs::read_to_string(&path).unwrap();
+        torn.push_str(r#"--- {"do"#);
+        fs::write(&path, torn).unwrap();
+        killed(load().await.unwrap());
+        let mut journal = load().await.unwrap();
+        assert!(journal.has_unanswered_ops());
+        assert_eq!(journal.done_ops_count(), 2);
+        journal.mark_op_as_done(&ops[2], None).await.unwrap();
+        assert!(journal.is_completed() && journal.has_unanswered_ops());
+    }
+
+    #[tokio::test]
+    async fn only_planned_ops_that_are_not_done_are_marked_as_unanswered() {
+        let ops = test_ops();
+        let mut journal = Journal::new_ephemeral(&ops[..2]);
+        journal.mark_op_as_done(&ops[0], None).await.unwrap();
+        for op in [&ops[0], &ops[2]] {
+            let err = journal
+                .mark_ops_as_unanswered(std::slice::from_ref(op))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, JournalError::NotPlanned), "{err}");
+        }
+        assert!(!journal.has_unanswered_ops());
+    }
+
+    #[tokio::test]
+    async fn a_record_of_an_op_the_journal_does_not_declare_is_corruption() {
+        let dir = tempdir().unwrap();
+        let ops = test_ops();
+        let path = Journal::stable_file_name(dir.path(), "range", &ops);
+        killed(
+            Journal::load_or_create_with_file(dir.path(), "range", &ops)
+                .await
+                .unwrap(),
+        );
+        let planned = fs::read_to_string(&path).unwrap();
+        for record in [
+            r#"{"done":{"op":3,"backend_id":null}}"#,
+            r#"{"unanswered":{"ops":[0,3]}}"#,
+        ] {
+            fs::write(&path, format!("{planned}--- {record}\n")).unwrap();
+            let err = Journal::load_or_create_with_file(dir.path(), "range", &ops)
+                .await
+                .expect_err("a record of an op that is not there must not load");
+            assert!(
+                err.to_string()
+                    .ends_with("has a record of op 3, but only declares 3"),
+                "{err}"
+            );
         }
     }
 

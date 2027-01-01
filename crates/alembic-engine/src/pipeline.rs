@@ -308,7 +308,7 @@ pub(crate) async fn apply(
     state: &mut StateStore,
     allow_delete: bool,
     provision: bool,
-    in_place: BTreeMap<(Uid, TypeName), BackendId>,
+    in_place: Option<BTreeMap<(Uid, TypeName), BackendId>>,
 ) -> Result<ApplyReport> {
     guard_effects(backend, plan)?;
     if !allow_delete {
@@ -351,7 +351,7 @@ pub(crate) async fn apply(
     state.set_adopt_by_key(adopt_by_key);
     state.set_in_place(in_place);
     let written = emitter.write(&plan.schema, &ordered, state).await;
-    state.set_in_place(BTreeMap::new());
+    state.set_in_place(None);
     let mut apply_report = written?;
     guard_report_ops(&apply_report, &ordered)?;
     guard_key_adoption(&apply_report, &ordered, adopt_by_key)?;

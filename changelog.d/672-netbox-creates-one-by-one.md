@@ -1,0 +1,1 @@
+- netbox: after a bulk create without an answer, the next `apply` sends the creates that are left one at a time, so a proxy that cuts off every large request stops an apply once, not every time (#672)
