@@ -147,6 +147,5 @@ CREATE TABLE IF NOT EXISTS alembic_journal (
 );
 ```
 
-a table without `unanswered`, as alembic up to 0.14 creates it, works too. the column is added the
-first time a batch of creates gets no answer. if the runtime user may not do that, apply warns, and
-the next run sends the same batch again.
+a table made by alembic 0.14 or older has no `unanswered` yet. alembic adds it when it opens the
+journal.
