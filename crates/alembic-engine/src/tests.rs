@@ -3669,17 +3669,24 @@ fn what_was_in_place_for_one_apply_is_forgotten_after_it() {
     let observer = backend.observer().unwrap();
     let plan =
         futures::executor::block_on(build_plan(observer, &inventory, &mut state, false)).unwrap();
-    let in_place = BTreeMap::from([((uid(1), t("dcim.site")), BackendId::Int(1))]);
+    let in_place = Some(BTreeMap::from([(
+        (uid(1), t("dcim.site")),
+        BackendId::Int(1),
+    )]));
     futures::executor::block_on(crate::pipeline::apply(
         &backend, &plan, &mut state, false, false, in_place,
     ))
     .unwrap();
-    assert!(state.in_place().is_empty());
+    assert!(state.in_place().is_none());
 }
 
-/// a backend that makes what it is sent, twins included, and lists it.
+/// a backend that makes what it is sent, twins included, and lists it. a batch never gets an
+/// answer, and nothing in it is made.
 #[derive(Clone, Default)]
-struct KeepingAdapter(std::sync::Arc<std::sync::Mutex<Vec<Object>>>);
+struct KeepingAdapter {
+    kept: std::sync::Arc<std::sync::Mutex<Vec<Object>>>,
+    batch_size: usize,
+}
 
 #[async_trait::async_trait]
 impl Observer for KeepingAdapter {
@@ -3690,7 +3697,7 @@ impl Observer for KeepingAdapter {
         _state: &StateStore,
     ) -> anyhow::Result<ObservedState> {
         let mut observed = ObservedState::default();
-        for (id, object) in (1..).zip(self.0.lock().unwrap().iter()) {
+        for (id, object) in (1..).zip(self.kept.lock().unwrap().iter()) {
             observed.insert(ObservedObject {
                 type_name: object.type_name.clone(),
                 key: object.key.clone(),
@@ -3724,7 +3731,7 @@ impl alembic_adapter_sdk::apply_retry::RetryApplyDriver for KeepingAdapter {
         let Op::Create { desired, .. } = op else {
             unreachable!("the plan only creates")
         };
-        let mut kept = self.0.lock().unwrap();
+        let mut kept = self.kept.lock().unwrap();
         kept.push(desired.clone());
         Ok(AppliedOp {
             uid: op.uid(),
@@ -3736,6 +3743,18 @@ impl alembic_adapter_sdk::apply_retry::RetryApplyDriver for KeepingAdapter {
 
     fn is_retryable(&self, _err: &anyhow::Error) -> bool {
         false
+    }
+
+    fn batch_size(&self) -> usize {
+        self.batch_size
+    }
+
+    async fn apply_non_delete_batch(&mut self, _ops: &[Op]) -> anyhow::Result<Vec<AppliedOp>> {
+        anyhow::bail!("no answer")
+    }
+
+    fn outcome_unknown(&self, err: &anyhow::Error) -> bool {
+        err.to_string() == "no answer"
     }
 }
 
@@ -3771,8 +3790,51 @@ async fn a_finished_plan_applied_again_sends_and_adopts_nothing() {
                 .unwrap();
             let adopted: Vec<bool> = report.applied.iter().map(|op| op.adopted).collect();
             assert_eq!(adopted, [false], "{run} run, adopt_by_key {adopt_by_key}");
-            assert_eq!(kept.0.lock().unwrap().len(), 1, "{run} run");
+            assert_eq!(kept.kept.lock().unwrap().len(), 1, "{run} run");
         }
+    }
+}
+
+/// the second run makes them one at a time, unless nobody has checked that they are not there.
+#[test]
+fn the_next_apply_gets_past_a_batch_without_an_answer_if_the_stale_check_ran() {
+    use futures::executor::block_on;
+
+    let identity = BackendIdentity::new("test", "one");
+    let site = |n, slug| obj(uid(n), "dcim.site", &format!("slug={slug}"), json!({}));
+    let inventory = inv(vec![site(1, "fra1"), site(2, "fra2"), site(3, "fra3")]);
+    for (stale_check, adopt_by_key) in [(true, true), (false, true), (true, false)] {
+        let case = format!("stale check: {stale_check}, adopts by key: {adopt_by_key}");
+        let gets_past = stale_check && adopt_by_key;
+        let dir = tempdir().unwrap();
+        let backend = KeepingAdapter {
+            batch_size: 100,
+            ..Default::default()
+        };
+        let kept = backend.kept.clone();
+        let mut state =
+            StateStore::new(None, StateData::default()).with_journal_dir(dir.path().to_owned());
+        let plan = crate::build_plan(&backend, &inventory, &mut state, false, adopt_by_key);
+        let (plan, _) = block_on(plan).unwrap();
+        let backend = Backend::Adapter(Box::new(backend));
+        for (run, applies) in [("first", false), ("second", gets_past)] {
+            let (applied, logged) = crate::test_log::capture(|| {
+                block_on(run_apply(
+                    &backend,
+                    &identity,
+                    &plan,
+                    &mut state,
+                    false,
+                    false,
+                    stale_check,
+                ))
+            });
+            assert_eq!(applied.is_ok(), applies, "{run} run, {case}");
+            let says_so = logged.contains("creates now go 1 at a time instead of 100");
+            assert_eq!(says_so, applies, "{run} run, {case}: {logged}");
+        }
+        let made = kept.lock().unwrap().len();
+        assert_eq!(made, if gets_past { 3 } else { 0 }, "{case}");
     }
 }
 

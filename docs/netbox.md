@@ -56,10 +56,11 @@ token: nbt_xxx_replace_me
   may have been written, so it is not sent again. apply reads the type back, matches the objects by
   key as `plan` does and adopts them. if they are not there, netbox may still be at work on the
   request, and apply stops. once netbox is done, run the same apply again, without
-  `--no-stale-check`: its stale check finds what was made, and apply adopts it. under a
-  `--no-adopt` plan apply stops even if the objects are there, since they may be somebody else's,
-  and the same apply would create them again. so look for them on netbox first: if they exist, plan
-  again without `--no-adopt`, and if not, run the same apply again.
+  `--no-stale-check`: its stale check finds what was made, and apply adopts it and sends the other
+  creates one at a time. under a `--no-adopt` plan apply stops even if the objects are there, since
+  they may be somebody else's, and the same apply would create them again. so look for them on
+  netbox first: if they exist, plan again without `--no-adopt`, and if not, run the same apply
+  again.
 
 ## generic foreign keys
 

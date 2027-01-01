@@ -217,8 +217,7 @@ pub async fn apply_plan(
     allow_delete: bool,
     provision: bool,
 ) -> Result<ApplyReport> {
-    let in_place = Default::default();
-    pipeline::apply(backend, plan, state, allow_delete, provision, in_place).await
+    pipeline::apply(backend, plan, state, allow_delete, provision, None).await
 }
 
 /// plan as `alembic plan` does, with `schema_preview`, `effects` and the summary's
@@ -292,9 +291,9 @@ pub async fn run_apply(
 ) -> Result<ApplyReport> {
     state.ensure_backend(identity)?;
     let in_place = if stale_check {
-        stale::creates_in_place(backend, plan, state).await?
+        Some(stale::creates_in_place(backend, plan, state).await?)
     } else {
-        Default::default()
+        None
     };
     pipeline::apply(backend, plan, state, allow_delete, provision, in_place).await
 }

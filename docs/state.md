@@ -141,7 +141,12 @@ CREATE TABLE IF NOT EXISTS alembic_journal (
   op_hash BIGINT NOT NULL,
   done BOOLEAN NOT NULL DEFAULT FALSE,
   backend_id JSONB,
+  unanswered BOOLEAN NOT NULL DEFAULT FALSE,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (journal_key, idx)
 );
 ```
+
+a table without `unanswered`, as alembic up to 0.14 creates it, works too. the column is added the
+first time a batch of creates gets no answer. if the runtime user may not do that, apply warns, and
+the next run sends the same batch again.

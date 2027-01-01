@@ -1,0 +1,1 @@
+- **breaking** `alembic-adapter-sdk`: the journal remembers a batch that got no answer: `OpWithMeta` gains an `unanswered` field, and `JournalBackend::append_unanswered`, `Journal::mark_ops_as_unanswered`, `Journal::has_unanswered_ops` and `RetryApplyDriver::batch_size_after_unanswered` are new (#672)

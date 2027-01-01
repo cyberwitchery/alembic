@@ -143,7 +143,7 @@ impl<D: ApplyDriver> AdoptionGate<'_, D> {
         let Op::Create { uid, type_name, .. } = op else {
             return None;
         };
-        let in_place = self.state.in_place().get(&(*uid, type_name.clone()))?;
+        let in_place = self.state.in_place()?.get(&(*uid, type_name.clone()))?;
         let bound = self.state.backend_id(type_name.clone(), *uid);
         Some(AppliedOp {
             uid: *uid,
@@ -191,6 +191,15 @@ impl<D: ApplyDriver> RetryApplyDriver for AdoptionGate<'_, D> {
 
     fn batch_size(&self) -> usize {
         self.driver.batch_size()
+    }
+
+    /// one at a time, where the stale check has looked for the objects by key. elsewhere
+    /// nobody knows whether they are there by now, and the batch goes as it did before.
+    fn batch_size_after_unanswered(&self) -> usize {
+        match self.state.in_place() {
+            Some(_) if self.state.adopt_by_key() => 1,
+            _ => self.driver.batch_size(),
+        }
     }
 
     async fn apply_non_delete_batch(&mut self, ops: &[Op]) -> Result<Vec<AppliedOp>, D::Error> {
@@ -526,7 +535,7 @@ mod tests {
         ];
         let mut state = crate::StateStore::new(None, StateData::default());
         let found = |uid, id| ((uid, TypeName::new("test.item")), BackendId::Int(id));
-        state.set_in_place(BTreeMap::from([found(site, 7), found(other, 8)]));
+        state.set_in_place(Some(BTreeMap::from([found(site, 7), found(other, 8)])));
 
         // each on its own, the two found ones in one batch, and all three in one
         for batch_size in [1, 2, 3] {
@@ -908,6 +917,58 @@ mod tests {
             "{err:#}"
         );
         assert_eq!(driver.calls, [format!("apply {twin}")]);
+    }
+
+    #[test]
+    fn creates_go_alone_after_an_unanswered_batch_where_the_stale_check_has_looked_for_them() {
+        for (in_place, adopts, expected) in [
+            (Some(BTreeMap::new()), true, 1),
+            (None, true, 5),
+            (Some(BTreeMap::new()), false, 5),
+        ] {
+            let mut state = crate::StateStore::new(None, StateData::default());
+            state.set_in_place(in_place.clone());
+            state.set_adopt_by_key(adopts);
+            let mut driver = RefDriver::new(None);
+            driver.batch_size = 5;
+            let gate = AdoptionGate {
+                driver: &mut driver,
+                state: &state,
+            };
+            assert_eq!(
+                (gate.batch_size(), gate.batch_size_after_unanswered()),
+                (5, expected),
+                "{in_place:?}, adopts by key: {adopts}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_run_says_that_creates_go_one_at_a_time_only_if_some_are_left() {
+        let _guard = journal_guard();
+        let (first, gone) = (Uid::from_u128(1), Uid::from_u128(3));
+        let ops = vec![
+            create_op(first),
+            create_op(Uid::from_u128(2)),
+            delete_op(gone, 3),
+        ];
+        let dir = tempdir().unwrap();
+        let mut state = crate::StateStore::new(None, StateData::default())
+            .with_journal_dir(dir.path().to_path_buf());
+        state.set_in_place(Some(BTreeMap::new()));
+
+        // the first run stops at the creates, the others at the delete
+        for (unanswered, says_so) in [(Some(first), false), (None, true), (None, false)] {
+            let mut driver = RefDriver::new(Some(gone));
+            driver.batch_size = 2;
+            driver.unanswered = unanswered;
+            let (stopped, logged) = crate::test_log::capture(|| {
+                block_on(run_journaled_apply(&state, &ops, &mut driver))
+            });
+            stopped.unwrap_err();
+            let said = logged.contains("creates now go 1 at a time instead of 2");
+            assert_eq!(said, says_so, "{logged}");
+        }
     }
 
     #[test]

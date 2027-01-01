@@ -9,6 +9,8 @@ use alembic_core::{TypeName, Uid};
 use async_trait::async_trait;
 use std::fmt;
 use thiserror::Error;
+use tokio_postgres::error::SqlState;
+use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, Statement};
 
 type Result<T, E = JournalError> = std::result::Result<T, E>;
@@ -16,6 +18,13 @@ type Result<T, E = JournalError> = std::result::Result<T, E>;
 const MARK_DONE: &str = "UPDATE alembic_journal \
      SET done = TRUE, backend_id = CAST($3 AS TEXT)::jsonb, updated_at = NOW() \
      WHERE journal_key = $1 AND idx = $2";
+
+const MARK_UNANSWERED: &str = "UPDATE alembic_journal \
+     SET unanswered = TRUE, updated_at = NOW() \
+     WHERE journal_key = $1 AND idx = ANY($2)";
+
+const ADD_UNANSWERED: &str = "ALTER TABLE alembic_journal \
+     ADD COLUMN IF NOT EXISTS unanswered BOOLEAN NOT NULL DEFAULT FALSE";
 
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -216,6 +225,7 @@ impl PostgresJournalBackend {
             op_hash BIGINT NOT NULL, \
             done BOOLEAN NOT NULL DEFAULT FALSE, \
             backend_id JSONB, \
+            unanswered BOOLEAN NOT NULL DEFAULT FALSE, \
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), \
             PRIMARY KEY (journal_key, idx)\
             )",
@@ -252,11 +262,14 @@ impl JournalBackend for PostgresJournalBackend {
     async fn load(&mut self, key: &str) -> Result<Option<Vec<OpWithMeta>>> {
         self.open(key).await?;
         let opened = self.opened()?;
+        // `unanswered` is read by way of the whole row, since a table created before the
+        // column lacks it until a batch goes unanswered
         let rows = opened
             .client
             .query(
-                "SELECT op_uid, op_typename, op_hash, done, backend_id::text \
-                 FROM alembic_journal WHERE journal_key = $1 ORDER BY idx",
+                "SELECT op_uid, op_typename, op_hash, done, backend_id::text, \
+                 COALESCE((to_jsonb(j) ->> 'unanswered')::boolean, FALSE) \
+                 FROM alembic_journal j WHERE journal_key = $1 ORDER BY idx",
                 &[&opened.journal_key],
             )
             .await
@@ -271,6 +284,7 @@ impl JournalBackend for PostgresJournalBackend {
                 let op_hash: i64 = row.try_get(2)?;
                 let done: bool = row.try_get(3)?;
                 let backend_id: Option<String> = row.try_get(4)?;
+                let unanswered: bool = row.try_get(5)?;
                 let backend_id = backend_id
                     .map(|raw| serde_json::from_str::<BackendId>(&raw))
                     .transpose()?;
@@ -280,6 +294,7 @@ impl JournalBackend for PostgresJournalBackend {
                     op_hash: hash_from_db(op_hash),
                     done,
                     backend_id,
+                    unanswered,
                 })
             })
             .collect::<Result<Vec<_>, Box<dyn std::error::Error + Send + Sync>>>()
@@ -331,7 +346,8 @@ impl JournalBackend for PostgresJournalBackend {
             )
             .await
             .map_err(to_error)?;
-        // one statement for the whole plan, rather than a round trip per op
+        // one statement for the whole plan, rather than a round trip per op. `unanswered` is
+        // left out: a fresh journal has none, and a table created before the column lacks it
         transaction
             .execute(
                 "INSERT INTO alembic_journal \
@@ -370,6 +386,29 @@ impl JournalBackend for PostgresJournalBackend {
             return Err(self.backend_error(format!("op {index} is not in the journal")));
         }
         Ok(())
+    }
+
+    async fn append_unanswered(&mut self, indexes: &[usize]) -> Result<()> {
+        let opened = self.opened()?;
+        let idxs = indexes
+            .iter()
+            .map(|&index| i32::try_from(index))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| self.backend_error(err))?;
+        let params: [&(dyn ToSql + Sync); 2] = [&opened.journal_key, &idxs];
+        let mut marked = opened.client.execute(MARK_UNANSWERED, &params).await;
+        let code = marked.as_ref().err().and_then(|err| err.code());
+        if code == Some(&SqlState::UNDEFINED_COLUMN) {
+            // a table created before the column. altered here rather than when it is opened,
+            // so an apply whose user may not do that still runs
+            opened
+                .client
+                .execute(ADD_UNANSWERED, &[])
+                .await
+                .map_err(|err| self.backend_error(err))?;
+            marked = opened.client.execute(MARK_UNANSWERED, &params).await;
+        }
+        marked.map(drop).map_err(|err| self.backend_error(err))
     }
 
     async fn delete(self: Box<Self>) -> Result<()> {
@@ -531,6 +570,56 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(Uid::from_u128(1), Some(BackendId::Int(7)))]
         );
+    }
+
+    /// in a table with the column, and in one created before it.
+    #[tokio::test]
+    async fn postgres_journal_remembers_an_unanswered_batch_when_configured() {
+        let Some((url, factory)) = test_factory() else {
+            return;
+        };
+        let ops = vec![create_op(1), create_op(2), create_op(3)];
+        let schema = format!("alembic_old_{}", Uuid::new_v4().simple());
+        let client = connect_postgres(&url, PostgresTlsMode::Disable)
+            .await
+            .unwrap();
+        for ddl in [
+            format!("CREATE SCHEMA {schema}"),
+            format!(
+                "CREATE TABLE {schema}.alembic_journal (journal_key TEXT NOT NULL, \
+                 idx INTEGER NOT NULL, op_uid TEXT NOT NULL, op_typename TEXT NOT NULL, \
+                 op_hash BIGINT NOT NULL, done BOOLEAN NOT NULL DEFAULT FALSE, \
+                 backend_id JSONB, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), \
+                 PRIMARY KEY (journal_key, idx))"
+            ),
+        ] {
+            client.execute(&ddl, &[]).await.unwrap();
+        }
+        let old = PostgresJournalFactory::new(
+            format!("{url}?options=-csearch_path%3D{schema}"),
+            "old",
+            PostgresTlsMode::Disable,
+        );
+
+        for factory in [factory, old] {
+            let load = || Journal::load_or_create_with_key(factory.open(), "k", &ops);
+            let mut journal = load().await.unwrap();
+            journal.mark_op_as_done(&ops[0], None).await.unwrap();
+            assert!(!load().await.unwrap().has_unanswered_ops());
+            journal.mark_ops_as_unanswered(&ops[1..]).await.unwrap();
+            drop(journal);
+
+            let mut journal = load().await.unwrap();
+            assert!(journal.has_unanswered_ops());
+            assert_eq!(journal.done_ops_count(), 1);
+            journal.mark_op_as_done(&ops[1], None).await.unwrap();
+            journal.delete_backing_storage().await.unwrap();
+            assert!(!load().await.unwrap().has_unanswered_ops());
+        }
+        client
+            .execute(&format!("DROP SCHEMA {schema} CASCADE"), &[])
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
