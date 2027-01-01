@@ -17,6 +17,9 @@ pub(crate) const UNAVAILABLE: u8 = 69;
 /// an apply that stopped partway with its journal kept: re-running the same
 /// plan resumes.
 pub(crate) const RESUMABLE: u8 = 75;
+/// an apply that stopped not knowing whether a create was made, under a plan that
+/// could make it twice: not to be run again before somebody looked.
+pub(crate) const UNREPEATABLE: u8 = 76;
 
 /// the code for a failed run. an apply that stopped wins over its cause: whatever
 /// stopped it, resuming is what the caller should offer, or must not do.
@@ -25,7 +28,7 @@ pub(crate) const RESUMABLE: u8 = 75;
 pub(crate) fn code_for(err: &anyhow::Error) -> u8 {
     match err.downcast_ref::<RetryApplyError>() {
         Some(RetryApplyError::Interrupted { .. }) => return RESUMABLE,
-        Some(RetryApplyError::Unrepeatable { .. }) => return 1,
+        Some(RetryApplyError::Unrepeatable { .. }) => return UNREPEATABLE,
         _ => {}
     }
     if alembic_adapter_registry::backend_unavailable(err) {

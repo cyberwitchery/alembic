@@ -234,7 +234,7 @@ applied M operations)`; the journal is deleted once the plan applies in full, so
 its presence means an apply is unfinished. do not re-plan first: a fresh plan is
 keyed to different operations, starts a new journal, and leaves the old one
 stranded. diagnose the original failure before re-running, since resume repeats
-the operation that failed. the exception is an apply that exits `1` and says that
+the operation that failed. the exception is an apply that exits `76` and says that
 running the same plan again could create objects twice: do what its message says.
 
 ## exercises
