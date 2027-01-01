@@ -1293,6 +1293,84 @@ fn build_plan_leaves_a_child_to_the_parent_of_the_same_key_it_is_on() {
     );
 }
 
+/// the sites ber1 and fra1 under these uids, with leaf01 on the one and leaf02 on the other.
+fn two_site_inventory(ber1: Uid, fra1: Uid) -> Inventory {
+    let site = |uid, slug: &str| {
+        let attrs = json!({ "slug": slug, "name": "FRA1" });
+        obj(uid, "dcim.site", &format!("slug={slug}"), attrs)
+    };
+    let device = |n, site: Uid, name: &str| {
+        let attrs = json!({ "site": site.to_string(), "name": name });
+        obj(
+            uid(n),
+            "dcim.device",
+            &format!("name={name};site={site}"),
+            attrs,
+        )
+    };
+    let mut inventory = ref_chain_inventory(1);
+    inventory.objects = vec![
+        site(ber1, "ber1"),
+        site(fra1, "fra1"),
+        device(62, ber1, "leaf01"),
+        device(63, fra1, "leaf02"),
+    ];
+    inventory
+}
+
+/// ber1 as site 1 and fra1 as site 4, with the two devices on these sites.
+fn two_site_rows(leaf01: u64, leaf02: u64) -> Vec<(TypeName, BackendId, serde_json::Value)> {
+    let mut rows = ref_chain_rows(0);
+    rows[0].2["slug"] = json!("ber1");
+    rows.push(second_site());
+    for (id, site, name) in [(2, leaf01, "leaf01"), (5, leaf02, "leaf02")] {
+        let attrs = json!({ "site": site, "name": name });
+        rows.push((t("dcim.device"), BackendId::Int(id), attrs));
+    }
+    rows
+}
+
+#[test]
+fn build_plan_adopts_no_child_through_a_uid_that_adoption_gave_to_another_parent() {
+    // ber1 was called fra1 and kept its uid, so fra1 reads as that one until it is adopted.
+    // the leaf02 that is there is on ber1, and the declared one on fra1.
+    let inventory = two_site_inventory(chain_object_uid(0), uid(61));
+    let adapter = RefChainAdapter::new(two_site_rows(1, 1));
+    let mut state = chain_state(&[]);
+
+    let build = build_plan(&adapter, &inventory, &mut state, false);
+    let plan = futures::executor::block_on(build).unwrap();
+    let [Op::Create { uid: created, .. }] = &plan.ops[..] else {
+        panic!("{:?}", plan.ops)
+    };
+    assert_eq!(*created, uid(63));
+    assert_eq!(state.backend_id(t("dcim.device"), uid(63)), None);
+}
+
+#[test]
+fn build_plan_moves_every_child_when_two_parents_change_places() {
+    // site 1 was fra1 and is ber1 now, and site 4 is a new fra1. so the devices have to move to
+    // the site that has the name of theirs, and each ref to a site is read as the other one's.
+    let (ber1, fra1) = (uid(61), chain_object_uid(0));
+    let inventory = two_site_inventory(ber1, fra1);
+    let adapter = RefChainAdapter::new(two_site_rows(4, 1));
+    let mut state = chain_state(&[
+        ("dcim.site", fra1, 1),
+        ("dcim.site", ber1, 9),
+        ("dcim.device", uid(62), 2),
+        ("dcim.device", uid(63), 5),
+    ]);
+
+    let build = build_plan(&adapter, &inventory, &mut state, false);
+    let plan = futures::executor::block_on(build).unwrap();
+    let updated = plan.ops.iter().map(|op| match op {
+        Op::Update { uid, changes, .. } => (*uid, changes.iter().map(|c| &*c.field).collect()),
+        other => panic!("{other:?}"),
+    });
+    let updated: Vec<(Uid, Vec<&str>)> = updated.collect();
+    assert_eq!(updated, [(uid(62), vec!["site"]), (uid(63), vec!["site"])]);
+}
+
 #[test]
 fn build_plan_deletes_a_child_before_a_parent_whose_key_derives_a_bound_uid() {
     let bound = chain_object_uid(0);

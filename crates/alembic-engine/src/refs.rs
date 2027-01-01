@@ -232,14 +232,13 @@ pub(crate) fn read_uids(observed: &ObservedState, state: &StateStore) -> Vec<Uid
 /// was unbound at read time holds the uid its key derives (or, on a backend whose
 /// ids are strings, its bare backend id); once adoption binds a declared uid to
 /// that object, every ref to it, in keys as in attrs, is rewritten to the declared
-/// one. returns whether any key changed, since a re-keyed object may now match a
-/// declared key it could not before.
+/// one. `observed` holds the refs as they were read, which is what `read_uids` tells.
 pub(crate) fn rebind_adopted_refs(
-    observed: ObservedState,
+    observed: &ObservedState,
     read_uids: &[Uid],
     schema: &Schema,
     state: &StateStore,
-) -> Result<(ObservedState, bool)> {
+) -> Result<ObservedState> {
     let mut rebound: BTreeMap<(String, String), Uid> = BTreeMap::new();
     for (object, read_uid) in observed.objects().zip(read_uids) {
         let Some(backend_id) = &object.backend_id else {
@@ -258,38 +257,42 @@ pub(crate) fn rebind_adopted_refs(
         }
     }
 
-    let objects = observed.into_objects();
-    let mut keys_changed = false;
+    if rebound.is_empty() {
+        return Ok(observed.clone());
+    }
     let mut next = ObservedState::default();
-    for mut object in objects {
-        if !rebound.is_empty() {
-            if let Some(type_schema) = schema.types.get(object.type_name.as_str()) {
-                keys_changed |= rebind_object(&mut object, type_schema, &rebound);
-            }
+    for object in observed.objects() {
+        let mut object = object.clone();
+        if let Some(type_schema) = schema.types.get(object.type_name.as_str()) {
+            rebind_object(&mut object, type_schema, &rebound);
         }
         next.insert(object)?;
     }
-    Ok((next, keys_changed))
+    Ok(next)
 }
 
-/// rewrite one object's ref leaves through `rebound`; true when its key changed.
+/// rewrite each of one object's ref leaves through `rebound`, once: a key field can be
+/// declared under `fields` too.
 fn rebind_object(
     object: &mut ObservedObject,
     type_schema: &TypeSchema,
     rebound: &BTreeMap<(String, String), Uid>,
-) -> bool {
-    let mut key_changed = false;
+) {
     for (field, schema) in &type_schema.key {
         if let Some(value) = object.key.get_mut(field) {
-            key_changed |= rebind_value(&schema.r#type, value, rebound);
+            rebind_value(&schema.r#type, value, rebound);
         }
     }
-    for (field, schema) in type_schema.key.iter().chain(&type_schema.fields) {
+    let fields = &type_schema.fields;
+    let only_in_key = type_schema
+        .key
+        .iter()
+        .filter(|(field, _)| !fields.contains_key(*field));
+    for (field, schema) in only_in_key.chain(fields) {
         if let Some(value) = object.attrs.get_mut(field) {
             rebind_value(&schema.r#type, value, rebound);
         }
     }
-    key_changed
 }
 
 /// the mutable counterpart of `scan`: rewrite each ref leaf `rebound` names.
@@ -297,37 +300,36 @@ fn rebind_value(
     field_type: &FieldType,
     value: &mut Value,
     rebound: &BTreeMap<(String, String), Uid>,
-) -> bool {
+) {
     let leaf = |target: &str, value: &mut Value| {
-        let Some(uid) = value
+        let uid = value
             .as_str()
-            .and_then(|raw| rebound.get(&(target.to_string(), raw.to_string())))
-        else {
-            return false;
-        };
-        *value = Value::String(uid.to_string());
-        true
+            .and_then(|raw| rebound.get(&(target.to_string(), raw.to_string())));
+        if let Some(uid) = uid {
+            *value = Value::String(uid.to_string());
+        }
     };
     match field_type {
         FieldType::Ref { target } => leaf(target, value),
-        FieldType::ListRef { target } => match value {
-            Value::Array(items) => items
-                .iter_mut()
-                .fold(false, |changed, item| leaf(target, item) | changed),
-            _ => false,
-        },
-        FieldType::List { item } => match value {
-            Value::Array(items) => items.iter_mut().fold(false, |changed, elem| {
-                rebind_value(item, elem, rebound) | changed
-            }),
-            _ => false,
-        },
-        FieldType::Map { value: inner } => match value {
-            Value::Object(map) => map.values_mut().fold(false, |changed, elem| {
-                rebind_value(inner, elem, rebound) | changed
-            }),
-            _ => false,
-        },
+        FieldType::ListRef { target } => {
+            if let Value::Array(items) = value {
+                items.iter_mut().for_each(|item| leaf(target, item));
+            }
+        }
+        FieldType::List { item } => {
+            if let Value::Array(items) = value {
+                for elem in items {
+                    rebind_value(item, elem, rebound);
+                }
+            }
+        }
+        FieldType::Map { value: inner } => {
+            if let Value::Object(map) = value {
+                for elem in map.values_mut() {
+                    rebind_value(inner, elem, rebound);
+                }
+            }
+        }
         // enumerated as in `scan`, so a new ref-bearing variant has to answer here.
         FieldType::String
         | FieldType::Text
@@ -344,7 +346,7 @@ fn rebind_value(
         | FieldType::Prefix
         | FieldType::Mac
         | FieldType::Slug
-        | FieldType::Enum { .. } => false,
+        | FieldType::Enum { .. } => {}
     }
 }
 

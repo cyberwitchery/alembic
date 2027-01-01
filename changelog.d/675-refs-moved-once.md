@@ -1,0 +1,1 @@
+- plan: adoption moves a ref once. when the uid it gave to one object was the one that another object read as, such as with an empty state after a rename, a ref could move on to that other one. then a child of the one was adopted for a child of the other, or its update was missing from the first plan (#675)

@@ -88,9 +88,16 @@ pub(crate) async fn observe_validated(
     let read_uids = crate::refs::read_uids(&observed, state);
     let mut bootstrap =
         crate::bootstrap_state_from_observed(state, &inventory.objects, &observed, adopt_by_key)?;
+    // the uid adoption gave to one object can be the one another was read as, so every
+    // round starts from the refs as they were read. moved twice, a ref names the other one.
+    let read = observed.clone();
     loop {
-        let (rebound, keys_changed) =
-            crate::refs::rebind_adopted_refs(observed, &read_uids, &inventory.schema, state)?;
+        let rebound =
+            crate::refs::rebind_adopted_refs(&read, &read_uids, &inventory.schema, state)?;
+        let keys_changed = rebound
+            .objects()
+            .zip(observed.objects())
+            .any(|(now, before)| now.key != before.key);
         observed = rebound;
         if !keys_changed {
             break;
