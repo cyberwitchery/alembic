@@ -6,20 +6,17 @@ use alembic_adapter_netbox_common::custom_fields::{
     NativeFields, NewCustomField, PlannedFieldUpdate,
 };
 use alembic_adapter_netbox_common::{
-    applied_op, is_conflict, known_id, listed_object, Sent, Unanswered,
+    applied_op, conflict_not_looked_up, is_conflict, known_id, listed_object, Sent, Unanswered,
 };
 use alembic_adapter_sdk::apply_retry::{is_missing_ref_error, RetryApplyDriver};
-use alembic_adapter_sdk::{
-    AppliedOp, ApplyReport, BackendId, Op, ProvisionReport, StateData, StateMappings,
-};
+use alembic_adapter_sdk::{AppliedOp, ApplyReport, BackendId, Op, ProvisionReport, StateMappings};
 use alembic_core::{
     key_string, FieldSchema, FieldType, JsonMap, Key, Schema, TypeName, TypeSchema, Uid,
 };
 use alembic_engine::{
-    apply_journaled, build_key_from_schema, describe_missing_refs, query_filters_from_key,
-    resolve_nested_ref_uid, resolve_ref_keyed_identity, resolved_ids_identity,
-    state_mappings_from_state, Adapter, ApplyDriver, Emitter, ObservedState, Observer, RawNode,
-    ResolvedIds, StateStore,
+    apply_journaled, build_key_from_schema, describe_missing_refs, resolve_nested_ref_uid,
+    resolve_ref_keyed_identity, resolved_ids_identity, state_mappings_from_state, Adapter,
+    ApplyDriver, Emitter, KeyLookup, ObservedState, Observer, RawNode, ResolvedIds,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -220,19 +217,35 @@ impl Emitter for NautobotAdapter {
             custom_fields_by_type: &'a BTreeMap<String, BTreeSet<String>>,
             // whether the plan adopts by key
             adopt_by_key: bool,
+            lookup: KeyLookup,
         }
 
         impl Driver<'_> {
             /// `create` got no usable answer, only `answer`: adopts its object if it is there.
             async fn look_for(&mut self, create: &Op, answer: anyhow::Error) -> Result<AppliedOp> {
+                let Op::Create {
+                    type_name, desired, ..
+                } = create
+                else {
+                    return Err(anyhow!("expected create operation"));
+                };
+                // an earlier listing does not have what this create may have made
+                self.lookup.forget(type_name);
                 let found = self
                     .adapter
-                    .find_created(create, self.schema, &self.resolved)
-                    .await;
+                    .find_by_key(
+                        self.schema,
+                        type_name,
+                        &desired.key,
+                        &self.resolved,
+                        &mut self.lookup,
+                    )
+                    .await
+                    .map(|id| id.map(BackendId::String).into_iter().collect());
                 let unanswered = Unanswered {
                     host: "nautobot",
                     creates: 1,
-                    type_name: create.type_name().clone(),
+                    type_name: type_name.clone(),
                     adopt_by_key: self.adopt_by_key,
                     // nautobot is through with a request it answers with a 500
                     under_way: !is_internal_error(&answer),
@@ -240,7 +253,7 @@ impl Emitter for NautobotAdapter {
                 let ids = unanswered.settle(answer, found)?;
                 let id = ids.into_iter().next().context("the create is not there")?;
                 self.resolved
-                    .insert(create.type_name().as_str(), create.uid(), id.clone());
+                    .insert(type_name.as_str(), create.uid(), id.clone());
                 Ok(AppliedOp {
                     adopted: true,
                     ..applied_op(create, Some(id))
@@ -309,6 +322,7 @@ impl Emitter for NautobotAdapter {
                                 self.registry,
                                 self.schema,
                                 self.custom_fields_by_type,
+                                self.adopt_by_key.then_some(&mut self.lookup),
                             )
                             .await?;
                         match sent {
@@ -327,6 +341,7 @@ impl Emitter for NautobotAdapter {
                             self.registry,
                             self.schema,
                             self.custom_fields_by_type,
+                            &mut self.lookup,
                         )
                         .await
                         .map(|backend_id| AppliedOp {
@@ -353,7 +368,10 @@ impl Emitter for NautobotAdapter {
 
             async fn apply_non_delete_batch(&mut self, ops: &[Op]) -> Result<Vec<AppliedOp>> {
                 let ids = match ops.first() {
-                    Some(Op::Update { type_name, .. }) => self.update_batch(type_name, ops).await?,
+                    Some(Op::Update { type_name, .. }) => {
+                        self.lookup.forget(type_name);
+                        self.update_batch(type_name, ops).await?
+                    }
                     // nautobot checks every object of a bulk create before it saves the first, so
                     // two that conflict with each other would both be saved
                     Some(Op::Create { .. }) => return Err(anyhow!("creates go one at a time")),
@@ -404,13 +422,14 @@ impl Emitter for NautobotAdapter {
                 {
                     id.clone()
                 } else {
-                    let type_schema = self
-                        .schema
-                        .types
-                        .get(type_name.as_str())
-                        .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
                     self.adapter
-                        .lookup_backend_id(type_name, &info, type_schema, key, &self.resolved)
+                        .find_by_key(
+                            self.schema,
+                            type_name,
+                            key,
+                            &self.resolved,
+                            &mut self.lookup,
+                        )
                         .await
                         .and_then(|found| {
                             found.ok_or_else(|| {
@@ -456,6 +475,7 @@ impl Emitter for NautobotAdapter {
             schema,
             custom_fields_by_type: &custom_fields_by_type,
             adopt_by_key: state.adopt_by_key(),
+            lookup: KeyLookup::default(),
         };
         let mut report = apply_journaled(state, "nautobot", ops, &mut driver).await?;
         report.provision.created_tags = created_tags;
@@ -601,6 +621,8 @@ impl NautobotAdapter {
         registry: &ObjectTypeRegistry,
         schema: &Schema,
         custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
+        // `None` if the plan does not adopt by key
+        lookup: Option<&mut KeyLookup>,
     ) -> Result<Sent<(String, bool)>> {
         let (uid, type_name, desired) = match op {
             Op::Create {
@@ -610,16 +632,21 @@ impl NautobotAdapter {
             } => (*uid, type_name, desired),
             _ => return Err(anyhow!("expected create operation")),
         };
-        let (info, type_schema, body) =
-            write_body(op, resolved, registry, schema, custom_fields_by_type)?;
+        let (info, _, body) = write_body(op, resolved, registry, schema, custom_fields_by_type)?;
         let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
         let response: Value = match resource.create(&body).await {
             Ok(response) => response,
             Err(err) if is_conflict_error(&err) => {
-                if let Some(existing) = self
-                    .lookup_backend_id(type_name, &info, type_schema, &desired.key, resolved)
-                    .await?
-                {
+                let Some(lookup) = lookup else {
+                    return Err(conflict_not_looked_up(type_name, &desired.key, err));
+                };
+                let existing = self
+                    .find_by_key(schema, type_name, &desired.key, resolved, lookup)
+                    .await
+                    .with_context(|| {
+                        format!("look up existing object after nautobot create error: {err}")
+                    })?;
+                if let Some(existing) = existing {
                     resolved.insert(type_name.as_str(), uid, BackendId::String(existing.clone()));
                     return Ok(Sent::Made((existing, true)));
                 }
@@ -641,32 +668,6 @@ impl NautobotAdapter {
         Ok(Sent::Made((backend_id, false)))
     }
 
-    /// the object of an unanswered create, if it is there. reads the whole type and matches it
-    /// by key as a plan does, since nautobot refuses a filter it does not know.
-    async fn find_created(
-        &self,
-        create: &Op,
-        schema: &Schema,
-        resolved: &ResolvedIds,
-    ) -> Result<Vec<BackendId>> {
-        let Op::Create {
-            type_name, desired, ..
-        } = create
-        else {
-            return Err(anyhow!("expected create operation"));
-        };
-        let mappings = resolved.mappings();
-        let bindings = StateStore::new(None, StateData { mappings });
-        let observed = self
-            .read(schema, std::slice::from_ref(type_name), &bindings)
-            .await?;
-        let object = observed.unique_by_key(type_name, &key_string(&desired.key))?;
-        Ok(object
-            .and_then(|object| object.backend_id.clone())
-            .into_iter()
-            .collect())
-    }
-
     async fn apply_update(
         &self,
         op: &Op,
@@ -674,6 +675,7 @@ impl NautobotAdapter {
         registry: &ObjectTypeRegistry,
         schema: &Schema,
         custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
+        lookup: &mut KeyLookup,
     ) -> Result<String> {
         let (uid, type_name, desired, backend_id) = match op {
             Op::Update {
@@ -692,14 +694,13 @@ impl NautobotAdapter {
             }
             _ => return Err(anyhow!("expected update operation")),
         };
-        let (info, type_schema, body) =
-            write_body(op, resolved, registry, schema, custom_fields_by_type)?;
-        let id = if let Some(id) = backend_id {
+        let (info, _, body) = write_body(op, resolved, registry, schema, custom_fields_by_type)?;
+        let mapped = resolved.get(type_name.as_str(), &uid).and_then(string_id);
+        let id = if let Some(id) = backend_id.or(mapped) {
+            lookup.forget(type_name);
             id
-        } else if let Some(BackendId::String(id)) = resolved.get(type_name.as_str(), &uid) {
-            id.clone()
         } else {
-            self.lookup_backend_id(type_name, &info, type_schema, &desired.key, resolved)
+            self.find_by_key(schema, type_name, &desired.key, resolved, lookup)
                 .await
                 .and_then(|found| {
                     found.ok_or_else(|| {
@@ -717,39 +718,18 @@ impl NautobotAdapter {
         Ok(id)
     }
 
-    /// list the endpoint and return the backend id of the object whose key matches,
-    /// or `None` when no such object exists. used to recover from a create conflict.
-    /// a key matching several backend objects is an error naming the count:
-    /// alembic never picks among same-key objects.
-    async fn lookup_backend_id(
+    /// the nautobot id of the `type_name` object under `key`, if there is one. nautobot's own
+    /// filters cannot do this: it refuses one it does not know, such as a custom field.
+    async fn find_by_key(
         &self,
+        schema: &Schema,
         type_name: &TypeName,
-        info: &super::registry::ObjectTypeInfo,
-        type_schema: &TypeSchema,
         key: &Key,
         resolved: &ResolvedIds,
+        lookup: &mut KeyLookup,
     ) -> Result<Option<String>> {
-        let query = query_from_key(type_schema, key, resolved)?;
-        let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
-        let page = resource.list(Some(query)).await?;
-        if page.count > 1 {
-            return Err(anyhow!(
-                "{} backend objects match the {} key {}; alembic cannot pick one, so \
-                 resolve the collision or key the type the way the backend scopes uniqueness",
-                page.count,
-                type_name,
-                alembic_core::key_string(key)
-            ));
-        }
-        let Some(item) = page.results.into_iter().next() else {
-            return Ok(None);
-        };
-        let id = item
-            .get("id")
-            .and_then(Value::as_str)
-            .map(|s| s.to_string())
-            .ok_or_else(|| anyhow!("{} lookup missing id", type_name))?;
-        Ok(Some(id))
+        let found = lookup.find(self, schema, type_name, key, resolved).await?;
+        Ok(found.as_ref().and_then(string_id))
     }
 
     /// creates each tag for the content types it is given, and returns the tags
@@ -1132,18 +1112,6 @@ fn resolve_value_for_type(
     resolved: &ResolvedIds,
 ) -> Result<Value> {
     alembic_engine::resolve_value_for_type(field_type, value, resolved, |id| serde_json::json!(id))
-}
-
-fn query_from_key(
-    type_schema: &TypeSchema,
-    key: &Key,
-    resolved: &ResolvedIds,
-) -> Result<QueryBuilder> {
-    let mut query = QueryBuilder::new();
-    for (field, value) in query_filters_from_key(type_schema, key, resolved)? {
-        query = query.filter(field, value);
-    }
-    Ok(query)
 }
 
 async fn native_fields_for_type(
@@ -1656,59 +1624,6 @@ mod tests {
         .unwrap();
         assert_eq!(body.get("type").unwrap(), &json!("1000base-t"));
         assert!(body.get("if_type").is_none());
-    }
-
-    #[test]
-    fn test_query_from_key() {
-        let mut key_fields = BTreeMap::new();
-        key_fields.insert(
-            "name".to_string(),
-            FieldSchema {
-                r#type: alembic_core::FieldType::String,
-                required: true,
-                nullable: false,
-                description: None,
-                format: None,
-                pattern: None,
-            },
-        );
-        key_fields.insert(
-            "site".to_string(),
-            FieldSchema {
-                r#type: alembic_core::FieldType::Ref {
-                    target: "dcim.site".to_string(),
-                },
-                required: true,
-                nullable: false,
-                description: None,
-                format: None,
-                pattern: None,
-            },
-        );
-        let type_schema = TypeSchema {
-            key: key_fields,
-            fields: BTreeMap::new(),
-        };
-
-        let site_uid = Uid::from_u128(1);
-        let mut key_map = BTreeMap::new();
-        key_map.insert("name".to_string(), json!("leaf01"));
-        key_map.insert("site".to_string(), json!(site_uid.to_string()));
-        let key = Key::from(key_map);
-
-        let mut resolved = ResolvedIds::default();
-        resolved.insert(
-            "dcim.site",
-            site_uid,
-            BackendId::String("site-uuid".to_string()),
-        );
-
-        let query = query_from_key(&type_schema, &key, &resolved).unwrap();
-        let json = serde_json::to_value(&query).unwrap();
-        let pairs = json.as_array().unwrap();
-        assert_eq!(pairs.len(), 2);
-        assert!(pairs.iter().any(|p| p == &json!(["name", "leaf01"])));
-        assert!(pairs.iter().any(|p| p == &json!(["site", "site-uuid"])));
     }
 
     #[test]

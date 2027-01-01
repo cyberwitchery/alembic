@@ -82,8 +82,10 @@ a ref has one target, so one declaration covers one kind of object.
 
 - keys are used to bootstrap state when no mapping answers.
 - keys are structured maps; the adapter uses the schema key fields when observing objects.
-- updates and deletes go by backend id. key fields are query filters when a create conflicts,
-  and for an update or delete that carries no id.
+- updates and deletes go by backend id. when netbox refuses a create as a conflict, and for an
+  update or delete that carries no id, apply reads the type and looks for the object with
+  exactly the declared key, as `plan` does. if a refused create has none, netbox's reason is
+  the error.
 - key matching uses the canonical JSON form of the key map.
 
 ## custom fields and tags

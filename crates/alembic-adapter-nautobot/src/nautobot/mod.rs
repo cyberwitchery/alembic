@@ -1033,8 +1033,8 @@ mod tests {
     #[tokio::test]
     async fn create_conflict_surfaces_lookup_failure() {
         // a create conflict whose recovery lookup itself fails (here the list
-        // returns 500) must surface the lookup failure, not mask it as the
-        // conflict, so the operator chases the real blocker.
+        // returns 500) must surface both: the lookup failure is the real blocker,
+        // and the conflict is why there was a lookup.
         let server = MockServer::start();
         let dir = tempdir().unwrap();
         mock_content_types(&server);
@@ -1072,13 +1072,82 @@ mod tests {
             "expected the lookup (list) failure to surface, got: {chain}"
         );
         assert!(
-            !chain.contains("already exists"),
-            "the conflict must not mask the lookup failure, got: {chain}"
+            chain.contains("already exists"),
+            "the lookup failure must not mask the conflict, got: {chain}"
         );
         assert!(
             !chain.contains("did not say"),
             "the create was refused, so nothing was made, got: {chain}"
         );
+    }
+
+    /// only another site is there, so nautobot's reason is the error and nothing is bound.
+    #[tokio::test]
+    async fn a_refused_create_without_an_object_under_its_key_keeps_the_reason() {
+        let server = MockServer::start();
+        let dir = tempdir().unwrap();
+        mock_content_types(&server);
+        mock_empty_custom_fields(&server);
+        server.mock(|when, then| {
+            when.method(POST).path("/api/dcim/sites/");
+            then.status(400)
+                .json_body(json!({ "facility": ["site with this facility already exists."] }));
+        });
+        server.mock(|when, then| {
+            when.method(GET).path("/api/dcim/sites/");
+            then.status(200)
+                .json_body(page(json!([{ "id": uid(21), "name": "FRA10" }])));
+        });
+        let ops = [Op::Create {
+            uid: uid(1),
+            type_name: TypeName::new("dcim.site"),
+            desired: Object::new(
+                uid(1),
+                TypeName::new("dcim.site"),
+                key("name", json!("FRA1")),
+                attrs(json!({ "name": "FRA1" })),
+            )
+            .unwrap(),
+        }];
+        let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
+        let err = adapter
+            .write(&site_schema(), &ops, &state(dir.path()))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("site with this facility already exists"),
+            "{err:#}"
+        );
+    }
+
+    /// nobody looks for a site to adopt then, so the sites are not listed.
+    #[tokio::test]
+    async fn a_refused_create_of_a_no_adopt_plan_fails_without_a_listing() {
+        let server = MockServer::start();
+        let dir = tempdir().unwrap();
+        mock_content_types(&server);
+        mock_empty_custom_fields(&server);
+        let refused = json!({ "name": ["site with this name already exists."] });
+        mock_bulk(&server, POST, json!({ "name": "s1" }), 400, refused);
+        let listed = server.mock(|when, then| {
+            when.method(GET).path("/api/dcim/sites/");
+            then.status(200)
+                .json_body(page(json!([{ "id": site_id(1), "name": "s1" }])));
+        });
+        let mut state = state(dir.path());
+        state.set_adopt_by_key(false);
+
+        let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
+        let create = site_create(1, json!({ "name": "s1" }));
+        let result = adapter.write(&site_schema(), &[create], &state).await;
+
+        assert_eq!(
+            format!("{:#}", result.unwrap_err()),
+            "create dcim.site {\"name\":\"s1\"} was refused; the plan was made with --no-adopt, so \
+             apply did not look for an object to adopt: Nautobot API error (status 400): name: \
+             site with this name already exists."
+        );
+        listed.assert_calls(0);
     }
 
     /// a site create that conflicts (409) with a same-key site, written with key
@@ -1172,10 +1241,14 @@ mod tests {
             .unwrap_err();
         let chain = format!("{err:#}");
         assert!(
-            chain.contains("2 backend objects match the dcim.site key"),
+            chain.contains("2 dcim.site objects share the key"),
             "{chain}"
         );
-        assert!(chain.contains("cannot pick one"), "{chain}");
+        for id in [1, 2] {
+            let id = format!("11111111-0000-0000-0000-00000000000{id}");
+            assert!(chain.contains(&id), "{chain}");
+        }
+        assert!(chain.contains("already exists"), "{chain}");
     }
 
     #[tokio::test]
@@ -1294,11 +1367,11 @@ mod tests {
         mock_empty_custom_fields(&server);
         let site_id = "33333333-3333-3333-3333-333333333333";
         let lookup = server.mock(|when, then| {
-            when.method(GET)
-                .path("/api/dcim/sites/")
-                .query_param("name", "FRA1");
-            then.status(200)
-                .json_body(page(json!([{ "id": site_id, "name": "FRA1" }])));
+            when.method(GET).path("/api/dcim/sites/");
+            then.status(200).json_body(page(json!([
+                { "id": "44444444-4444-4444-4444-444444444444", "name": "FRA10" },
+                { "id": site_id, "name": "FRA1" }
+            ])));
         });
         let delete = server.mock(|when, then| {
             when.method(DELETE)
@@ -1325,6 +1398,63 @@ mod tests {
         delete.assert_calls(1);
     }
 
+    /// both creates meet a site with their key. the sites are listed once for the two, and again
+    /// after an update, which may give a site another key unless it was found by its key.
+    #[tokio::test]
+    async fn refused_creates_share_a_listing_until_an_update() {
+        let site = |n: u128| {
+            let name = format!("FRA{n}");
+            Object::new(
+                uid(n),
+                TypeName::new("dcim.site"),
+                key("name", json!(name)),
+                attrs(json!({ "name": name })),
+            )
+            .unwrap()
+        };
+        for (updated, by_id, listings) in [(0, true, 1), (1, true, 2), (2, true, 2), (1, false, 1)]
+        {
+            let server = MockServer::start();
+            let dir = tempdir().unwrap();
+            mock_content_types(&server);
+            mock_empty_custom_fields(&server);
+            server.mock(|when, then| {
+                when.method(POST);
+                then.status(409).json_body(json!("already exists"));
+            });
+            server.mock(|when, then| {
+                when.method(PATCH);
+                then.status(200)
+                    .json_body(json!([{ "id": uid(23) }, { "id": uid(24) }]));
+            });
+            let there = [1, 2, 3].map(|n| json!({ "id": uid(20 + n), "name": format!("FRA{n}") }));
+            let listed = server.mock(|when, then| {
+                when.method(GET).path("/api/dcim/sites/");
+                then.status(200).json_body(page(json!(there)));
+            });
+            let mut ops = Vec::from([1, 2].map(|n| Op::Create {
+                uid: uid(n),
+                type_name: TypeName::new("dcim.site"),
+                desired: site(n),
+            }));
+            let updates = (3..).take(updated).map(|n| Op::Update {
+                uid: uid(n),
+                type_name: TypeName::new("dcim.site"),
+                desired: site(n),
+                changes: vec![],
+                backend_id: by_id.then(|| BackendId::String(uid(20 + n).to_string())),
+            });
+            ops.splice(1..1, updates);
+
+            let adapter = NautobotAdapter::new(&server.base_url(), "token").unwrap();
+            let result = adapter
+                .write(&site_schema(), &ops, &state(dir.path()))
+                .await;
+            assert_eq!(result.unwrap().applied.len(), 2 + updated);
+            listed.assert_calls(listings);
+        }
+    }
+
     /// an update after the create of the same object, and the delete of a site state
     /// holds: only the map knows their ids.
     #[tokio::test]
@@ -1343,7 +1473,7 @@ mod tests {
                     then.status(status).json_body(answer);
                 })
             };
-            let site = json!({ "id": site_id, "detail": "already exists" });
+            let site = json!({ "id": site_id, "name": "FRA1", "detail": "already exists" });
             request(POST, "", status, site.clone());
             let lookup = request(GET, "", 200, page(json!([site])));
             let patch = request(PATCH, &format!("{site_id}/"), 200, site);
@@ -1644,6 +1774,45 @@ mod tests {
             let err = format!("{:#}", result.unwrap_err());
             assert!(err.starts_with(says), "{status} {made}: {err}");
         }
+    }
+
+    /// listing the sites for the refused `s1` showed one `s2`. nautobot then makes another, and
+    /// the answer to that create is lost.
+    #[tokio::test]
+    async fn a_create_without_an_answer_is_looked_up_in_a_new_listing() {
+        let server = MockServer::start();
+        let refused = json!({ "detail": "already exists" });
+        mock_bulk(&server, POST, json!({ "name": "s1" }), 409, refused);
+        let sites = Arc::new(Mutex::new(vec![(1, "s1"), (2, "s2")]));
+        let made = Arc::clone(&sites);
+        server.mock(|when, then| {
+            when.method(POST)
+                .path("/api/dcim/sites/")
+                .json_body(json!({ "name": "s2" }));
+            then.respond_with(move |_: &HttpMockRequest| {
+                made.lock().unwrap().push((5, "s2"));
+                HttpMockResponse::builder().status(504).build()
+            });
+        });
+        server.mock(|when, then| {
+            when.method(GET).path("/api/dcim/sites/");
+            then.respond_with(move |_: &HttpMockRequest| {
+                let sites = sites.lock().unwrap();
+                let site = |(n, name): &(u128, &str)| json!({ "id": site_id(*n), "name": name });
+                let sites = page(sites.iter().map(site).collect());
+                HttpMockResponse::builder()
+                    .status(200)
+                    .body(sites.to_string())
+                    .build()
+            });
+        });
+
+        let creates = [1, 2].map(|n| site_create(n, json!({ "name": format!("s{n}") })));
+        let result = write_sites(&server, &creates).await;
+
+        let err = format!("{:#}", result.unwrap_err());
+        let says = "nautobot did not say whether it created 1 dcim.site object(s)";
+        assert!(err.contains(says), "{err}");
     }
 
     /// nautobot checks a whole bulk create before it saves any of it, so it would save two

@@ -14,21 +14,20 @@ use alembic_adapter_netbox_common::custom_fields::{
     PlannedFieldUpdate,
 };
 use alembic_adapter_netbox_common::{
-    applied_op, collect_tag_names, is_conflict, known_id, listed_object, Sent, Unanswered,
+    applied_op, collect_tag_names, conflict_not_looked_up, is_conflict, known_id, listed_object,
+    Sent, Unanswered,
 };
 use alembic_adapter_sdk::apply_retry::{is_missing_ref_error, RetryApplyDriver};
 use alembic_adapter_sdk::{
-    AdapterApplyError, AppliedOp, ApplyReport, BackendId, Op, ProvisionReport, StateData,
-    StateMappings,
+    AdapterApplyError, AppliedOp, ApplyReport, BackendId, Op, ProvisionReport, StateMappings,
 };
 use alembic_core::{
     key_string, FieldSchema, FieldType, JsonMap, Key, Schema, TypeName, TypeSchema, Uid,
 };
 use alembic_engine::{
-    apply_journaled, build_key_from_schema, describe_missing_refs, query_filters_from_key,
-    resolve_nested_ref_uid, resolve_ref_keyed_identity, resolved_ids_identity,
-    state_mappings_from_state, Adapter, ApplyDriver, Emitter, ObservedState, Observer, RawNode,
-    ResolvedIds, StateStore,
+    apply_journaled, build_key_from_schema, describe_missing_refs, resolve_nested_ref_uid,
+    resolve_ref_keyed_identity, resolved_ids_identity, state_mappings_from_state, Adapter,
+    ApplyDriver, Emitter, KeyLookup, ObservedState, Observer, RawNode, ResolvedIds,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -252,6 +251,7 @@ impl Emitter for NetBoxAdapter {
             custom_fields_by_type: &'a BTreeMap<String, BTreeSet<String>>,
             // whether the plan adopts by key
             adopt_by_key: bool,
+            lookup: KeyLookup,
         }
 
         impl Driver<'_> {
@@ -264,7 +264,13 @@ impl Emitter for NetBoxAdapter {
             ) -> Result<Vec<AppliedOp>> {
                 let found = self
                     .adapter
-                    .find_created(creates, self.schema, &self.resolved, self.adopt_by_key)
+                    .find_created(
+                        creates,
+                        self.schema,
+                        &self.resolved,
+                        self.adopt_by_key,
+                        &mut self.lookup,
+                    )
                     .await;
                 let unanswered = Unanswered {
                     host: "netbox",
@@ -302,6 +308,7 @@ impl Emitter for NetBoxAdapter {
                                 self.registry,
                                 self.schema,
                                 self.custom_fields_by_type,
+                                self.adopt_by_key.then_some(&mut self.lookup),
                             )
                             .await?;
                         match sent {
@@ -327,6 +334,7 @@ impl Emitter for NetBoxAdapter {
                             self.registry,
                             self.schema,
                             self.custom_fields_by_type,
+                            &mut self.lookup,
                         )
                         .await
                         .map(|backend_id| AppliedOp {
@@ -370,7 +378,8 @@ impl Emitter for NetBoxAdapter {
                             Sent::Unanswered(answer) => return self.look_for(ops, answer).await,
                         }
                     }
-                    Some(Op::Update { .. }) => {
+                    Some(Op::Update { type_name, .. }) => {
+                        self.lookup.forget(type_name);
                         self.adapter
                             .apply_update_batch(
                                 ops,
@@ -408,7 +417,13 @@ impl Emitter for NetBoxAdapter {
 
             async fn apply_delete(&mut self, op: &Op) -> Result<AppliedOp> {
                 self.adapter
-                    .apply_delete(op, self.registry, self.schema, &self.resolved)
+                    .apply_delete(
+                        op,
+                        self.registry,
+                        self.schema,
+                        &self.resolved,
+                        &mut self.lookup,
+                    )
                     .await?;
                 Ok(applied_op(op, None))
             }
@@ -433,6 +448,7 @@ impl Emitter for NetBoxAdapter {
             schema,
             custom_fields_by_type: &custom_fields_by_type,
             adopt_by_key: state.adopt_by_key(),
+            lookup: KeyLookup::default(),
         };
         let mut report = apply_journaled(state, "netbox", ops, &mut driver).await?;
         report.provision.created_tags = created_tags;
@@ -794,6 +810,8 @@ impl NetBoxAdapter {
         registry: &ObjectTypeRegistry,
         schema: &Schema,
         custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
+        // `None` if the plan does not adopt by key
+        lookup: Option<&mut KeyLookup>,
     ) -> Result<Sent<(u64, bool)>> {
         let (uid, type_name, desired) = match op {
             Op::Create {
@@ -803,16 +821,21 @@ impl NetBoxAdapter {
             } => (*uid, type_name, desired),
             _ => return Err(anyhow!("expected create operation")),
         };
-        let (info, type_schema, body) =
-            write_body(op, resolved, registry, schema, custom_fields_by_type)?;
+        let (info, _, body) = write_body(op, resolved, registry, schema, custom_fields_by_type)?;
         let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
         let response: Value = match resource.create(&body).await {
             Ok(response) => response,
             Err(err) if is_conflict_error(&err) => {
-                if let Some(existing) = self
-                    .lookup_backend_id(type_name, &info, &type_schema, &desired.key, resolved)
-                    .await?
-                {
+                let Some(lookup) = lookup else {
+                    return Err(conflict_not_looked_up(type_name, &desired.key, err));
+                };
+                let existing = self
+                    .find_by_key(schema, type_name, &desired.key, resolved, lookup)
+                    .await
+                    .with_context(|| {
+                        format!("look up existing object after netbox create error: {err}")
+                    })?;
+                if let Some(existing) = existing {
                     resolved.insert(type_name.as_str(), uid, BackendId::Int(existing));
                     return Ok(Sent::Made((existing, true)));
                 }
@@ -836,6 +859,7 @@ impl NetBoxAdapter {
         registry: &ObjectTypeRegistry,
         schema: &Schema,
         custom_fields_by_type: &BTreeMap<String, BTreeSet<String>>,
+        lookup: &mut KeyLookup,
     ) -> Result<u64> {
         let (uid, type_name, desired, backend_id) = match op {
             Op::Update {
@@ -854,14 +878,13 @@ impl NetBoxAdapter {
             }
             _ => return Err(anyhow!("expected update operation")),
         };
-        let (info, type_schema, body) =
-            write_body(op, resolved, registry, schema, custom_fields_by_type)?;
-        let id = if let Some(id) = backend_id {
+        let (info, _, body) = write_body(op, resolved, registry, schema, custom_fields_by_type)?;
+        let mapped = resolved.get(type_name.as_str(), &uid).and_then(int_id);
+        let id = if let Some(id) = backend_id.or(mapped) {
+            lookup.forget(type_name);
             id
-        } else if let Some(BackendId::Int(id)) = resolved.get(type_name.as_str(), &uid) {
-            *id
         } else {
-            self.lookup_backend_id(type_name, &info, &type_schema, &desired.key, resolved)
+            self.find_by_key(schema, type_name, &desired.key, resolved, lookup)
                 .await
                 .and_then(|found| {
                     found.ok_or_else(|| {
@@ -910,6 +933,7 @@ impl NetBoxAdapter {
         registry: &ObjectTypeRegistry,
         schema: &Schema,
         resolved: &ResolvedIds,
+        lookup: &mut KeyLookup,
     ) -> Result<()> {
         let Op::Delete {
             uid,
@@ -926,14 +950,7 @@ impl NetBoxAdapter {
         } else if let Some(BackendId::Int(id)) = resolved.get(type_name.as_str(), uid) {
             *id
         } else {
-            let info = registry
-                .info_for(type_name)
-                .ok_or_else(|| anyhow!("unsupported type {}", type_name))?;
-            let type_schema = schema
-                .types
-                .get(type_name.as_str())
-                .ok_or_else(|| anyhow!("missing schema for {}", type_name))?;
-            self.lookup_backend_id(type_name, &info, type_schema, key, resolved)
+            self.find_by_key(schema, type_name, key, resolved, lookup)
                 .await
                 .and_then(|found| {
                     found.ok_or_else(|| {
@@ -997,23 +1014,19 @@ impl NetBoxAdapter {
     }
 
     /// the objects of unanswered creates of one type, in their order: all of them, or none if
-    /// they are not there. an error leaves that open. reads the whole type and matches it by key as a plan
-    /// does, since netbox's filters do not cover every key.
+    /// they are not there. an error leaves that open.
     async fn find_created(
         &self,
         ops: &[Op],
         schema: &Schema,
         resolved: &ResolvedIds,
         adopt_by_key: bool,
+        lookup: &mut KeyLookup,
     ) -> Result<Vec<BackendId>> {
         let Some(type_name) = ops.first().map(Op::type_name) else {
             return Ok(Vec::new());
         };
-        let mappings = resolved.mappings();
-        let bindings = StateStore::new(None, StateData { mappings });
-        let observed = self
-            .read(schema, std::slice::from_ref(type_name), &bindings)
-            .await?;
+        let observed = lookup.read(self, schema, type_name, resolved).await?;
         let mut there = Vec::with_capacity(ops.len());
         for op in ops {
             let Op::Create { desired, .. } = op else {
@@ -1074,38 +1087,19 @@ impl NetBoxAdapter {
         Ok(ids)
     }
 
-    /// list the endpoint and return the backend id of the object whose key matches,
-    /// or `None` when no such object exists. used to recover from a create conflict.
-    /// a key matching several backend objects is an error naming the count:
-    /// alembic never picks among same-key objects.
-    async fn lookup_backend_id(
+    /// the netbox id of the `type_name` object under `key`, if there is one. netbox's own
+    /// filters cannot do this: they match a part of a text or ignore its case, take no id for
+    /// a ref, and one netbox does not know, such as a custom field, matches everything.
+    async fn find_by_key(
         &self,
+        schema: &Schema,
         type_name: &TypeName,
-        info: &super::registry::ObjectTypeInfo,
-        type_schema: &TypeSchema,
         key: &Key,
         resolved: &ResolvedIds,
+        lookup: &mut KeyLookup,
     ) -> Result<Option<u64>> {
-        let query = query_from_key(type_schema, key, resolved)?;
-        let resource: Resource<Value> = self.client.resource(info.endpoint.clone());
-        let page = resource.list(Some(query)).await?;
-        if page.count > 1 {
-            return Err(anyhow!(
-                "{} backend objects match the {} key {}; alembic cannot pick one, so \
-                 resolve the collision or key the type the way the backend scopes uniqueness",
-                page.count,
-                type_name,
-                alembic_core::key_string(key)
-            ));
-        }
-        let Some(item) = page.results.into_iter().next() else {
-            return Ok(None);
-        };
-        let id = item
-            .get("id")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| anyhow!("{} lookup missing id", type_name))?;
-        Ok(Some(id))
+        let found = lookup.find(self, schema, type_name, key, resolved).await?;
+        Ok(found.as_ref().and_then(int_id))
     }
 
     /// returns the tags this call created. a tag that lost the race and already
@@ -1832,18 +1826,6 @@ fn resolve_value_for_type(
     resolved: &ResolvedIds,
 ) -> Result<Value> {
     alembic_engine::resolve_value_for_type(field_type, value, resolved, |id| json!(id))
-}
-
-fn query_from_key(
-    type_schema: &TypeSchema,
-    key: &Key,
-    resolved: &ResolvedIds,
-) -> Result<QueryBuilder> {
-    let mut query = QueryBuilder::new();
-    for (field, value) in query_filters_from_key(type_schema, key, resolved)? {
-        query = query.filter(field, value);
-    }
-    Ok(query)
 }
 
 async fn build_registry_for_schema(
@@ -2859,54 +2841,6 @@ mod test_normalization {
         assert_eq!(attrs["scope"], json!(uid.to_string()));
         assert!(attrs.get("scope_type").is_none());
         assert!(attrs.get("scope_id").is_none());
-    }
-
-    #[test]
-    fn test_query_from_key() {
-        let mut key_fields = BTreeMap::new();
-        key_fields.insert(
-            "name".to_string(),
-            FieldSchema {
-                r#type: alembic_core::FieldType::String,
-                required: true,
-                nullable: false,
-                description: None,
-                format: None,
-                pattern: None,
-            },
-        );
-        key_fields.insert(
-            "site".to_string(),
-            FieldSchema {
-                r#type: alembic_core::FieldType::Ref {
-                    target: "dcim.site".to_string(),
-                },
-                required: true,
-                nullable: false,
-                description: None,
-                format: None,
-                pattern: None,
-            },
-        );
-        let type_schema = TypeSchema {
-            key: key_fields,
-            fields: BTreeMap::new(),
-        };
-
-        let site_uid = Uid::from_u128(1);
-        let mut key_map = BTreeMap::new();
-        key_map.insert("name".to_string(), json!("leaf01"));
-        key_map.insert("site".to_string(), json!(site_uid.to_string()));
-        let key = Key::from(key_map);
-
-        let resolved = resolved_ids(&[("dcim.site", 1, 5)]);
-
-        let query = query_from_key(&type_schema, &key, &resolved).unwrap();
-        let json = serde_json::to_value(&query).unwrap();
-        let pairs = json.as_array().unwrap();
-        assert_eq!(pairs.len(), 2);
-        assert!(pairs.iter().any(|p| p == &json!(["name", "leaf01"])));
-        assert!(pairs.iter().any(|p| p == &json!(["site", "5"])));
     }
 
     fn field_schema(r#type: FieldType, pattern: Option<&str>) -> FieldSchema {

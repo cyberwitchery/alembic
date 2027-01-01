@@ -1,3 +1,16 @@
+use alembic_core::{key_string, Key, TypeName};
+use anyhow::Error;
+
+/// the error of a create that conflicts under a `--no-adopt` plan. the type is not listed then,
+/// so whether an object has its key stays open.
+pub fn conflict_not_looked_up(type_name: &TypeName, key: &Key, refusal: impl Into<Error>) -> Error {
+    refusal.into().context(format!(
+        "create {type_name} {} was refused; the plan was made with --no-adopt, so apply did not \
+         look for an object to adopt",
+        key_string(key)
+    ))
+}
+
 /// whether a refused create says that the object is there already: a 400 or a 409 with
 /// `already exists` or `unique` in its message or its body.
 pub fn is_conflict(status: u16, message: &str, body: &str) -> bool {

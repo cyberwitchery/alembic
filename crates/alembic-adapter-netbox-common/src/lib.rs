@@ -11,7 +11,7 @@ mod tags;
 mod unanswered;
 
 pub use bulk::{applied_op, known_id};
-pub use conflict::is_conflict;
+pub use conflict::{conflict_not_looked_up, is_conflict};
 pub use endpoint::normalize_endpoint;
 pub use object::listed_object;
 pub use registry::ObjectTypeRegistry;
